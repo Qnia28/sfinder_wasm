@@ -62,7 +62,11 @@ impl CompletionKey for CompatCompletionKey {
 }
 
 impl PcSolver {
-    /// Exact existence if the bounded DFS finishes; None never means failure.
+    fn valid_packed_queue(qbits: u64, qlen: u8) -> bool {
+        qlen <= 21 && (0..qlen).all(|i| Self::packed_piece(qbits, i).is_some())
+    }
+
+    /// Exact existence if the bounded DFS finishes; None means invalid input or budget exhaustion.
     /// Only placement entries are retained. The incomplete dead memo is local.
     pub fn probe_can_pc_packed(
         &mut self,
@@ -72,6 +76,9 @@ impl PcSolver {
         use_hold: bool,
         budget: u64,
     ) -> Option<bool> {
+        if !Self::valid_packed_queue(qbits, qlen) {
+            return None;
+        }
         self.trim_cache_between_requests();
         self.probe_node_limit = self.nodes.saturating_add(budget);
         self.probe_exhausted = false;
@@ -102,14 +109,22 @@ impl PcSolver {
         }
     }
     pub fn can_pc(&mut self, board: u64, queue: &[Piece], use_hold: bool) -> bool {
+        if queue.len() > 21 {
+            return false;
+        }
         let mut qbits = 0u64;
         for (i, &piece) in queue.iter().enumerate() {
             qbits |= (piece as u64) << (i * 3);
         }
-        self.can_pc_packed(board, qbits, queue.len() as u8, use_hold)
+        self.can_pc_validated_packed(board, qbits, queue.len() as u8, use_hold)
     }
 
     pub fn can_pc_packed(&mut self, board: u64, qbits: u64, qlen: u8, use_hold: bool) -> bool {
+        Self::valid_packed_queue(qbits, qlen)
+            && self.can_pc_validated_packed(board, qbits, qlen, use_hold)
+    }
+
+    fn can_pc_validated_packed(&mut self, board: u64, qbits: u64, qlen: u8, use_hold: bool) -> bool {
         self.trim_cache_between_requests();
         if self.height <= 4 {
             let mut dead: FastSet<u64> = FastSet::default();
@@ -132,7 +147,13 @@ impl PcSolver {
         use_hold: bool,
         out: &mut [u8],
     ) -> bool {
-        if qbits.len() != qlens.len() || qbits.len() != out.len() || qlens.iter().any(|&n| n > 21) {
+        if qbits.len() != qlens.len()
+            || qbits.len() != out.len()
+            || qbits
+                .iter()
+                .zip(qlens)
+                .any(|(&bits, &len)| !Self::valid_packed_queue(bits, len))
+        {
             return false;
         }
         // Keep the established 2..=4-line batch path unchanged: a compact
@@ -170,9 +191,6 @@ impl PcSolver {
         use_hold: bool,
         dead: &mut FastSet<K::Key>,
     ) -> bool {
-        if qlen > 21 {
-            return false;
-        }
         let total = self.height as u32 * 10;
         let empty = total.saturating_sub(board.count_ones());
         if !empty.is_multiple_of(4) {
@@ -1007,5 +1025,29 @@ impl PcSolver {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn can_pc_accepts_a_max_length_queue_with_surplus_pieces() {
+        let mut solver = PcSolver::new(2);
+        let board = full_board(2) ^ (3 | (3 << 10));
+        let mut queue = [Piece::I; 21];
+        queue[0] = Piece::O;
+        assert!(solver.can_pc(board, &queue, false));
+
+        let packed = Piece::O as u64;
+        assert!(solver.can_pc_packed(board, packed, 21, false));
+        assert_eq!(
+            solver.probe_can_pc_packed(board, packed, 21, false, 100),
+            Some(true)
+        );
+        let mut out = [0];
+        assert!(solver.can_pc_many_packed(board, &[packed], &[21], false, &mut out));
+        assert_eq!(out, [1]);
     }
 }

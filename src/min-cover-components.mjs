@@ -174,6 +174,10 @@ function validateRun(engine, stateBudget) {
   }
 }
 
+export function assertSecondaryDecomposition(decomposition) {
+  if (!['off', 'on', 'auto'].includes(decomposition)) throw new Error('invalid secondary decomposition mode');
+}
+
 // The caller must have proved minimum K, not an arbitrary fixed count. Reuse
 // includes immutable matrices, feasible seeds and whole-component exact proofs.
 // An unfinished DFS / threshold prefix is not claimed to be resumable here.
@@ -181,13 +185,19 @@ export function createSecondarySession(coverage, {
   qualityFor, count, seedKeys, cardinalityProven = false, decomposition = 'off',
 }) {
   if (!cardinalityProven) throw new Error('component secondary requires proven minimum cardinality');
-  if (!['off', 'on', 'auto'].includes(decomposition)) throw new Error('invalid secondary decomposition mode');
+  assertSecondaryDecomposition(decomposition);
   const trivial = findTrivialSecondary(coverage, count, qualityFor);
-  if (trivial) return { run({ engine = 'integrated', stateBudget = null } = {}) {
-    validateRun(engine, stateBudget);
-    return { ...trivial, keys: [...trivial.keys], qualityVector: [...trivial.qualityVector],
-      componentCount: 0, solvedComponents: 0, preparedComponents: 0, reusedComponents: 0 };
-  } };
+  if (trivial) {
+    const result = () => ({ ...trivial, keys: [...trivial.keys], qualityVector: [...trivial.qualityVector],
+      componentCount: 0, solvedComponents: 0, preparedComponents: 0, reusedComponents: 0 });
+    return {
+      run({ engine = 'integrated', stateBudget = null } = {}) {
+        validateRun(engine, stateBudget);
+        return result();
+      },
+      async runAsync() { return result(); },
+    };
+  }
   coverage = snapshotCoverage(coverage, qualityFor);
   // The control path must not pay for a graph analysis it never uses. Otherwise
   // off/on timings would hide the real cost of deciding to split a problem.
@@ -233,8 +243,7 @@ export function createSecondarySession(coverage, {
     return group.view;
   }
   let exactQuality = null;
-  return { run({ solver, engine = 'integrated', stateBudget = null } = {}) {
-    validateRun(engine, stateBudget);
+  function* pendingProofs(stateBudget) {
     let searchedStates = 0, solvedComponents = 0, reusedComponents = 0;
     const componentStats = [];
     for (const group of groups) {
@@ -253,9 +262,7 @@ export function createSecondarySession(coverage, {
           componentStats.push({ candidates: group.ids.length, count: localSeed.length, completed: false, searchedStates: 0 });
           continue; // Still allow later trivial components to finish for free.
         }
-        result = solver?.minimumCoverAtCount?.(view.coverage, localSeed.length, {
-          qualityFor, seedKeys: localSeed, integrated: engine === 'integrated', stateBudget: remaining,
-        });
+        result = yield { coverage: view.coverage, count: localSeed.length, seedKeys: localSeed, stateBudget: remaining };
         if (!result || result.count !== localSeed.length || result.keys.length !== localSeed.length) {
           throw new Error('component fixed-count secondary failed');
         }
@@ -290,7 +297,27 @@ export function createSecondarySession(coverage, {
       qualityVector, searchedStates, completed, componentCount: components?.length ?? null,
       solvedComponents, componentStats, preparedComponents: groups.filter(group => group.view).length,
       reusedComponents };
-  } };
+  }
+  return {
+    run({ solver, engine = 'integrated', stateBudget = null } = {}) {
+      validateRun(engine, stateBudget);
+      const proofs = pendingProofs(stateBudget);
+      let next = proofs.next();
+      while (!next.done) {
+        const { coverage, count, seedKeys, stateBudget } = next.value;
+        next = proofs.next(solver?.minimumCoverAtCount?.(coverage, count, {
+          qualityFor, seedKeys, integrated: engine === 'integrated', stateBudget,
+        }));
+      }
+      return next.value;
+    },
+    async runAsync(solveComponent) {
+      const proofs = pendingProofs(null);
+      let next = proofs.next();
+      while (!next.done) next = proofs.next(await solveComponent(next.value));
+      return next.value;
+    },
+  };
 }
 
 // One-shot experiment API. Keep the session explicitly when switching engines.

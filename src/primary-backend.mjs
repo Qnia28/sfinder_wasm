@@ -33,6 +33,10 @@ export function selectPrimaryBackend(kernel, requested = 'auto', availability = 
   }, requested, availability);
 }
 
+export function rustQualityCoverBackend(primaryBackend) {
+  return primaryBackend === 'rust' ? 'rust' : `${primaryBackend}+rust`;
+}
+
 export function normalizePrimary(value = 'Auto') {
   if (typeof value === 'string') {
     const mode = value.trim().toLowerCase();

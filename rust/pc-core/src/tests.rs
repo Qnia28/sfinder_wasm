@@ -1305,6 +1305,22 @@ fn queue_trie_interval_parity_matrix() {
     }
 }
 
+#[test]
+fn exact_i_spawn_kicks_follow_each_setup_profile() {
+    assert_eq!(
+        raw_kicks(Piece::I, 0, 1, Physics::Tetrio),
+        &[(1, 0), (2, 0), (-1, 0), (-1, -1), (2, 2)]
+    );
+    assert_eq!(
+        raw_kicks(Piece::I, 0, 1, Physics::Jstris),
+        &[(1, 0), (-1, 0), (2, 0), (-1, -1), (2, 2)]
+    );
+    assert_eq!(
+        raw_kicks(Piece::I, 0, 2, Physics::Tetrio),
+        &[(1, -1), (1, 0)]
+    );
+}
+
 // Release 2.4 Java-oracle regressions retained across qnia integration.
 #[test]
 fn exact_i_ccw_kicks_match_orientation_labels() {

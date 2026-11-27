@@ -1131,8 +1131,8 @@ std::thread_local! {
 
 #[derive(Clone, Debug)]
 struct QualityThresholdState {
-    cover_count: Vec<u16>,
-    available_count: Vec<u16>,
+    cover_count: Vec<usize>,
+    available_count: Vec<usize>,
     gains: Vec<u32>,
     good: u32,
     dead_bad: u32,
@@ -1144,7 +1144,7 @@ impl QualityThresholdState {
         let mut available_count = Vec::with_capacity(data.weights.len());
         let mut dead_bad = 0u32;
         for (group, candidates) in data.group_candidates.iter().enumerate() {
-            available_count.push(candidates.len() as u16);
+            available_count.push(candidates.len());
             if candidates.is_empty() {
                 dead_bad += data.weights[group];
             }
@@ -1154,7 +1154,7 @@ impl QualityThresholdState {
             }
         }
         Self {
-            cover_count: vec![0u16; data.weights.len()],
+            cover_count: vec![0; data.weights.len()],
             available_count,
             gains,
             good: 0,
@@ -1869,8 +1869,8 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
                         available_candidate(id as usize, &self.selected_flags, &self.excluded)
                     })
                     .count();
-                assert_eq!(state.cover_count[group] as usize, cover);
-                assert_eq!(state.available_count[group] as usize, available);
+                assert_eq!(state.cover_count[group], cover);
+                assert_eq!(state.available_count[group], available);
                 if cover > 0 {
                     good += data.weights[group];
                 } else {

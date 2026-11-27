@@ -29,6 +29,12 @@ No Java `solution-finder` runtime is required by sfinder-wasm.
 
 The npm dependency is pinned to `1.1.3` in `package.json`/`package-lock.json`.
 
+### OctupusTea/py-fumen-util 0.3.0
+
+- Role: page-disassembly behavior adapted for `src/cover-percent-targets.mjs`.
+- License: MIT. See `third_party/py-fumen-util.LICENSE`.
+- Upstream: https://github.com/OctupusTea/py-fumen-util
+
 ### highs-js 1.15.1
 
 - Role: Emscripten JavaScript runtime wrapper around HiGHS.

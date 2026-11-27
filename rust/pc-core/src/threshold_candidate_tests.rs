@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn wide_threshold_group_remains_reachable_across_u16_boundary() {
+    let n = usize::from(u16::MAX) + 2;
+    let rows = vec![(0..n as u32).map(|id| (id, 1)).collect()];
+    let data = QualityThresholdData::build(&rows, n, 1);
+    let mut state = QualityThresholdState::new(&data, n);
+    for id in 0..n - 1 {
+        state.disable_candidate(&data, id);
+        assert_eq!(state.dead_bad, 0);
+    }
+    state.disable_candidate(&data, n - 1);
+    assert_eq!(state.dead_bad, 1);
+    for id in (0..n).rev() {
+        state.enable_candidate(&data, id);
+    }
+    for id in 0..n {
+        state.add(&data, id);
+    }
+    state.remove(&data, n - 1);
+    assert_eq!(state.good, 1);
+    for id in (0..n - 1).rev() {
+        state.remove(&data, id);
+    }
+    assert_eq!((state.good, state.dead_bad), (0, 0));
+    assert_eq!(state.available_count[0], n);
+}
+
 // Independent enumeration: minimum cardinality, original-row quality vector,
 // then stable candidate IDs. No threshold preprocessing/search is called here.
 fn oracle(rows: &[Vec<(u32, u32)>], n: usize) -> (MinimumCoverResult, Vec<u32>) {

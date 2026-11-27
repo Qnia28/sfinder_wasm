@@ -1,5 +1,4 @@
-import { decoder } from "tetris-fumen";
-import { boardFromFumenPage } from "./board.mjs";
+import { decodeAndValidate } from "./pc-input.mjs";
 import { expandPattern } from "./pattern.mjs";
 import { enumerateQueuesCached } from "./pc-enumeration-engine.mjs";
 import { queueCanSave } from "./saves.mjs";
@@ -44,9 +43,16 @@ export function validateFourthInput({ clear, height } = {}) {
 }
 
 export function fourthQueues(hold, nextPair) {
+  if (typeof hold !== 'string' || !/^[TILJSZO]$/i.test(hold)) {
+    throw new FourthValidationError('hold must be one tetromino');
+  }
+  if (typeof nextPair !== 'string' || !/^[TILJSZO]{2}$/i.test(nextPair)) {
+    throw new FourthValidationError('nextPair must contain two tetrominoes');
+  }
   const normalizedHold = hold.toUpperCase();
   const pair = nextPair.toUpperCase();
   const pairSet = new Set(pair);
+  if (pairSet.size !== 2) throw new FourthValidationError('nextPair pieces must be distinct');
   const remain = [..."TLJISZO"].filter((piece) => !pairSet.has(piece)).join("");
   return {
     pathPattern: `${normalizedHold},${pair[0]},${pair[1]},[${remain}]p4`,
@@ -57,7 +63,7 @@ export function fourthQueues(hold, nextPair) {
 export function calculateFourthDistribution({ sourceFumen, hold, nextPair, solver, useHold = true, clear, height }) {
   validateFourthInput({ clear, height });
   const { pathPattern, savePattern } = fourthQueues(hold, nextPair);
-  const board = boardFromFumenPage(decoder.decode(sourceFumen)[0]);
+  const { board } = decodeAndValidate(sourceFumen, FOURTH_TARGET_LINES);
   const queues = expandPattern(pathPattern);
   const rows = enumerateQueuesCached({ board, queues, solver, useHold });
   const counts = Array(DETAIL.length).fill(0);

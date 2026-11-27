@@ -343,7 +343,7 @@ solution grouped by saved piece with `pageCounts`.
 
 ## fourth
 
-4-line only compound helper:
+4-line only compound helper. Occupied cells above the fourth row are rejected:
 
 ```js
 {
@@ -406,7 +406,15 @@ upper blockers that affect a later spin/tuck are not truncated.
 ### coverpercent
 
 Accepts `coverPattern` and `percentPattern`; `pattern` can act as the common
-fallback. It ranks cover targets by PC solve percentage and returns a Fumen.
+fallback. Like `ezcoverpercent.py`, it treats each Fumen page as a separate
+colored drawing, including that page's operation. Identical reassembled
+drawings appear once. Solve uses the bottom `clear` rows of each drawing as
+gray cells, not the last field of a continuous history. Empty cells must be
+divisible by four, and the percent queue must contain enough pieces to fill
+them. A short **cover** queue can instead give 0% coverage. Both output modes
+rank by Solve and return the colored drawings. `mirror: 'yes'` includes the
+mirrored targets and reports the union of the covered queues.
+Repeated input queues keep their WASM pattern weights in both output modes.
 
 ### congruent
 

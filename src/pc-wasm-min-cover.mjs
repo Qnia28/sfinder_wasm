@@ -49,10 +49,10 @@ export const minCoverMethods = {
       const kernelSolutionCount = wasmU32(this.e.solver_primary_kernel_solution_count(this.ptr));
       const forcedCount = wasmU32(this.e.solver_primary_kernel_forced_count(this.ptr));
       const memory = this.e.memory.buffer;
-      const offsetsPtr = Number(this.e.solver_primary_kernel_offsets_ptr(this.ptr));
-      const idsPtr = Number(this.e.solver_primary_kernel_ids_ptr(this.ptr));
-      const solutionIdsPtr = Number(this.e.solver_primary_kernel_solution_ids_ptr(this.ptr));
-      const forcedPtr = Number(this.e.solver_primary_kernel_forced_ptr(this.ptr));
+      const offsetsPtr = wasmU32(this.e.solver_primary_kernel_offsets_ptr(this.ptr));
+      const idsPtr = wasmU32(this.e.solver_primary_kernel_ids_ptr(this.ptr));
+      const solutionIdsPtr = wasmU32(this.e.solver_primary_kernel_solution_ids_ptr(this.ptr));
+      const forcedPtr = wasmU32(this.e.solver_primary_kernel_forced_ptr(this.ptr));
       const kernelOffsets = caseCount
         ? new Uint32Array(memory, offsetsPtr, caseCount + 1).slice()
         : new Uint32Array([0]);

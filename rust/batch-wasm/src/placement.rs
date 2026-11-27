@@ -13,7 +13,7 @@ pub extern "C" fn batch_place_exact(
     if !(2..=6).contains(&height) {
         return 0;
     }
-    let Some(piece) = Piece::from_u8(piece as u8) else {
+    let Some(&piece) = Piece::ALL.get(piece as usize) else {
         return 0;
     };
     let Some(next) = locked_next_board(

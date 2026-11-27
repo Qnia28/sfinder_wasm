@@ -1,7 +1,39 @@
-use crate::state::WasmSolver;
+use crate::{raw_input_slice, state::WasmSolver};
 use pc_core::{PcSolver, Solution, decode_queue_array};
 
 const SOLUTION_WORD_STRIDE: usize = 9;
+
+unsafe fn raw_queue_slices<'a>(
+    qbits_ptr: *const u64,
+    qlen_ptr: *const u8,
+    count: u32,
+) -> Option<(&'a [u64], &'a [u8])> {
+    Some(unsafe {
+        (
+            raw_input_slice(qbits_ptr, count as usize)?,
+            raw_input_slice(qlen_ptr, count as usize)?,
+        )
+    })
+}
+
+unsafe fn raw_queue_batch<'a>(
+    qbits_ptr: *const u64,
+    qlen_ptr: *const u8,
+    count: u32,
+    out_ptr: *mut u8,
+) -> Option<(&'a [u64], &'a [u8], &'a mut [u8])> {
+    let (qbits, qlens) = unsafe { raw_queue_slices(qbits_ptr, qlen_ptr, count)? };
+    let out: &mut [u8] = if count == 0 {
+        &mut []
+    } else {
+        if out_ptr.is_null() {
+            return None;
+        }
+        // The u64 input slice has already checked the byte-length bound.
+        unsafe { core::slice::from_raw_parts_mut(out_ptr, count as usize) }
+    };
+    Some((qbits, qlens, out))
+}
 
 // Repeated [used-piece counters, case count, case IDs...] records. Borrowed
 // until the next saves call; JS copies the buffer before any WASM mutation.
@@ -14,16 +46,17 @@ pub unsafe extern "C" fn solver_save_outcomes_pattern(
     count: u32,
     hold: u32,
 ) -> u32 {
-    if ptr.is_null() || (count > 0 && (qbits_ptr.is_null() || qlen_ptr.is_null())) {
+    if ptr.is_null() {
         return u32::MAX;
     }
+    let Some((qbits, qlens)) = (unsafe { raw_queue_slices(qbits_ptr, qlen_ptr, count) }) else {
+        return u32::MAX;
+    };
     let solver = unsafe { &mut *ptr };
     solver.save_outcome_words.clear();
     if count == 0 {
         return 0;
     }
-    let qbits = unsafe { core::slice::from_raw_parts(qbits_ptr, count as usize) };
-    let qlens = unsafe { core::slice::from_raw_parts(qlen_ptr, count as usize) };
     let Some(rows) = solver
         .core
         .save_outcomes_pattern_packed(board, qbits, qlens, hold != 0)
@@ -56,7 +89,7 @@ pub unsafe extern "C" fn solver_probe_can_pc(
     hold: u32,
     budget: u32,
 ) -> u32 {
-    if ptr.is_null() || qlen > 21 || decode_queue_array(qbits, qlen as u8).is_none() {
+    if ptr.is_null() || qlen > 21 {
         return 2;
     }
     match unsafe { &mut *ptr }.core.probe_can_pc_packed(
@@ -113,19 +146,13 @@ pub unsafe extern "C" fn solver_can_pc_many(
     hold: u32,
     out_ptr: *mut u8,
 ) -> u32 {
-    if ptr.is_null()
-        || (count > 0 && (qbits_ptr.is_null() || qlen_ptr.is_null() || out_ptr.is_null()))
-    {
+    if ptr.is_null() {
         return 0;
     }
-    let qbits = unsafe { core::slice::from_raw_parts(qbits_ptr, count as usize) };
-    let qlens = unsafe { core::slice::from_raw_parts(qlen_ptr, count as usize) };
-    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, count as usize) };
-    for i in 0..count as usize {
-        if qlens[i] > 21 || decode_queue_array(qbits[i], qlens[i]).is_none() {
-            return 0;
-        }
-    }
+    let Some((qbits, qlens, out)) = (unsafe { raw_queue_batch(qbits_ptr, qlen_ptr, count, out_ptr) })
+    else {
+        return 0;
+    };
     unsafe { &mut *ptr }
         .core
         .can_pc_many_packed(board, qbits, qlens, hold != 0, out) as u32
@@ -141,16 +168,15 @@ pub unsafe extern "C" fn solver_can_pc_pattern_many(
     hold: u32,
     out_ptr: *mut u8,
 ) -> u32 {
-    if ptr.is_null()
-        || (count > 0 && (qbits_ptr.is_null() || qlen_ptr.is_null() || out_ptr.is_null()))
-    {
+    if ptr.is_null() {
         return 0;
     }
-    let qbits = unsafe { core::slice::from_raw_parts(qbits_ptr, count as usize) };
-    let qlens = unsafe { core::slice::from_raw_parts(qlen_ptr, count as usize) };
-    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, count as usize) };
+    let Some((qbits, qlens, out)) = (unsafe { raw_queue_batch(qbits_ptr, qlen_ptr, count, out_ptr) })
+    else {
+        return 0;
+    };
     for i in 0..count as usize {
-        if qlens[i] > 21 || decode_queue_array(qbits[i], qlens[i]).is_none() {
+        if decode_queue_array(qbits[i], qlens[i]).is_none() {
             return 0;
         }
     }
@@ -208,9 +234,12 @@ pub unsafe extern "C" fn solver_enumerate_pc_path(
     count: u32,
     hold: u32,
 ) -> u32 {
-    if ptr.is_null() || (count > 0 && (qbits_ptr.is_null() || qlen_ptr.is_null())) {
+    if ptr.is_null() {
         return u32::MAX;
     }
+    let Some((qbits, qlens)) = (unsafe { raw_queue_slices(qbits_ptr, qlen_ptr, count) }) else {
+        return u32::MAX;
+    };
     let s = unsafe { &mut *ptr };
     s.solutions.clear();
     s.solution_saves.clear();
@@ -218,12 +247,10 @@ pub unsafe extern "C" fn solver_enumerate_pc_path(
     if count == 0 {
         return 0;
     }
-    let qbits = unsafe { core::slice::from_raw_parts(qbits_ptr, count as usize) };
-    let qlens = unsafe { core::slice::from_raw_parts(qlen_ptr, count as usize) };
     if qbits
         .iter()
         .zip(qlens)
-        .any(|(&bits, &len)| len > 21 || decode_queue_array(bits, len).is_none())
+        .any(|(&bits, &len)| decode_queue_array(bits, len).is_none())
     {
         return u32::MAX;
     }
@@ -291,13 +318,14 @@ pub unsafe extern "C" fn solver_enumerate_pc_pattern(
     count: u32,
     hold: u32,
 ) -> u32 {
-    if ptr.is_null() || (count > 0 && (qbits_ptr.is_null() || qlen_ptr.is_null())) {
+    if ptr.is_null() {
         return u32::MAX;
     }
-    let qbits = unsafe { core::slice::from_raw_parts(qbits_ptr, count as usize) };
-    let qlens = unsafe { core::slice::from_raw_parts(qlen_ptr, count as usize) };
+    let Some((qbits, qlens)) = (unsafe { raw_queue_slices(qbits_ptr, qlen_ptr, count) }) else {
+        return u32::MAX;
+    };
     for i in 0..count as usize {
-        if qlens[i] > 21 || decode_queue_array(qbits[i], qlens[i]).is_none() {
+        if decode_queue_array(qbits[i], qlens[i]).is_none() {
             return u32::MAX;
         }
     }
@@ -499,4 +527,50 @@ pub unsafe extern "C" fn solver_pattern_qualities_ptr(ptr: *mut WasmSolver) -> *
         return core::ptr::null();
     }
     unsafe { &*ptr }.pattern_order_counts.as_ptr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pc_core::{Piece, full_board};
+
+    #[test]
+    fn empty_queue_batches_publish_empty_results() {
+        let mut solver = WasmSolver::new(2);
+        let ptr = &raw mut solver;
+        let board = full_board(2) ^ (3 | (3 << 10));
+        let queues = [Piece::O as u64];
+        let lengths = [1u8];
+        let qbits = queues.as_ptr();
+        let qlen = lengths.as_ptr();
+        let mut out = [42];
+
+        unsafe {
+            assert_eq!(
+                solver_can_pc_many(ptr, board, qbits, qlen, 0, 0, out.as_mut_ptr()),
+                1
+            );
+            assert_eq!(
+                solver_can_pc_pattern_many(ptr, board, qbits, qlen, 0, 0, out.as_mut_ptr()),
+                1
+            );
+            assert_eq!(out, [42]);
+
+            assert_eq!(solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 1, 0), 1);
+            assert_eq!(solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 0, 0), 0);
+            assert_eq!(solver_pattern_coverage_offset(ptr, 0), 0);
+            assert_eq!(solver_pattern_coverage_offset(ptr, 1), u32::MAX);
+            assert_eq!(solver_pattern_coverage_case(ptr, 0), u32::MAX);
+            assert_eq!(solver_pattern_coverage_order_count(ptr, 0), 0);
+
+            assert_eq!(solver_enumerate_pc_path(ptr, board, qbits, qlen, 1, 0), 1);
+            assert_eq!(solver_enumerate_pc_path(ptr, board, qbits, qlen, 0, 0), 0);
+            assert!((*ptr).path_coverage_counts.is_empty());
+            assert_eq!(solver_copy_solution_words(ptr, core::ptr::null_mut(), 0), 0);
+
+            assert_eq!(solver_save_outcomes_pattern(ptr, board, qbits, qlen, 1, 0), 3);
+            assert_eq!(solver_save_outcomes_pattern(ptr, board, qbits, qlen, 0, 0), 0);
+            assert!((*ptr).save_outcome_words.is_empty());
+        }
+    }
 }

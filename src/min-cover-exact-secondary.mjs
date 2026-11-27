@@ -1,47 +1,67 @@
 import { minimumCover } from "./min-cover.mjs";
-import { inspectTrivialSecondary, createSecondarySession } from './min-cover-components.mjs';
+import { assertSecondaryDecomposition, inspectTrivialSecondary, createSecondarySession } from './min-cover-components.mjs';
 import { solveRoutedSecondary } from './min-cover-routing.mjs';
 import { decideExperimentalProbe, DEFAULT_SECONDARY_TRIAGE_POLICY } from './min-cover-triage-experiment.mjs';
+import { rustQualityCoverBackend } from './primary-backend.mjs';
 const FAST_EXACT_STATE_BUDGET = 100000;
 
+export function formatExactSecondaryResult(result, { primary, requestedPrimary, requested, kernelStats }, {
+    backend = rustQualityCoverBackend(primary.backend), qualityBackend, qualityDecision,
+    qualitySearchedStates = result.searchedStates ?? 0,
+}) {
+    return {
+      ...result,
+      backend, cardinalityBackend: primary.backend, qualityBackend, qualityExact: true,
+      primaryRequested: requestedPrimary, primaryResolved: primary.backend,
+      useHiGHSRequested: requested, useHiGHSResolved: primary.backend === 'highs',
+      minimumCoverKernelCases: kernelStats.cases, minimumCoverKernelSolutions: kernelStats.solutions,
+      minimumCoverKernelEntries: kernelStats.entries, primarySearchedStates: primary.searchedStates ?? 0,
+      qualitySearchedStates, fastProbeBudget: null, fastProbeStates: null, fastFallback: false,
+      qualityDecision,
+    };
+}
+
+export function formatTrivialSecondary(result, options, structure) {
+    const { diagnostics } = describeSecondaryTriage(options, structure);
+    return { ...formatExactSecondaryResult(result, options, {
+      qualityBackend: 'original-row-proof', qualityDecision: 'trivial-exact',
+    }), ...diagnostics };
+}
+
 export function solveExactSecondary(coverage, options) {
-    options = { ...options, experimentalTriagePolicy: options.experimentalTriagePolicy
-      ?? ((options.decomposition ?? 'off') === 'off' ? DEFAULT_SECONDARY_TRIAGE_POLICY : 'baseline') };
-    if (!['off', 'on', 'auto'].includes(options.decomposition ?? 'off')) throw new Error('invalid secondary decomposition mode');
+    const decomposition = options.decomposition ?? 'off';
+    assertSecondaryDecomposition(decomposition);
     const { result: trivial, structure } = inspectTrivialSecondary(coverage, options.primary.count, options.qualityFor);
-    const decision = decideExperimentalProbe(options.experimentalTriagePolicy ?? 'baseline', options.primaryHard, structure);
-    const attachStructure = result => ({ ...result, secondaryStructure: structure,
-      ...(options.experimentalTriagePolicy && options.experimentalTriagePolicy !== 'baseline' ? { experimentalTriage: decision } : {}) });
-    const result = solveInspectedSecondary(coverage, options, trivial, structure, decision);
+    if (trivial) return formatTrivialSecondary(trivial, options, structure);
+    const { experiment, decision, diagnostics } = describeSecondaryTriage(options, structure);
+    const attachStructure = result => ({ ...result, ...diagnostics });
+    const result = solveInspectedSecondary(coverage, options, decomposition, experiment, decision);
     return result?.then ? result.then(attachStructure) : attachStructure(result);
 }
 
-function solveInspectedSecondary(coverage, options, trivial, structure, decision) {
-    const { solver, qualityFor, primary, primaryKeys, primaryHard, requestedPrimary, requested, kernelStats,
-      integratedProbe, deferThreshold, decomposition = 'off', routingProbeStates = 10000,
-       routingMinComponents = 3, routingStructureFirst = false } = options;
-    const experiment = options.experimentalTriagePolicy ?? 'baseline';
+function describeSecondaryTriage(options, structure) {
+    const decomposition = options.decomposition ?? 'off';
+    const experiment = options.experimentalTriagePolicy
+      ?? (decomposition === 'off' ? DEFAULT_SECONDARY_TRIAGE_POLICY : 'baseline');
+    const decision = decideExperimentalProbe(experiment, options.primaryHard, structure);
     if (experiment !== 'baseline' && decomposition !== 'off') throw new Error('triage experiment requires decomposition off');
+    options.secondaryTrace?.({ name: 'structure', ...structure, ...decision });
+    return { experiment, decision, diagnostics: { secondaryStructure: structure,
+      ...(experiment !== 'baseline' ? { experimentalTriage: decision } : {}) } };
+}
+
+function solveInspectedSecondary(coverage, options, decomposition, experiment, decision) {
+    const { solver, qualityFor, primary, primaryKeys, primaryHard, requestedPrimary, requested, kernelStats,
+      integratedProbe, deferThreshold, routingProbeStates = 10000,
+        routingMinComponents = 3, routingStructureFirst = false } = options;
     const trace = options.secondaryTrace;
     const emit = (name, details = {}) => trace?.({ name, ...details });
-    emit('structure', { ...structure, ...decision });
     const defer = probe => deferThreshold({ primary, primaryKeys, primaryHard, requestedPrimary,
       requested, kernelStats, integratedProbe: probe, ...(decomposition !== 'off' ? { decomposition } : {}),
        ...(decomposition === 'auto' ? { routingProbeStates, routingMinComponents, routingStructureFirst } : {}),
        ...(experiment !== 'baseline' ? { experimentalTriagePolicy: experiment, triageDecision: decision } : {}),
        ...(trace ? { secondaryTrace: trace } : {}) });
 
-    if (trivial) return {
-      ...trivial,
-      backend: primary.backend === "highs" ? "highs+rust" : primary.backend === "kernel" ? "kernel+rust" : "rust",
-      cardinalityBackend: primary.backend, qualityBackend: 'original-row-proof', qualityExact: true,
-      primaryRequested: requestedPrimary, primaryResolved: primary.backend,
-      useHiGHSRequested: requested, useHiGHSResolved: primary.backend === 'highs',
-      minimumCoverKernelCases: kernelStats.cases, minimumCoverKernelSolutions: kernelStats.solutions,
-      minimumCoverKernelEntries: kernelStats.entries, primarySearchedStates: primary.searchedStates ?? 0,
-      qualitySearchedStates: 0, fastProbeBudget: null, fastProbeStates: null, fastFallback: false,
-      qualityDecision: 'trivial-exact',
-    };
     // Automatic decomposition is opt-in; the default is off.
     if (decomposition === 'auto') {
       // A legacy probe has no routing budget/ownership metadata. Do not
@@ -51,15 +71,9 @@ function solveInspectedSecondary(coverage, options, trivial, structure, decision
       const routed = solveRoutedSecondary(coverage, { solver, qualityFor, count: primary.count,
         seedKeys: primaryKeys, cardinalityProven: true, probeStates: routingProbeStates,
         minComponents: routingMinComponents, structureFirst: routingStructureFirst });
-      return { ...routed,
-        backend: primary.backend === 'highs' ? 'highs+rust' : primary.backend === 'kernel' ? 'kernel+rust' : 'rust',
-        cardinalityBackend: primary.backend, qualityBackend: 'rust-quality-routing', qualityExact: true,
-        primaryRequested: requestedPrimary, primaryResolved: primary.backend,
-        useHiGHSRequested: requested, useHiGHSResolved: primary.backend === 'highs',
-        minimumCoverKernelCases: kernelStats.cases, minimumCoverKernelSolutions: kernelStats.solutions,
-        minimumCoverKernelEntries: kernelStats.entries, primarySearchedStates: primary.searchedStates ?? 0,
-        qualitySearchedStates: routed.searchedStates, fastProbeBudget: null, fastProbeStates: null,
-        fastFallback: false, qualityDecision: routed.routing.route };
+      return formatExactSecondaryResult(routed, options, {
+        qualityBackend: 'rust-quality-routing', qualityDecision: routed.routing.route,
+      });
     }
     let session;
     const search = searchOptions => {
@@ -83,25 +97,9 @@ function solveInspectedSecondary(coverage, options, trivial, structure, decision
       emit('probe-end', { completed: integrated?.completed === true, states: integrated?.searchedStates ?? null,
         seedKeys: integrated?.keys ?? null });
       if (integrated?.completed && Number.isFinite(integrated.count) && integrated.count === primary.count) {
-        return {
-          ...integrated,
-          backend: primary.backend === "highs" ? "highs+rust" : primary.backend === "kernel" ? "kernel+rust" : "rust",
-          cardinalityBackend: primary.backend,
-          qualityBackend: "rust-quality-integrated",
-          qualityExact: true,
-          primaryRequested: requestedPrimary, primaryResolved: primary.backend,
-          useHiGHSRequested: requested,
-          useHiGHSResolved: primary.backend === "highs",
-          minimumCoverKernelCases: kernelStats.cases,
-          minimumCoverKernelSolutions: kernelStats.solutions,
-          minimumCoverKernelEntries: kernelStats.entries,
-          primarySearchedStates: primary.searchedStates ?? 0,
-          qualitySearchedStates: integrated.searchedStates ?? 0,
-          fastProbeBudget: null,
-          fastProbeStates: null,
-          fastFallback: false,
-          qualityDecision: "integrated-exact",
-        };
+        return formatExactSecondaryResult(integrated, options, {
+          qualityBackend: 'rust-quality-integrated', qualityDecision: 'integrated-exact',
+        });
       }
       if (deferThreshold) return defer(integrated);
       const sequentialSeed = integrated?.keys?.length === primary.count ? integrated.keys : primaryKeys;
@@ -112,26 +110,11 @@ function solveInspectedSecondary(coverage, options, trivial, structure, decision
       if (!Number.isFinite(exact?.count) || exact.count !== primary.count || exact.completed === false) {
         throw new Error(`fixed-count exact quality search failed for K=${primary.count}`);
       }
-      return {
-        ...exact,
-        backend: primary.backend === "highs" ? "highs+rust" : primary.backend === "kernel" ? "kernel+rust" : "rust",
-        cardinalityBackend: primary.backend,
-        qualityBackend: "rust-quality-threshold-fallback",
-        qualityExact: true,
-        primaryRequested: requestedPrimary, primaryResolved: primary.backend,
-        useHiGHSRequested: requested,
-        useHiGHSResolved: primary.backend === "highs",
-        minimumCoverKernelCases: kernelStats.cases,
-        minimumCoverKernelSolutions: kernelStats.solutions,
-        minimumCoverKernelEntries: kernelStats.entries,
-        primarySearchedStates: primary.searchedStates ?? 0,
-        qualitySearchedStates: (integrated?.searchedStates ?? 0) + (exact.searchedStates ?? 0),
-        fastProbeBudget: null,
-        fastProbeStates: null,
-        fastFallback: false,
-        qualityDecision: "integrated-budget-to-threshold",
-        integratedProbeStates: integrated?.searchedStates ?? 0,
-      };
+      const integratedProbeStates = integrated?.searchedStates ?? 0;
+      return formatExactSecondaryResult({ ...exact, integratedProbeStates }, options, {
+        qualityBackend: 'rust-quality-threshold-fallback', qualityDecision: 'integrated-budget-to-threshold',
+        qualitySearchedStates: integratedProbeStates + (exact.searchedStates ?? 0),
+      });
     }
 
     if (deferThreshold) return defer(undefined);
@@ -142,24 +125,7 @@ function solveInspectedSecondary(coverage, options, trivial, structure, decision
     if (!Number.isFinite(exact?.count) || exact.count !== primary.count || exact.completed === false) {
       throw new Error(`fixed-count exact quality search failed for K=${primary.count}`);
     }
-    return {
-      ...exact,
-      backend: primary.backend === "highs" ? "highs+rust" : primary.backend === "kernel" ? "kernel+rust" : "rust",
-      cardinalityBackend: primary.backend,
-      qualityBackend: "rust-quality-bnb",
-      qualityExact: true,
-      primaryRequested: requestedPrimary, primaryResolved: primary.backend,
-      useHiGHSRequested: requested,
-      useHiGHSResolved: primary.backend === "highs",
-      minimumCoverKernelCases: kernelStats.cases,
-      minimumCoverKernelSolutions: kernelStats.solutions,
-      minimumCoverKernelEntries: kernelStats.entries,
-      primarySearchedStates: primary.searchedStates ?? 0,
-      qualitySearchedStates: exact.searchedStates ?? 0,
-      fastProbeBudget: null,
-      fastProbeStates: null,
-      fastFallback: false,
-      qualityDecision: "primary-hard-threshold-exact",
-    };
- 
+    return formatExactSecondaryResult(exact, options, {
+      qualityBackend: 'rust-quality-bnb', qualityDecision: 'primary-hard-threshold-exact',
+    });
 }

@@ -41,7 +41,8 @@ export class FilterCoverPool {
           if (data.stopped) { slot.stopAck(); return; }
           if (this.disposed) return;
           if (data.ready) { slot.ready = true; slot.initMs = performance.now() - slot.started; this.pump(); return; }
-          if (!slot.active || data.id !== slot.active.id) { this.fail(new Error('filter worker protocol mismatch')); return; }
+          const initError = !slot.ready && data.id === undefined && data.error;
+          if (!initError && (!slot.active || data.id !== slot.active.id)) { this.fail(new Error('filter worker protocol mismatch')); return; }
           if (data.error) { this.fail(Object.assign(new Error(data.error.message), { name: data.error.name })); return; }
           const job = slot.active; slot.active = null;
           this.metrics.push({ id: job.id, ...data.metrics, transferBytes: job.transferBytes, initMs: slot.initMs,

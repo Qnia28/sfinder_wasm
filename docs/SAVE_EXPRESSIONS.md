@@ -190,7 +190,8 @@ wantedSave: ""
 wantedSave: "ALL"
 ```
 
-all mean **no save filter**.
+all mean **no save filter**. A fixed queue such as `O` is valid in this mode.
+Only a Minimals request with a save filter needs a final bag on every branch.
 
 ## Internal fixed filters
 

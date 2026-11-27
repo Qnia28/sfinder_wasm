@@ -1,5 +1,5 @@
-import { solveExactSecondary } from './min-cover-exact-secondary.mjs';
-import { findTrivialSecondary } from './min-cover-components.mjs';
+import { solveExactSecondary, formatExactSecondaryResult, formatTrivialSecondary } from './min-cover-exact-secondary.mjs';
+import { assertSecondaryDecomposition, createSecondarySession, inspectTrivialSecondary } from './min-cover-components.mjs';
 import { WasmPcSolver } from './wasm-backend.mjs';
 import { isORToolsSupported, assertORToolsSupported } from './ortools-min-cover.mjs';
 import { prepareSecondaryEngineInput, startSecondaryEngine, raceSecondaryEngines } from './secondary-engine-runner.mjs';
@@ -49,40 +49,27 @@ export async function solveExactSecondaryAsync(coverage, options) {
   if (mode === 'rust' || (mode === 'auto' && ((options.decomposition ?? 'off') !== 'off' || !(solver instanceof WasmPcSolver) || !isORToolsSupported()))) {
     return solveExactSecondary(coverage, { ...options, deferThreshold: externalDefer ? forward : null });
   }
-  if (mode !== 'auto' && findTrivialSecondary(coverage, primary.count, qualityFor)) return solveExactSecondary(coverage, options);
-  if (mode !== 'auto' && externalDefer) return forward({ ...options, solver: undefined, qualityFor: undefined, deferThreshold: undefined, signal: undefined });
-
   const format = (result, engine, probe = null, cpStarted = false) => {
-    const baseline = solveExactSecondary(coverage, { ...options, deferThreshold: null,
-       primaryHard: engine !== 'integrated', integratedProbe: engine === 'integrated' ? result : undefined,
-       experimentalTriagePolicy: 'baseline', secondaryTrace: undefined,
-      solver: { minimumCoverAtCount: () => result } });
     const probeStates = probe?.searchedStates ?? 0;
-    return { ...baseline,
-      backend: engine === 'cpsat' ? `${primary.backend}+cpsat` : baseline.backend,
+    const metadata = {
+      backend: engine === 'cpsat' ? `${primary.backend}+cpsat` : undefined,
       qualityBackend: engine === 'cpsat' ? 'ortools-quality-cpsat' : engine === 'integrated' ? 'rust-quality-integrated' : options.primaryHard ? 'rust-quality-bnb' : 'rust-quality-threshold-fallback',
       qualityDecision: engine === 'cpsat' ? (mode === 'auto' ? 'late-cpsat-exact' : 'explicit-cpsat-exact')
         : engine === 'integrated' ? 'integrated-exact' : mode === 'threshold' ? 'explicit-threshold-exact' : options.primaryHard ? 'primary-hard-threshold-exact' : 'integrated-budget-to-threshold',
       qualitySearchedStates: probeStates + (result.searchedStates ?? 0),
+    };
+    return { ...formatExactSecondaryResult(result, options, metadata),
       ...(probe ? { integratedProbeStates: probeStates } : {}),
       secondaryRequested: mode, secondaryResolved: engine, secondaryCpStarted: cpStarted };
   };
-  if (mode === 'integrated' || mode === 'threshold') {
-    const result = solver?.minimumCoverAtCount?.(coverage, primary.count, { qualityFor, seedKeys: primaryKeys, integrated: mode === 'integrated' });
-    const payload = prepareSecondaryEngineInput(coverage, qualityFor, primary.count, primaryKeys);
-    return format(validateSecondaryWitness(payload, result), mode);
-  }
-  if (mode === 'cpsat') {
-    assertORToolsSupported();
-    const payload = prepareSecondaryEngineInput(coverage, qualityFor, primary.count, primaryKeys);
-    emit('cp-start', { limitMs:cpLimitMs, explicit:true });
-    const engine = startSecondaryEngine('cpsat', payload, { limitMs: cpLimitMs, signal });
-    try {
-      const result = await engine.promise;
-      if (!result?.completed || !result.qualityComplete || !result.tieComplete) throw new Error('CP-SAT did not prove exact quality and stable IDs within its limit');
-      emit('cp-end', { kind:'EXACT', explicit:true });
-      return format(validateSecondaryWitness(payload, result), 'cpsat', null, true);
-    } finally { await engine.stop(); }
+  if (mode !== 'auto') {
+    const decomposition = options.decomposition ?? 'off';
+    assertSecondaryDecomposition(decomposition);
+    const { result: trivial, structure } = inspectTrivialSecondary(coverage, primary.count, qualityFor);
+    if (trivial) return formatTrivialSecondary(trivial, options, structure);
+    if (externalDefer) return forward({ ...options, solver: undefined, qualityFor: undefined, deferThreshold: undefined, signal: undefined });
+    const { result, cpStarted } = await solveExplicitSecondary(coverage, options, { mode, decomposition, cpLimitMs, emit });
+    return { ...format(result, mode, null, cpStarted), secondaryStructure: structure };
   }
   return solveExactSecondary(coverage, { ...options, deferThreshold: async context => {
     if (externalDefer) return forward(context);
@@ -104,4 +91,46 @@ export async function solveExactSecondaryAsync(coverage, options) {
       ...(winner.rustFailure ? { secondaryRustFailure:winner.rustFailure } : {}),
       ...(winner.cpFailure ? { secondaryCpFailure: winner.cpFailure } : {}) };
   } });
+}
+
+async function solveExplicitSecondary(coverage, options, { mode, decomposition, cpLimitMs, emit }) {
+  const { solver, qualityFor, primary, primaryKeys, signal } = options;
+  if (mode === 'cpsat') assertORToolsSupported();
+  const session = decomposition === 'on' ? createSecondarySession(coverage, {
+    qualityFor, count: primary.count, seedKeys: primaryKeys, cardinalityProven: true, decomposition,
+  }) : null;
+  if (mode !== 'cpsat') {
+    if (session) {
+      const result = session.run({ solver, engine: mode });
+      if (!result.completed) throw new Error('invalid exact secondary cardinality');
+      return { result };
+    }
+    const result = solver?.minimumCoverAtCount?.(coverage, primary.count,
+      { qualityFor, seedKeys: primaryKeys, integrated: mode === 'integrated' });
+    const payload = prepareSecondaryEngineInput(coverage, qualityFor, primary.count, primaryKeys);
+    return { result: validateSecondaryWitness(payload, result) };
+  }
+
+  let cpStartedAt;
+  const prove = async ({ coverage, count, seedKeys }) => {
+    const payload = prepareSecondaryEngineInput(coverage, qualityFor, count, seedKeys);
+    const limitMs = cpLimitMs === null || cpStartedAt === undefined ? cpLimitMs : cpLimitMs - (performance.now() - cpStartedAt);
+    if (limitMs !== null && limitMs <= 0) throw new Error('CP-SAT did not prove exact quality and stable IDs within its limit');
+    if (cpStartedAt === undefined) {
+      cpStartedAt = performance.now();
+      emit('cp-start', { limitMs, explicit: true });
+    }
+    const engine = startSecondaryEngine('cpsat', payload, { limitMs, signal });
+    try {
+      const result = await engine.promise;
+      if (!result?.completed || !result.qualityComplete || !result.tieComplete) throw new Error('CP-SAT did not prove exact quality and stable IDs within its limit');
+      return validateSecondaryWitness(payload, result);
+    } finally { await engine.stop(); }
+  };
+  const result = session
+    ? { ...await session.runAsync(prove), qualityComplete: true, tieComplete: true }
+    : await prove({ coverage, count: primary.count, seedKeys: primaryKeys });
+  const cpStarted = cpStartedAt !== undefined;
+  if (cpStarted) emit('cp-end', { kind: 'EXACT', explicit: true });
+  return { result, cpStarted };
 }

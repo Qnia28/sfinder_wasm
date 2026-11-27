@@ -9,7 +9,7 @@ import { orderMinimalKeysByCoverage } from "./minimal-order.mjs";
 import { expandPatternCases } from "./pattern.mjs";
 import { collectCompactMinimals } from "./minimals-compact.mjs";
 import { enumerateCases, canUsePatternEnumeration } from "./pc-enumeration-engine.mjs";
-import { compileExactSaveExpression, prepareSaveCase, prepareSolutionPieceCounts, savedMultiplicityCodePrepared } from "./saves.mjs";
+import { compileMinimalsSaveFilter, prepareSaveCase, prepareSolutionPieceCounts, savedMultiplicityCodePrepared } from "./saves.mjs";
 
 function collectSaveMinimals({
   sourceFumen,
@@ -28,10 +28,8 @@ function collectSaveMinimals({
   }
   const coverage = new Map();
   const qualityIndex = new Map();
-  const saveMatches = compileExactSaveExpression(wantedSave);
+  const matchesSave = prepareSolutionSaveMatcher(wantedSave, cases);
   const byKey = new Map();
-  const saveCases = cases.map((entry) => prepareSaveCase(entry.queue, entry.lastBag));
-  const usageByKey = new Map();
   const path = enumerateCases({ board, cases, solver, useHold });
 
   if (path.mode === "pattern") {
@@ -40,15 +38,7 @@ function collectSaveMinimals({
       for (const hit of solution.coverage) {
         const entry = cases[hit.caseIndex];
         if (!entry) throw new Error(`invalid pattern coverage case ${hit.caseIndex}`);
-        if (!entry.lastBag) {
-          throw new Error(`save analysis branch ${entry.branchIndex + 1} does not end in a bag token`);
-        }
-        let usage = usageByKey.get(solution.key);
-        if (!usage) {
-          usage = prepareSolutionPieceCounts(solution);
-          usageByKey.set(solution.key, usage);
-        }
-        if (!saveMatches(savedMultiplicityCodePrepared(saveCases[hit.caseIndex], usage))) continue;
+        if (matchesSave && !matchesSave(hit.caseIndex, solution)) continue;
         let keys = coverage.get(entry.caseId);
         if (!keys) {
           keys = new Set();
@@ -65,17 +55,9 @@ function collectSaveMinimals({
     for (let caseIndex = 0; caseIndex < cases.length; caseIndex += 1) {
       const entry = cases[caseIndex];
       const solutions = path.rows[caseIndex];
-      if (!entry.lastBag) {
-        throw new Error(`save analysis branch ${entry.branchIndex + 1} does not end in a bag token`);
-      }
       for (const solution of solutions) {
         byKey.set(solution.key, solution);
-        let usage = usageByKey.get(solution.key);
-        if (!usage) {
-          usage = prepareSolutionPieceCounts(solution);
-          usageByKey.set(solution.key, usage);
-        }
-        if (!saveMatches(savedMultiplicityCodePrepared(saveCases[caseIndex], usage))) continue;
+        if (matchesSave && !matchesSave(caseIndex, solution)) continue;
         let keys = coverage.get(entry.caseId);
         if (!keys) {
           keys = new Set();
@@ -88,6 +70,21 @@ function collectSaveMinimals({
   }
 
   return { board, height, cases, queues, coverage, qualityIndex, byKey };
+}
+
+function prepareSolutionSaveMatcher(wantedSave, cases) {
+  const matches = compileMinimalsSaveFilter(wantedSave);
+  if (!matches) return null;
+  const saveCases = cases.map((entry) => prepareSaveCase(entry.queue, entry.lastBag));
+  const usageByKey = new Map();
+  return (caseIndex, solution) => {
+    let usage = usageByKey.get(solution.key);
+    if (!usage) {
+      usage = prepareSolutionPieceCounts(solution);
+      usageByKey.set(solution.key, usage);
+    }
+    return matches(savedMultiplicityCodePrepared(saveCases[caseIndex], usage));
+  };
 }
 
 function finishSaveMinimals(collected, minimal) {

@@ -93,10 +93,10 @@ export async function calculateCongruentCover({
     }
     queues=[...unique];
   }
-  const congruent = await calculateCongruent({sourceFumen,pattern,clear,blueGarbage,useHold,maxSolutions,_keepVariants:outputMode==='variants'},
+  const congruent = await calculateCongruent({sourceFumen,pattern,clear,blueGarbage,useHold,maxSolutions},
     {queues,encode:outputMode==='variants'});
-  const targets=congruent.solutions.map(solution=>({base:solution.base,operations:solution.operations,
-    ...(outputMode==='variants'?{orders:solution.orders,variants:solution.variants}:{}),comment:solution.comment,key:solution.key}));
+  // Setup uses TETRIO; the subsequent cover must derive its own Jstris orders.
+  const targets=congruent.solutions.map(({base,operations,comment,key})=>({base,operations,comment,key}));
   if(outputMode==='count'){
     const counted=await calculateTargetCoverCount({targets,pattern,clear,mode,mirror,useHold,maxBatchPrefixes});
     const {targets:coverTargets,...summary}=counted;
@@ -108,5 +108,5 @@ export async function calculateCongruentCover({
   const common={mode:result.mode,mirror:boolMirror(mirror),covered:result.covered,total:result.total,
     failed:result.failed.length,failedQueues:result.failed,percent:result.total?result.covered/result.total*100:0,coverTargets:result.targets};
   if(outputMode==='coverage')return {outputMode,pathPattern:congruent.pathPattern,analysisPattern:pattern,count:congruent.count,...common};
-  return {...congruent,solutions:congruent.solutions.map(({variants,...solution})=>solution),...common};
+  return {...congruent,...common};
 }

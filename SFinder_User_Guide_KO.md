@@ -178,7 +178,7 @@ Minimals는 성공 case를 모두 커버하는 **해법 수 K가 가장 작은 �
 ```
 
 `wantedSave`를 생략하거나 빈 문자열 또는 `ALL`로 지정하면 Save 필터를 사용하지
-않습니다.
+않습니다. 이때는 `O`처럼 마지막 bag이 없는 고정 큐도 입력할 수 있습니다.
 
 ### Save filter의 중요한 차이
 
@@ -382,10 +382,16 @@ field의 점유 셀까지 보존하도록 결정합니다. 이는 bundled Jstris
 Cover target 각각에 대해:
 
 1. cover pattern에서 실제 커버율
-2. 별도의 percent pattern에서 해당 최종 field의 PC solve율
+2. 별도의 percent pattern에서 해당 색 도면의 아래 `clear`행을 회색으로 본 PC solve율
 
 을 함께 계산해 정렬합니다. `coverPattern`과 `percentPattern`을 별도로 줄 수 있으며,
 둘 다 없으면 공통 `pattern`을 사용할 수 있습니다.
+
+일반 Cover와 달리 연속 Fumen도 페이지별로 나눕니다. 각 페이지의 배치를 포함해
+도면을 재구성한 뒤 같은 도면은 결과에 한 번만 표시합니다. percent 큐가 빈칸을
+채울 만큼 길지 않거나 빈칸 수가 4의 배수가 아니면 오류입니다. 반면 짧은 cover
+큐로 배치를 만들지 못하면 그 도면은 Cover 0%로 남습니다.
+동일한 입력 큐가 반복되면 두 출력 모드 모두 해당 횟수만큼 셉니다.
 
 ## 13. Congruent
 

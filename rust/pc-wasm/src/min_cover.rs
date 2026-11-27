@@ -1,4 +1,4 @@
-use crate::state::WasmSolver;
+use crate::{raw_input_slice, state::WasmSolver};
 use pc_core::min_cover::{
     BoundedQualityResult, exact_minimum_cardinality_cover, exact_minimum_cover,
     exact_primary_cardinality_kernel, exact_quality_cover_at_count_bounded,
@@ -9,6 +9,53 @@ use pc_core::min_cover::{
     exact_quality_cover_at_count_with_locked_prefix,
 };
 
+unsafe fn raw_cover_csr<'a>(
+    offsets_ptr: *const u32,
+    case_count: u32,
+    ids_ptr: *const u32,
+    entry_count: u32,
+    solution_count: u32,
+) -> Option<(&'a [u32], &'a [u32])> {
+    let offset_count = (case_count as usize).checked_add(1)?;
+    let offsets = unsafe { raw_input_slice(offsets_ptr, offset_count)? };
+    let ids = unsafe { raw_input_slice(ids_ptr, entry_count as usize)? };
+    if offsets.first().copied() != Some(0)
+        || offsets.last().copied() != Some(entry_count)
+        || offsets.windows(2).any(|w| w[0] > w[1])
+        || ids.iter().any(|&id| id >= solution_count)
+    {
+        return None;
+    }
+    Some((offsets, ids))
+}
+
+unsafe fn raw_cover_cases(
+    offsets_ptr: *const u32,
+    case_count: u32,
+    ids_ptr: *const u32,
+    quality_ptr: *const u32,
+    entry_count: u32,
+    solution_count: u32,
+) -> Option<Vec<Vec<(u32, u32)>>> {
+    let (offsets, ids) =
+        unsafe { raw_cover_csr(offsets_ptr, case_count, ids_ptr, entry_count, solution_count)? };
+    let qualities = if quality_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { raw_input_slice(quality_ptr, ids.len())? })
+    };
+    Some(
+        offsets
+            .windows(2)
+            .map(|row| {
+                (row[0] as usize..row[1] as usize)
+                    .map(|i| (ids[i], qualities.map_or(0, |q| q[i])))
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_primary_kernelize(
     ptr: *mut WasmSolver,
@@ -18,24 +65,18 @@ pub unsafe extern "C" fn solver_primary_kernelize(
     entry_count: u32,
     solution_count: u32,
 ) -> u32 {
-    if ptr.is_null() || offsets_ptr.is_null() || (entry_count > 0 && ids_ptr.is_null()) {
+    if ptr.is_null() {
         return u32::MAX;
     }
-    let offsets = unsafe { core::slice::from_raw_parts(offsets_ptr, case_count as usize + 1) };
-    let ids = unsafe { core::slice::from_raw_parts(ids_ptr, entry_count as usize) };
-    if offsets.first().copied() != Some(0)
-        || offsets.last().copied() != Some(entry_count)
-        || offsets.windows(2).any(|w| w[0] > w[1])
-        || ids.iter().any(|&id| id >= solution_count)
-    {
+    let Some((offsets, ids)) =
+        (unsafe { raw_cover_csr(offsets_ptr, case_count, ids_ptr, entry_count, solution_count) })
+    else {
         return u32::MAX;
-    }
-    let mut cases = Vec::with_capacity(case_count as usize);
-    for case in 0..case_count as usize {
-        let start = offsets[case] as usize;
-        let end = offsets[case + 1] as usize;
-        cases.push(ids[start..end].to_vec());
-    }
+    };
+    let cases: Vec<_> = offsets
+        .windows(2)
+        .map(|row| ids[row[0] as usize..row[1] as usize].to_vec())
+        .collect();
     let Some(kernel) = exact_primary_cardinality_kernel(&cases, solution_count as usize) else {
         return u32::MAX;
     };
@@ -132,24 +173,21 @@ pub unsafe extern "C" fn solver_min_cover_cardinality(
     entry_count: u32,
     solution_count: u32,
 ) -> u32 {
-    if ptr.is_null() || offsets_ptr.is_null() || (entry_count > 0 && ids_ptr.is_null()) {
+    if ptr.is_null() {
         return u32::MAX;
     }
-    let offsets = unsafe { core::slice::from_raw_parts(offsets_ptr, case_count as usize + 1) };
-    let ids = unsafe { core::slice::from_raw_parts(ids_ptr, entry_count as usize) };
-    if offsets.first().copied() != Some(0)
-        || offsets.last().copied() != Some(entry_count)
-        || offsets.windows(2).any(|w| w[0] > w[1])
-        || ids.iter().any(|&id| id >= solution_count)
-    {
+    let Some(cases) = (unsafe {
+        raw_cover_cases(
+            offsets_ptr,
+            case_count,
+            ids_ptr,
+            core::ptr::null(),
+            entry_count,
+            solution_count,
+        )
+    }) else {
         return u32::MAX;
-    }
-    let mut cases = Vec::with_capacity(case_count as usize);
-    for case in 0..case_count as usize {
-        let start = offsets[case] as usize;
-        let end = offsets[case + 1] as usize;
-        cases.push(ids[start..end].iter().map(|&id| (id, 0)).collect());
-    }
+    };
     let solver = unsafe { &mut *ptr };
     solver.min_cover_selected.clear();
     solver.min_cover_quality.clear();
@@ -172,34 +210,14 @@ pub unsafe extern "C" fn solver_min_cover(
     entry_count: u32,
     solution_count: u32,
 ) -> u32 {
-    if ptr.is_null() || offsets_ptr.is_null() || (entry_count > 0 && ids_ptr.is_null()) {
+    if ptr.is_null() {
         return u32::MAX;
     }
-    let offsets = unsafe { core::slice::from_raw_parts(offsets_ptr, case_count as usize + 1) };
-    let ids = unsafe { core::slice::from_raw_parts(ids_ptr, entry_count as usize) };
-    let qualities = if quality_ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { core::slice::from_raw_parts(quality_ptr, entry_count as usize) })
+    let Some(cases) = (unsafe {
+        raw_cover_cases(offsets_ptr, case_count, ids_ptr, quality_ptr, entry_count, solution_count)
+    }) else {
+        return u32::MAX;
     };
-    if offsets.first().copied() != Some(0)
-        || offsets.last().copied() != Some(entry_count)
-        || offsets.windows(2).any(|w| w[0] > w[1])
-        || ids.iter().any(|&id| id >= solution_count)
-    {
-        return u32::MAX;
-    }
-
-    let mut cases = Vec::with_capacity(case_count as usize);
-    for case in 0..case_count as usize {
-        let start = offsets[case] as usize;
-        let end = offsets[case + 1] as usize;
-        let mut row = Vec::with_capacity(end - start);
-        for index in start..end {
-            row.push((ids[index], qualities.map_or(0, |q| q[index])));
-        }
-        cases.push(row);
-    }
 
     let solver = unsafe { &mut *ptr };
     solver.min_cover_selected.clear();
@@ -232,46 +250,23 @@ pub unsafe extern "C" fn solver_min_cover_at_count_locked(
     locked_ptr: *const u32,
     locked_count: u32,
 ) -> u32 {
-    if ptr.is_null()
-        || offsets_ptr.is_null()
-        || (entry_count > 0 && ids_ptr.is_null())
-        || seed_ptr.is_null()
-        || seed_count != exact_count
-        || (locked_count > 0 && locked_ptr.is_null())
-    {
+    if ptr.is_null() || seed_count != exact_count {
         return u32::MAX;
     }
-    let offsets = unsafe { core::slice::from_raw_parts(offsets_ptr, case_count as usize + 1) };
-    let ids = unsafe { core::slice::from_raw_parts(ids_ptr, entry_count as usize) };
-    let qualities = if quality_ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { core::slice::from_raw_parts(quality_ptr, entry_count as usize) })
+    let Some(seed) = (unsafe { raw_input_slice(seed_ptr, seed_count as usize) }) else {
+        return u32::MAX;
     };
-    let seed = unsafe { core::slice::from_raw_parts(seed_ptr, seed_count as usize) };
-    let locked = if locked_count == 0 {
-        &[][..]
-    } else {
-        unsafe { core::slice::from_raw_parts(locked_ptr, locked_count as usize) }
+    let Some(locked) = (unsafe { raw_input_slice(locked_ptr, locked_count as usize) }) else {
+        return u32::MAX;
     };
-    if offsets.first().copied() != Some(0)
-        || offsets.last().copied() != Some(entry_count)
-        || offsets.windows(2).any(|w| w[0] > w[1])
-        || ids.iter().any(|&id| id >= solution_count)
-        || seed.iter().any(|&id| id >= solution_count)
-    {
+    if seed.iter().any(|&id| id >= solution_count) {
         return u32::MAX;
     }
-    let mut cases = Vec::with_capacity(case_count as usize);
-    for case in 0..case_count as usize {
-        let start = offsets[case] as usize;
-        let end = offsets[case + 1] as usize;
-        let mut row = Vec::with_capacity(end - start);
-        for index in start..end {
-            row.push((ids[index], qualities.map_or(0, |q| q[index])));
-        }
-        cases.push(row);
-    }
+    let Some(cases) = (unsafe {
+        raw_cover_cases(offsets_ptr, case_count, ids_ptr, quality_ptr, entry_count, solution_count)
+    }) else {
+        return u32::MAX;
+    };
     let solver = unsafe { &mut *ptr };
     solver.min_cover_selected.clear();
     solver.min_cover_quality.clear();
@@ -309,40 +304,20 @@ unsafe fn solver_min_cover_at_count_bounded_impl(
     if !ptr.is_null() {
         unsafe { &mut *ptr }.min_cover_proven_prefix.clear();
     }
-    if ptr.is_null()
-        || offsets_ptr.is_null()
-        || (entry_count > 0 && ids_ptr.is_null())
-        || seed_ptr.is_null()
-        || seed_count != exact_count
-    {
+    if ptr.is_null() || seed_count != exact_count {
         return MIN_COVER_ERROR;
     }
-    let offsets = unsafe { core::slice::from_raw_parts(offsets_ptr, case_count as usize + 1) };
-    let ids = unsafe { core::slice::from_raw_parts(ids_ptr, entry_count as usize) };
-    let qualities = if quality_ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { core::slice::from_raw_parts(quality_ptr, entry_count as usize) })
+    let Some(seed) = (unsafe { raw_input_slice(seed_ptr, seed_count as usize) }) else {
+        return MIN_COVER_ERROR;
     };
-    let seed = unsafe { core::slice::from_raw_parts(seed_ptr, seed_count as usize) };
-    if offsets.first().copied() != Some(0)
-        || offsets.last().copied() != Some(entry_count)
-        || offsets.windows(2).any(|w| w[0] > w[1])
-        || ids.iter().any(|&id| id >= solution_count)
-        || seed.iter().any(|&id| id >= solution_count)
-    {
+    if seed.iter().any(|&id| id >= solution_count) {
         return MIN_COVER_ERROR;
     }
-    let mut cases = Vec::with_capacity(case_count as usize);
-    for case in 0..case_count as usize {
-        let start = offsets[case] as usize;
-        let end = offsets[case + 1] as usize;
-        let mut row = Vec::with_capacity(end - start);
-        for index in start..end {
-            row.push((ids[index], qualities.map_or(0, |q| q[index])));
-        }
-        cases.push(row);
-    }
+    let Some(cases) = (unsafe {
+        raw_cover_cases(offsets_ptr, case_count, ids_ptr, quality_ptr, entry_count, solution_count)
+    }) else {
+        return MIN_COVER_ERROR;
+    };
     let solver = unsafe { &mut *ptr };
     solver.min_cover_selected.clear();
     solver.min_cover_quality.clear();
@@ -428,40 +403,20 @@ unsafe fn solver_min_cover_at_count_integrated_bounded_impl(
     candidate_dominance: bool,
     partition_siblings: bool,
 ) -> u32 {
-    if ptr.is_null()
-        || offsets_ptr.is_null()
-        || (entry_count > 0 && ids_ptr.is_null())
-        || seed_ptr.is_null()
-        || seed_count != exact_count
-    {
+    if ptr.is_null() || seed_count != exact_count {
         return MIN_COVER_ERROR;
     }
-    let offsets = unsafe { core::slice::from_raw_parts(offsets_ptr, case_count as usize + 1) };
-    let ids = unsafe { core::slice::from_raw_parts(ids_ptr, entry_count as usize) };
-    let qualities = if quality_ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { core::slice::from_raw_parts(quality_ptr, entry_count as usize) })
+    let Some(seed) = (unsafe { raw_input_slice(seed_ptr, seed_count as usize) }) else {
+        return MIN_COVER_ERROR;
     };
-    let seed = unsafe { core::slice::from_raw_parts(seed_ptr, seed_count as usize) };
-    if offsets.first().copied() != Some(0)
-        || offsets.last().copied() != Some(entry_count)
-        || offsets.windows(2).any(|w| w[0] > w[1])
-        || ids.iter().any(|&id| id >= solution_count)
-        || seed.iter().any(|&id| id >= solution_count)
-    {
+    if seed.iter().any(|&id| id >= solution_count) {
         return MIN_COVER_ERROR;
     }
-    let mut cases = Vec::with_capacity(case_count as usize);
-    for case in 0..case_count as usize {
-        let start = offsets[case] as usize;
-        let end = offsets[case + 1] as usize;
-        let mut row = Vec::with_capacity(end - start);
-        for index in start..end {
-            row.push((ids[index], qualities.map_or(0, |q| q[index])));
-        }
-        cases.push(row);
-    }
+    let Some(cases) = (unsafe {
+        raw_cover_cases(offsets_ptr, case_count, ids_ptr, quality_ptr, entry_count, solution_count)
+    }) else {
+        return MIN_COVER_ERROR;
+    };
     let solver = unsafe { &mut *ptr };
     solver.min_cover_selected.clear();
     solver.min_cover_quality.clear();
@@ -647,5 +602,57 @@ pub unsafe extern "C" fn solver_min_cover_searched_states(ptr: *mut WasmSolver) 
         0
     } else {
         unsafe { &*ptr }.min_cover_searched_states
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ptr::null;
+
+    #[test]
+    fn empty_cover_accepts_an_empty_seed_and_replaces_previous_results() {
+        let mut solver = WasmSolver::new(2);
+        let ptr = &raw mut solver;
+        let offsets = [0, 1];
+        let ids = [0];
+        let qualities = [3];
+        let empty_offsets = [0];
+        let empty_ids: [u32; 0] = [];
+
+        unsafe {
+            assert_eq!(
+                solver_min_cover(ptr, offsets.as_ptr(), 1, ids.as_ptr(), qualities.as_ptr(), 1, 1),
+                1
+            );
+            assert_eq!(solver_min_cover_selected(ptr, 0), 0);
+            assert_eq!(solver_min_cover_quality_len(ptr), 1);
+            assert_eq!(
+                solver_min_cover_at_count_locked(
+                    ptr, empty_offsets.as_ptr(), 0, empty_ids.as_ptr(), null(), 0, 1,
+                    0, null(), 0, null(), 0,
+                ),
+                0
+            );
+            assert_eq!(solver_min_cover_selected(ptr, 0), u32::MAX);
+            assert_eq!(solver_min_cover_quality_len(ptr), 0);
+            assert_eq!(solver_min_cover_searched_states(ptr), 0);
+
+            assert_eq!(
+                solver_min_cover_at_count_progress_bounded(
+                    ptr, empty_offsets.as_ptr(), 0, empty_ids.as_ptr(), null(), 0, 1,
+                    0, null(), 0, 0,
+                ),
+                0
+            );
+            assert_eq!(solver_min_cover_proven_prefix_len(ptr), 0);
+            assert_eq!(
+                solver_min_cover_at_count_integrated_bounded(
+                    ptr, empty_offsets.as_ptr(), 0, empty_ids.as_ptr(), null(), 0, 1,
+                    0, null(), 0, 0,
+                ),
+                0
+            );
+        }
     }
 }

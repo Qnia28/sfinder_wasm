@@ -94,7 +94,7 @@ Saves also accepts `expression#alias` as display metadata.
 Minimals finds the exact smallest number K of solutions that covers every case
 that satisfies the PC/save filter.
 
-Omitted/empty `wantedSave` and `ALL` all mean no save filter.
+Omitted/empty `wantedSave` and `ALL` all mean no save filter. A fixed queue such as `O` does not need a final bag in this mode.
 
 Unlike Saves, Minimals evaluates one concrete solution's exact saved multiset at
 a time. Therefore for that one outcome, `^X` and `!X` are equivalent, as are
@@ -182,6 +182,12 @@ histories, a continuous six-row TST history whose upper blockers are required
 for the rotation path, mirrored spot checks, and a legacy congruent-cover TSM
 fixture. Operation-history height selection preserves occupied cells from every
 page, not only the operation coordinates.
+
+Coverpercent treats each page as its own drawing, including the page's
+operation. It evaluates PC chances on the bottom `clear` rows of the
+reassembled drawing and displays identical drawings once. A short percent
+queue is an input error; a short cover queue can yield 0% coverage. Repeated
+input queues retain their weights in both output modes.
 
 Congruent treats colored Fumen cells as a fill region and finds alternative
 reachable piece decompositions. Gray/X is base garbage unless `blueGarbage` is

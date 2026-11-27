@@ -51,7 +51,7 @@ export function calculatePerSaveMinimals({sourceFumen,pattern,solver,useHold=tru
   const badQueue=queues.find(entry=>entry.queue.length!==geometry.expectedQueueLength);
   if(badQueue){
     throw new PerSaveMinimalsInputError(
-      `queue length is incompatible with this board: expected see${geometry.expectedQueueLength} `+
+      `queue length is incompatible with this board: expected ${geometry.expectedQueueLength} `+
       `(${geometry.piecesNeeded} pieces needed + 1 save), got ${badQueue.queue.length}`,
     );
   }
@@ -80,7 +80,7 @@ export function encodePerSaveMinimals({sourceFumen,title='',calculation},sourceP
 
 export async function calculatePerSaveMinimalsAsync({
   sourceFumen,pattern,solver,useHold=true,targetLines,clear,candidateLimit=16,
-  primary=undefined,Primary=undefined,exactHumanQuality=undefined,useHiGHS="auto",UseHiGHS=undefined,fastStateBudget=undefined,
+  primary=undefined,Primary=undefined,exactHumanQuality=undefined,useHiGHS=undefined,UseHiGHS=undefined,fastStateBudget=undefined,
   tinyExactMaxCandidates=48,includeCoverage=true,secondaryWorkers='auto',filterWorkers=0,signal=null,secondary='auto',
   fastPolicy=DEFAULT_FAST_POLICY,fastPreviewBudget=undefined,fastGraceBudget=undefined,fastDiagnostics=false,
 },context){
@@ -92,14 +92,14 @@ export async function calculatePerSaveMinimalsAsync({
   const badQueue=queues.find(entry=>entry.queue.length!==geometry.expectedQueueLength);
   if(badQueue){
     throw new PerSaveMinimalsInputError(
-      `queue length is incompatible with this board: expected see${geometry.expectedQueueLength} `+
+      `queue length is incompatible with this board: expected ${geometry.expectedQueueLength} `+
       `(${geometry.piecesNeeded} pieces needed + 1 save), got ${badQueue.queue.length}`,
     );
   }
   return{
     ...await calculatePerSaveMinimalsFromBoardAsync({
       board:geometry.board,queues,solver,useHold,candidateLimit,
-      exactHumanQuality:policy.exactQuality,primary:primary??Primary,useHiGHS:UseHiGHS??useHiGHS,fastStateBudget,tinyExactMaxCandidates,includeCoverage,secondaryWorkers,filterWorkers,signal,secondary:policy.engine,
+      exactHumanQuality:policy.exactQuality,primary:primary??Primary,useHiGHS:useHiGHS??UseHiGHS??"auto",fastStateBudget,tinyExactMaxCandidates,includeCoverage,secondaryWorkers,filterWorkers,signal,secondary:policy.engine,
       fastPolicy,fastPreviewBudget,fastGraceBudget,fastDiagnostics,
     }),
     targetLines:geometry.targetLines,

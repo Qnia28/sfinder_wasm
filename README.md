@@ -1,6 +1,6 @@
 # sfinder-wasm
 
-**sfinder-wasm 3.2.1**
+**sfinder-wasm 3.2.2**
 
 `sfinder-wasm` is a browser-native Rust/WebAssembly implementation of selected
 Tetris Perfect Clear analysis workflows. It reproduces the intended output
@@ -18,7 +18,17 @@ repository.
 
 See `docs/API_REFERENCE.md` for APIs and compatibility notes.
 
-## What's new in 3.2.1
+## What's new in 3.2.2
+
+- Cover now recognizes T-spin Minis on two-row boards. Cover-percent evaluates
+  each Fumen page separately and reports queues too short for a diagram.
+- Unfiltered Minimals accepts fixed queues without last-bag metadata. Exact
+  Minimals now respects the selected engine when solving independent components.
+- Fourth rejects blocks above the requested height. Congruent distinguishes
+  untileable pages from an exceeded solution limit.
+- Corrected TETR.IO I-piece kicks and kept setup and Cover movement rules distinct.
+
+## Previous release: 3.2.1
 
 - Fixed save-expression whitespace handling and syntax validation.
 - Fixed colored Cover targets across line clears and static input height validation.

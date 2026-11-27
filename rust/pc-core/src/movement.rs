@@ -230,6 +230,7 @@ pub(crate) fn add_rotation_frontier(
             let mut remaining = frontier[o];
             if dir == 2 {
                 let half: &[(i8, i8)] = match physics {
+                    Physics::Tetrio if p == Piece::I => &HALF[o],
                     Physics::Jstris => &HALF[o],
                     Physics::Tetrio => &TETRIO_HALF[o],
                 };
@@ -433,6 +434,8 @@ const RAW_I_CW: [[(i8, i8); 5]; 4] = [
     [(-1, 0), (1, 0), (-2, 0), (1, 1), (-2, -2)],
     [(0, 1), (1, 1), (-2, 1), (1, -1), (-2, 2)],
 ];
+// tetrio180.properties changes only N -> E in the clockwise I table.
+const RAW_I_NE_TETRIO: [(i8, i8); 5] = [(1, 0), (2, 0), (-1, 0), (-1, -1), (2, 2)];
 // Exact per-orientation CCW rows from the properties files: NW, EN, SE, WS.
 const RAW_I_CCW: [[(i8, i8); 5]; 4] = [
     // N -> W (I.NW)
@@ -479,6 +482,9 @@ pub(crate) fn raw_kicks(p: Piece, o: usize, dir: i8, physics: Physics) -> &'stat
             return &RAW_I_180[o];
         }
         if dir == 1 {
+            if physics == Physics::Tetrio && o == 0 {
+                return &RAW_I_NE_TETRIO;
+            }
             return &RAW_I_CW[o];
         }
         return match physics {
@@ -546,6 +552,7 @@ fn origin_harddrop_reachable(
     true
 }
 
+const EXACT_APPEAR_Y: i8 = 24;
 const EXACT_X_MIN: i8 = -4;
 const EXACT_X_MAX: i8 = 13;
 const EXACT_Y_MIN: i8 = -4;
@@ -593,7 +600,6 @@ fn origin_state_reachable(
     height: u8,
     physics: Physics,
 ) -> bool {
-    let appear_y = 24i8;
     let mut stack = [ExactState { o: 0, x: 0, y: 0 }; EXACT_STATE_COUNT];
     let mut stack_len = 0usize;
     let mut seen = [0u64; EXACT_SEEN_WORDS];
@@ -604,7 +610,9 @@ fn origin_state_reachable(
         stack_len -= 1;
         let st = stack[stack_len];
         let (_, _, _, max_y) = origin_bounds(p, st.o);
-        if st.y + max_y >= appear_y || origin_harddrop_reachable(board, p, st, height, appear_y) {
+        if st.y + max_y >= EXACT_APPEAR_Y
+            || origin_harddrop_reachable(board, p, st, height, EXACT_APPEAR_Y)
+        {
             return true;
         }
         let up = ExactState {
@@ -732,9 +740,9 @@ pub fn tspin_kind_exact(board: u64, target_cells: u64, height: u8, physics: Phys
                     x: st.x - dx,
                     y: st.y - dy,
                 };
-                let (_, _, min_y, max_y) = origin_bounds(p, po);
-                if prev.y + min_y < 0
-                    || prev.y + max_y >= height as i8
+                // SFinder bounds the pre-rotation mino by the spawn height, not the lock domain.
+                let (_, _, _, max_y) = origin_bounds(p, po);
+                if prev.y + max_y >= EXACT_APPEAR_Y
                     || origin_collides(board, p, po, prev.x, prev.y, height)
                 {
                     continue;

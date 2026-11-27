@@ -106,14 +106,21 @@ export function savedString(queue,solution,analysis){return saveMaskToString(sav
 function containsSubsequence(save,want){let i=0;for(const p of save){if(p===want[i])i++;if(i===want.length)return true}return want.length===0}
 function evaluateSaveExpressionRaw(save,expr){
   expr=expr.trim();
-  let depth=0;
+  let depth=0,inRegex=false,inClass=false,and=-1;
   for(let i=0;i<expr.length-1;i++){
-    if(expr[i]==='(')depth++;else if(expr[i]===')')depth--;else if(depth===0&&expr.slice(i,i+2)==='||')return evaluateSaveExpressionRaw(save,expr.slice(0,i))||evaluateSaveExpressionRaw(save,expr.slice(i+2));
+    const c=expr[i];
+    if(inRegex){
+      if(c==='\\')i++;
+      else if(c==='[')inClass=true;
+      else if(c===']')inClass=false;
+      else if(c==='/'&&!inClass)inRegex=false;
+    }else if(c==='/')inRegex=true;
+    else if(c==='(')depth++;
+    else if(c===')')depth--;
+    else if(depth===0&&c==='|'&&expr[i+1]==='|')return evaluateSaveExpressionRaw(save,expr.slice(0,i))||evaluateSaveExpressionRaw(save,expr.slice(i+2));
+    else if(depth===0&&and<0&&c==='&'&&expr[i+1]==='&')and=i;
   }
-  depth=0;
-  for(let i=0;i<expr.length-1;i++){
-    if(expr[i]==='(')depth++;else if(expr[i]===')')depth--;else if(depth===0&&expr.slice(i,i+2)==='&&')return evaluateSaveExpressionRaw(save,expr.slice(0,i))&&evaluateSaveExpressionRaw(save,expr.slice(i+2));
-  }
+  if(and>=0)return evaluateSaveExpressionRaw(save,expr.slice(0,and))&&evaluateSaveExpressionRaw(save,expr.slice(and+2));
   if(expr.startsWith('!'))return!evaluateSaveExpressionRaw(save,expr.slice(1));
   if(expr.startsWith('(')&&expr.endsWith(')'))return evaluateSaveExpressionRaw(save,expr.slice(1,-1));
   if(expr.startsWith('/')&&expr.endsWith('/'))return new RegExp(expr.slice(1,-1)).test(save);
@@ -413,9 +420,9 @@ export function compareExactSaveStrings(a,b){
 // scalar: one exact save multiset in, one boolean out.  Results are memoized by
 // compact multiplicity code so broad pattern paths do not allocate strings for
 // repeated states.
-export function compileExactSaveExpression(expr){
+export function compileMinimalsSaveFilter(expr){
   const raw=String(expr??'').trim();
-  if(!raw||raw.toUpperCase()==='ALL')return()=>true;
+  if(!raw||raw.toUpperCase()==='ALL')return null;
   const{expression}=parseSaveExpressionSpec(raw);
   let predicate=exactExpressionPredicates.get(expression);
   if(predicate)return predicate;
@@ -431,6 +438,10 @@ export function compileExactSaveExpression(expr){
   predicateMemos.set(predicate,cache);
   retainBounded(exactExpressionPredicates,expression,predicate);
   return predicate;
+}
+
+export function compileExactSaveExpression(expr){
+  return compileMinimalsSaveFilter(expr)??(()=>true);
 }
 
 // Save sets have only 2^7 possible values.  Compile each expression once and

@@ -1,10 +1,14 @@
 import { calculateChanceCountFromBoard } from './chance-feature.mjs';
-import { encoder } from "tetris-fumen";
-import { calculateCover } from "./batch-cover-feature.mjs";
+import { decoder, encoder } from "tetris-fumen";
+import { calculateTargetCover } from "./batch-cover-feature.mjs";
+import { calculateTargetCoverCount } from "./batch-cover-count-feature.mjs";
+import { coverPercentTargets } from "./cover-percent-targets.mjs";
+import { boardMask, MAX_HEIGHT, popcount } from "./board.mjs";
+import { validateTargetLines } from "./pc-input.mjs";
 import { pcSolver, solutionFromOps } from "./batch-feature-common.mjs";
 import { solutionPage } from "./fumen.mjs";
 import { solveQueuesExistence } from "./pc-enumeration-engine.mjs";
-import { expandPattern } from "./pattern.mjs";
+import { expandPattern, parsePattern } from "./pattern.mjs";
 
 export async function calculateCoverPercent({
   sourceFumen,
@@ -24,26 +28,24 @@ export async function calculateCoverPercent({
   const percentInput = percentPattern ?? pattern;
   if (!coverInput || !percentInput) throw new Error("cover and percent patterns are required");
 
-  const cover = await calculateCover({
-    sourceFumen,
-    pattern: coverInput,
-    clear,
-    mode,
-    mirror,
-    useHold,
-    outputMode: countOnly ? "count" : "coverage",
-    maxBatchPrefixes,
-  });
+  validateTargetLines(clear);
+  const targets = coverPercentTargets(decoder.decode(sourceFumen), clear);
+  const coverArgs = { targets, pattern: coverInput, clear, mode, mirror, useHold, maxBatchPrefixes };
+  const cover = countOnly ? await calculateTargetCoverCount(coverArgs)
+    : await calculateTargetCover({ ...coverArgs, outputMode: 'coverage' });
   const percentQueues = countOnly ? null : expandPattern(percentInput);
+  const percentDepth = percentQueues?.[0]?.length ?? parsePattern(percentInput).depth;
   const solver = await pcSolver(clear);
   try {
-    const rows = [];
+    const byDrawing = new Map();
     const solveCache = new Map();
     for (const target of cover.targets) {
-      const occupied = target.base | target.operations.reduce((mask, operation) => mask | operation.mask, 0n);
+      // Java percent reads only the bottom `clear` rows of the assembled gray drawing.
+      const occupied = (target.base | target.operations.reduce((mask, operation) => mask | operation.mask, 0n)) & boardMask(clear);
       const cacheKey = occupied.toString(16);
       let solve = solveCache.get(cacheKey);
       if (solve === undefined) {
+        validatePercentDepth(occupied, clear, percentDepth);
         solve = countOnly ? calculateChanceCountFromBoard({board:occupied,pattern:percentInput,clear,solver,useHold,maxBatchPrefixes}) : solveQueuesExistence({
           board: occupied,
           queues: percentQueues,
@@ -53,7 +55,7 @@ export async function calculateCoverPercent({
         solveCache.set(cacheKey, solve);
       }
       const solution = solutionFromOps(target.operations);
-      rows.push({
+      byDrawing.set(`${target.base}:${solution.key}`, {
         solution,
         base: target.base,
         mirror: !!target.mirror,
@@ -65,17 +67,14 @@ export async function calculateCoverPercent({
         ...(countOnly ? {coveredExact:target.coverageExact,solveExact:solve.successExact,solveTotalExact:solve.totalExact} : {}),
       });
     }
-    rows.sort((left, right) => countOnly
-      ? (BigInt(left.solveExact)>BigInt(right.solveExact)?-1:BigInt(left.solveExact)<BigInt(right.solveExact)?1:
-         BigInt(left.coveredExact)>BigInt(right.coveredExact)?-1:BigInt(left.coveredExact)<BigInt(right.coveredExact)?1:0)
-      : (
-      right.solvePercent - left.solvePercent || right.coverPercent - left.coverPercent
-    ));
+    const rows = [...byDrawing.values()];
+    // The wrapper ranks Java's two-decimal Solve rates; equal rates keep input order.
+    rows.sort((left, right) => Math.round(right.solvePercent * 100) - Math.round(left.solvePercent * 100));
     const fumen = encoder.encode(rows.map((row) => solutionPage(
       row.base,
       row.solution,
       `Cover: ${Number(row.coverPercent.toFixed(2))}, Solve: ${Number(row.solvePercent.toFixed(2))}`,
-      clear,
+      MAX_HEIGHT,
     )));
     return {
       ...(countOnly ? {outputMode,totalExact:cover.totalExact,coveredExact:cover.coveredExact,failedExact:cover.failedExact} : {}),
@@ -92,4 +91,10 @@ export async function calculateCoverPercent({
   } finally {
     solver.close();
   }
+}
+
+function validatePercentDepth(occupied, clear, depth) {
+  const empty = clear * 10 - popcount(occupied);
+  if (empty % 4) throw new RangeError(`Empty block in field should be multiples of 4: EmptyCount=${empty}`);
+  if (depth < empty / 4) throw new RangeError(`Should specify equal to or more than ${empty / 4} pieces: CurrentPieces=${depth}`);
 }

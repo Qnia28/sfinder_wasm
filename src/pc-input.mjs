@@ -63,7 +63,7 @@ export function exactQueue(pattern, expectedLength, requestName = "single-queue 
   const queue = queues[0];
   if (queue.length !== expectedLength) {
     throw new Error(
-      `queue length is incompatible with this board: expected see${expectedLength}, got ${queue.length}`,
+      `queue length is incompatible with this board: expected ${expectedLength}, got ${queue.length}`,
     );
   }
   return queue;

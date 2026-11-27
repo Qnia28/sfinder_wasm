@@ -40,9 +40,9 @@ export class WasmPcSolver {
   }
 
   loadLegal(bytes) {
-    const pointer = this.e.wasm_alloc(bytes.length);
-    new Uint8Array(this.e.memory.buffer, pointer, bytes.length).set(bytes);
+    const pointer = wasmU32(this.e.wasm_alloc(bytes.length));
     try {
+      new Uint8Array(this.e.memory.buffer, pointer, bytes.length).set(bytes);
       if (!this.e.solver_load_legal_pack(this.ptr, pointer, bytes.length)) {
         throw new Error("invalid legal-board pack");
       }

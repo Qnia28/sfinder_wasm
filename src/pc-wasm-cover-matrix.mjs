@@ -1,4 +1,5 @@
 import { numericPrepared, numericPacked } from "./numeric-cover-data.mjs";
+import { wasmU32 } from "./pc-wasm-abi.mjs";
 import { requirePositiveQuality } from "./quality-contract.mjs";
 
 export function packNumericIdRows(rawCases, { filterEmpty = false } = {}) {
@@ -96,7 +97,7 @@ export function allocateWasmU32Buffers(owner, arrays) {
   };
   try {
     for (const [name, values] of entries) {
-      const pointer = owner.e.wasm_alloc_u32(values.length);
+      const pointer = wasmU32(owner.e.wasm_alloc_u32(values.length));
       pointers[name] = pointer;
       allocated.push([name, values.length]);
       if (values.length) new Uint32Array(owner.e.memory.buffer, pointer, values.length).set(values);

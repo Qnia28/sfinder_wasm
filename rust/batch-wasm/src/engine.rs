@@ -1,5 +1,5 @@
 use pc_core::queue_trie::{QueueTrie, QueueTrieScratch};
-use pc_core::{CELLS, FULL_ROW, FastSet, Physics, Piece, normalize_after_placement};
+use pc_core::{CELLS, FULL_ROW, FastSet, Physics, Piece, board_mask, normalize_after_placement};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -1510,28 +1510,37 @@ fn run_congruent(
     ws: &mut BatchWorkspace,
     base: u64,
     fill: u64,
-    height: u8,
+    height: u32,
     physics: Physics,
     use_hold: bool,
     max_solutions: usize,
 ) -> bool {
-    if !(2..=6).contains(&height) || max_solutions == 0 || !fill.count_ones().is_multiple_of(4) {
+    ws.congruent.clear();
+    ws.order_fallback = false;
+    if !(2..=6).contains(&height) || max_solutions == 0 {
         return false;
     }
-    if ws.tiling_engine == 1 || (ws.tiling_engine == 0 && fill.count_ones() <= 16) {
+    let height = height as u8;
+    if fill & !board_mask(height) != 0 {
+        return false;
+    }
+    let cells = fill.count_ones();
+    if !cells.is_multiple_of(4) {
+        return true;
+    }
+    if ws.tiling_engine == 1 || (ws.tiling_engine == 0 && cells <= 16) {
         return run_congruent_scalar(ws, base, fill, height, physics, use_hold, max_solutions);
     }
     let max_counts = max_piece_counts(&ws.queues);
     let roots: Vec<_> = pc_core::PcSolver::pattern_multiset_roots(
         &ws.queues.iter().map(|q| q.0).collect::<Vec<_>>(),
         &ws.queues.iter().map(|q| q.1).collect::<Vec<_>>(),
-        (fill.count_ones() / 4) as u8,
+        (cells / 4) as u8,
         use_hold,
     )
     .into_iter()
     .collect();
     if roots.is_empty() {
-        ws.congruent.clear();
         return true;
     }
     let mut placements = Vec::new();
@@ -1586,20 +1595,23 @@ fn run_engine(
     coverage_only: bool,
     ws: &mut BatchWorkspace,
     base: u64,
-    height: u8,
+    height: u32,
     physics: Physics,
-    mode: u8,
+    mode: u32,
     use_hold: bool,
 ) -> bool {
     ws.frontier_fallback = false;
+    if !(2..=6).contains(&height) || ws.operations.len() > MAX_OPERATIONS || mode > 15 {
+        return false;
+    }
     run_engine_projection(
         coverage_only,
         coverage_only,
         ws,
         base,
-        height,
+        height as u8,
         physics,
-        mode,
+        mode as u8,
         use_hold,
     )
 }
@@ -1615,9 +1627,6 @@ fn run_engine_projection(
     mode: u8,
     use_hold: bool,
 ) -> bool {
-    if !(2..=6).contains(&height) || ws.operations.len() > MAX_OPERATIONS || mode > 15 {
-        return false;
-    }
     if ws.queues.is_empty() {
         if coverage_only {
             ws.covered.clear();
@@ -1757,7 +1766,7 @@ pub extern "C" fn batch_engine_reset() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn batch_engine_add_operation(piece: u32, mask: u64) -> u32 {
-    let Some(piece) = Piece::from_u8(piece as u8) else {
+    let Some(&piece) = Piece::ALL.get(piece as usize) else {
         return 0;
     };
     WORKSPACE.with(|cell| {
@@ -1798,9 +1807,9 @@ pub extern "C" fn batch_engine_run(
             false,
             &mut ws,
             base,
-            height as u8,
+            height,
             physics(physics_id),
-            mode as u8,
+            mode,
             use_hold != 0,
         ) {
             return u32::MAX;
@@ -1820,13 +1829,11 @@ pub extern "C" fn batch_congruent_run(
 ) -> u32 {
     WORKSPACE.with(|cell| {
         let mut ws = cell.borrow_mut();
-        ws.congruent.clear();
-        ws.order_fallback = false;
         if !run_congruent(
             &mut ws,
             base,
             fill,
-            height as u8,
+            height,
             physics(physics_id),
             use_hold != 0,
             max_solutions as usize,
@@ -1968,9 +1975,9 @@ pub extern "C" fn batch_engine_run_coverage(
             true,
             &mut ws,
             base,
-            height as u8,
+            height,
             physics(physics_id),
-            mode as u8,
+            mode,
             use_hold != 0,
         ) {
             return u32::MAX;
@@ -2231,9 +2238,6 @@ fn run_congruent_scalar(
     use_hold: bool,
     max_solutions: usize,
 ) -> bool {
-    if !(2..=6).contains(&height) || max_solutions == 0 || !fill.count_ones().is_multiple_of(4) {
-        return false;
-    }
     let max_counts = max_piece_counts(&ws.queues);
     let mut by_cell: [Vec<BatchOperation>; 60] = std::array::from_fn(|_| Vec::new());
     for piece in Piece::ALL {

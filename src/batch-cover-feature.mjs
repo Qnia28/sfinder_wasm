@@ -18,9 +18,13 @@ export async function calculateCover({
   if (outputMode === 'count') return calculateCoverCount({ sourceFumen, pattern, clear, mode, mirror, useHold, maxBatchPrefixes });
   validateTargetLines(clear);
   if (!['variants', 'coverage'].includes(outputMode)) throw new RangeError(`unsupported cover outputMode '${outputMode}'`);
+  return calculateTargetCover({ sourceFumen, pattern, clear, mode, mirror, useHold, outputMode });
+}
+
+export async function calculateTargetCover({ sourceFumen, targets, pattern, clear, mode, mirror, useHold, outputMode }) {
   const finderPattern = queuesForFinder(pattern);
   const queues = expandPatternCasesInternal(finderPattern);
-  const targets = decodedTargets(sourceFumen, clear);
+  targets ??= decodedTargets(sourceFumen, clear);
   const heights = [...new Set(targets.map((target) => target._batchHeight ?? clear))];
   const reachabilityByHeight = new Map();
   for (const height of heights) {

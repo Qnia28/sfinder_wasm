@@ -88,7 +88,7 @@ export function refineMinimumCoverQuality(prepared, initialSelected, { maxPasses
     if (ids.length === 1) forced[ids[0]] = 1;
     for (const [id, q] of cases[ci]) {
       const index = id * caseCount + ci;
-      dense[index] = qualityRankOf.get(q >>> 0);
+      dense[index] = Math.max(dense[index], qualityRankOf.get(q >>> 0));
       if (!covers[index]) candidateCases[id].push(ci);
       covers[index] = 1;
     }

@@ -1,5 +1,5 @@
 import { solveExactSecondaryAsync, normalizeSecondary } from "./min-cover-three-engine.mjs";
-import {primaryRequest, selectPrimaryBackend} from "./primary-backend.mjs";
+import {primaryRequest, selectPrimaryBackend, rustQualityCoverBackend} from "./primary-backend.mjs";
 import {isORToolsSupported, solveORToolsCardinalityKernel} from "./ortools-min-cover.mjs";
 import { minimumCover } from "./min-cover.mjs";
 import { assertQualityProvider } from "./quality-contract.mjs";
@@ -256,7 +256,7 @@ export async function minimumCoverAsync(coverage, {
       minimumCoverKernelEntries: kernelStats.entries,
       primarySearchedStates: primary.searchedStates ?? 0,
       qualitySearchedStates: 0,
-      fastProbeBudget: qualityMode === '2x2' ? null : FAST_EXACT_STATE_BUDGET,
+      fastProbeBudget: qualityMode === '2x2' ? null : budgets.integrated,
       fastProbeStates: 0,
       fastFallback: qualityMode !== '2x2',
       fastDecision: qualityMode === '2x2' ? "explicit-2x2" : "primary-hard",
@@ -309,7 +309,7 @@ function solveFastQuality({ prepared, primary, primaryKeys, requestedPrimary, re
     return {
       ...dominancePreview,
       searchedStates: (primary.searchedStates ?? 0) + (dominancePreview.searchedStates ?? 0),
-      backend: primary.backend === "highs" ? "highs+rust" : primary.backend === "kernel" ? "kernel+rust" : "rust",
+      backend: rustQualityCoverBackend(primary.backend),
       cardinalityBackend: primary.backend,
       qualityBackend: "fast-dominance-exact",
       qualityExact: true,
@@ -347,7 +347,7 @@ function solveFastQuality({ prepared, primary, primaryKeys, requestedPrimary, re
     return {
       ...probe,
       searchedStates: (primary.searchedStates ?? 0) + (dominancePreview?.searchedStates ?? 0) + (probe.searchedStates ?? 0),
-      backend: primary.backend === "highs" ? "highs+rust" : primary.backend === "kernel" ? "kernel+rust" : "rust",
+      backend: rustQualityCoverBackend(primary.backend),
       cardinalityBackend: primary.backend,
       qualityBackend: "fast-integrated-exact",
       qualityExact: true,
@@ -390,7 +390,7 @@ function solveFastQuality({ prepared, primary, primaryKeys, requestedPrimary, re
     return {
       ...thresholdProbe,
       searchedStates: (primary.searchedStates ?? 0) + (dominancePreview?.searchedStates ?? 0) + (probe?.searchedStates ?? 0) + (thresholdProbe.searchedStates ?? 0),
-      backend: primary.backend === "highs" ? "highs+rust" : primary.backend === "kernel" ? "kernel+rust" : "rust",
+      backend: rustQualityCoverBackend(primary.backend),
       cardinalityBackend: primary.backend,
       qualityBackend: "fast-threshold-exact",
       qualityExact: true,

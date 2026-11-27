@@ -1,5 +1,28 @@
 use super::*;
 
+#[test]
+fn congruent_untileable_fill_clears_results_without_reporting_a_limit() {
+    batch_engine_reset();
+    assert_eq!(batch_engine_add_queue(Piece::O as u64, 1), 1);
+    let square = 3 | (3 << 10);
+    assert_eq!(batch_congruent_run(0, square, 2, 0, 0, 1), 1);
+    assert_eq!(batch_congruent_operation_count(0), 1);
+
+    assert_eq!(batch_congruent_run(0, 1, 2, 0, 0, 1), 0);
+    assert_eq!(batch_congruent_operation_count(0), 0);
+    assert_eq!(batch_congruent_order_count(0), 0);
+    batch_congruent_words_ptr();
+    assert_eq!(batch_engine_bulk_word_count(), 0);
+
+    batch_engine_reset();
+    let oo = Piece::O as u64;
+    assert_eq!(batch_engine_add_queue(oo | (oo << 3), 2), 1);
+    assert_eq!(batch_engine_add_queue(Piece::I as u64, 2), 1);
+    let rectangle = 15 | (15 << 10);
+    assert_eq!(batch_congruent_run(0, rectangle, 2, 0, 0, 2), 2);
+    assert_eq!(batch_congruent_run(0, rectangle, 2, 0, 0, 1), u32::MAX);
+}
+
 fn words(len: u8) -> Vec<u64> {
     if len == 0 {
         return vec![0];
