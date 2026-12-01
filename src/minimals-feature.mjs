@@ -18,9 +18,9 @@ function collectSaveMinimals({
   solver,
   useHold = true,
   height = 4,
-}, context) {
+}, context, expandCases = expandPatternCases) {
   const board = context?.board ?? boardFromFumenPage(decoder.decode(sourceFumen)[0], height);
-  const cases = expandPatternCases(analysisPattern);
+  const cases = expandCases(analysisPattern);
   const queues = cases.map((entry) => entry.queue);
   if (canUsePatternEnumeration({ cases, solver }) && typeof solver.enumeratePcPatternCompact === 'function') {
     const compact = solver.enumeratePcPatternCompact(board, queues, useHold);
@@ -90,7 +90,7 @@ function prepareSolutionSaveMatcher(wantedSave, cases) {
 function finishSaveMinimals(collected, minimal) {
   if (!Number.isFinite(minimal.count) || !minimal.keys.length) throw new Error("no minimal");
   const { board, height, cases, queues, coverage, byKey } = collected;
-  const ordered = orderMinimalKeysByCoverage(minimal.keys, coverage);
+  const ordered = orderMinimalKeysByCoverage(minimal.keys, coverage, collected.coverageCount);
   const keys = ordered.keys;
   return {
     board,
@@ -127,8 +127,8 @@ function finishSaveMinimals(collected, minimal) {
   };
 }
 
-export function calculateLegacySaveMinimals(input, context) {
-  const collected = collectSaveMinimals(input, context);
+export function calculateLegacySaveMinimals(input, context, expandCases) {
+  const collected = collectSaveMinimals(input, context, expandCases);
   const minimal = minimumCover(collected.coverage, {
     qualityFor: makeOrderCountQuality(collected.qualityIndex),
     solver: input.solver,
@@ -136,9 +136,9 @@ export function calculateLegacySaveMinimals(input, context) {
   return finishSaveMinimals(collected, minimal);
 }
 
-export async function calculateSaveMinimals(input, context) {
+export async function calculateSaveMinimals(input, context, expandCases) {
   const policy = resolveSecondaryPolicy(input.secondary, input.exactHumanQuality);
-  const collected = collectSaveMinimals(input, context);
+  const collected = collectSaveMinimals(input, context, expandCases);
   const minimal = await minimumCoverAsync(collected.coverage, {
     qualityFor: makeOrderCountQuality(collected.qualityIndex),
     solver: input.solver,

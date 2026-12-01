@@ -1,5 +1,5 @@
 import { decodeAndValidate } from "./pc-input.mjs";
-import { queuesForFinder } from "./pattern.mjs";
+import { expandWorkerPatternCases, queuesForFinder } from "./pattern.mjs";
 import { calculatePath, encodePathFumen } from "./path-core.mjs";
 
 export function calculatePathFeature({
@@ -17,7 +17,7 @@ export function calculatePathFeature({
     useHold,
     height: clear,
     board,
-  });
+  }, expandWorkerPatternCases);
   return {
     pathPattern: queuesForFinder(pattern),
     analysisPattern: pattern,

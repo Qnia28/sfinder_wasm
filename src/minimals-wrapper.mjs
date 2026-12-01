@@ -1,5 +1,5 @@
 import { calculateLegacySaveMinimals, calculateSaveMinimals, encodeSaveMinimalFumen } from "./minimals-feature.mjs";
-import { queuesForFinder } from "./pattern.mjs";
+import { expandWorkerPatternCases, queuesForFinder } from "./pattern.mjs";
 import { decodeAndValidate } from "./pc-input.mjs";
 import { DEFAULT_FAST_POLICY } from './fast-budget-policy.mjs';
 
@@ -19,7 +19,7 @@ export function calculateLegacyMinimalsFeature({
     solver,
     useHold,
     height: clear,
-  }, context);
+  }, context, expandWorkerPatternCases);
   return {
     pathPattern: queuesForFinder(pattern),
     analysisPattern: pattern,
@@ -65,7 +65,7 @@ export async function calculateMinimalsFeature({
     primaryProof,
     secondary,
     signal,
-  }, context);
+  }, context, expandWorkerPatternCases);
   return {
     pathPattern: queuesForFinder(pattern),
     analysisPattern: pattern,

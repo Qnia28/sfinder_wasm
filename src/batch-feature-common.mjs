@@ -2,7 +2,7 @@ import { decoder } from "tetris-fumen";
 import { BatchReachability, loadBatchWasm } from "./batch-backend.mjs";
 import { aggregateMasks } from "./batch-geometry.mjs";
 import { decodedCoverTargets } from "./batch-targets.mjs";
-import { loadWasmAssets, WasmPcSolver } from "./wasm-backend.mjs";
+import { createWasmSolver } from "./wasm-backend.mjs";
 
 const MASK_ORDER = "IJLOSTZ";
 
@@ -30,6 +30,5 @@ export async function batchReachability(height, physics) {
 }
 
 export async function pcSolver(height) {
-  const assets = await loadWasmAssets();
-  return new WasmPcSolver(assets.exports, height, assets.legal);
+  return createWasmSolver(height);
 }

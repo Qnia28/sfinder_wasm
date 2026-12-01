@@ -61,9 +61,9 @@ export function calculatePath({
   board = null,
   fourLinePatternMinCases = PATH_FOUR_LINE_PATTERN_MIN_CASES,
   tallPatternMinCases = PATH_TALL_PATTERN_MIN_CASES,
-}) {
+}, expandCases = expandPatternCases) {
   const initialBoard = board ?? boardFromFumenPage(decoder.decode(sourceFumen)[0], height);
-  const cases = expandPatternCases(analysisPattern);
+  const cases = expandCases(analysisPattern);
   const queues = cases.map((entry) => entry.queue);
   let backend;
   let ordered;

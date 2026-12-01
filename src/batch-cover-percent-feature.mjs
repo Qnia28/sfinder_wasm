@@ -21,7 +21,7 @@ export async function calculateCoverPercent({
   useHold = true,
   outputMode = "queues",
   maxBatchPrefixes = 65536,
-}) {
+}, loadWorkerSolver) {
   if (!["queues","count"].includes(outputMode)) throw new RangeError(`unsupported cover-percent outputMode '${outputMode}'`);
   const countOnly = outputMode === "count";
   const coverInput = coverPattern ?? pattern;
@@ -35,7 +35,7 @@ export async function calculateCoverPercent({
     : await calculateTargetCover({ ...coverArgs, outputMode: 'coverage' });
   const percentQueues = countOnly ? null : expandPattern(percentInput);
   const percentDepth = percentQueues?.[0]?.length ?? parsePattern(percentInput).depth;
-  const solver = await pcSolver(clear);
+  const solver = await (loadWorkerSolver ? loadWorkerSolver() : pcSolver(clear));
   try {
     const byDrawing = new Map();
     const solveCache = new Map();
@@ -89,7 +89,7 @@ export async function calculateCoverPercent({
       fumen,
     };
   } finally {
-    solver.close();
+    if (!loadWorkerSolver) solver.close();
   }
 }
 

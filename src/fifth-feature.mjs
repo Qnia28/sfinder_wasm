@@ -1,5 +1,6 @@
 import { fifthMinimalsPerSaves, fifthMinimalsPerSavesAsync, encodeFifthCombined } from "./fifth.mjs";
 import { decodeAndValidate } from "./pc-input.mjs";
+import { expandWorkerPatternCases } from "./pattern.mjs";
 
 export function calculateLegacyFifthFeature({
   sourceFumen,
@@ -16,7 +17,7 @@ export function calculateLegacyFifthFeature({
     analysisPattern: pattern,
     solver,
     useHold,
-  }, context);
+  }, context, expandWorkerPatternCases);
   const encoded = encodeFifthCombined({ sourceFumen, title, calculation }, context.page);
   return {
     total: calculation.queues.length,
@@ -51,7 +52,7 @@ export async function calculateFifthFeature({
     primary: primary ?? Primary,
     useHiGHS: useHiGHS ?? UseHiGHS ?? "auto",
     fastStateBudget,
-  }, context);
+  }, context, expandWorkerPatternCases);
   const encoded = encodeFifthCombined({ sourceFumen, title, calculation }, context.page);
   return {
     total: calculation.queues.length,

@@ -1,5 +1,6 @@
-export function orderMinimalKeysByCoverage(keys, coverage) {
+export function orderMinimalKeysByCoverage(keys, coverage, countForKey) {
   const rows = keys.map((key) => {
+    if (countForKey) return { key, coverageCount: countForKey(key) };
     let coverageCount = 0;
     for (const set of coverage.values()) if (set.has(key)) coverageCount += 1;
     return { key, coverageCount };

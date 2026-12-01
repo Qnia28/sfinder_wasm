@@ -24,9 +24,9 @@ function caseSeesPiece(entry, piece) {
   return drawCount > 0 && entry.queue.slice(-drawCount).includes(piece);
 }
 
-function collectFifth({ sourceFumen, analysisPattern, solver, useHold }, context) {
+function collectFifth({ sourceFumen, analysisPattern, solver, useHold }, context, expandCases = expandPatternCases) {
   const board = context?.board ?? boardFromFumenPage(decoder.decode(sourceFumen)[0]);
-  const cases = expandPatternCases(analysisPattern);
+  const cases = expandCases(analysisPattern);
   const queues = cases.map((entry) => entry.queue);
   const all = new Map(cases.map((entry) => [entry.caseId, []]));
   const saveMasks = new Map(cases.map((entry) => [entry.caseId, new Map()]));
@@ -118,8 +118,8 @@ function finishFifthPiece(collected, piece, data, minimal) {
 }
 
 // Legacy synchronous exact implementation retained for compatibility/reference.
-export function fifthMinimalsPerSaves({ sourceFumen, analysisPattern, solver, useHold = true }, context) {
-  const collected = collectFifth({ sourceFumen, analysisPattern, solver, useHold }, context);
+export function fifthMinimalsPerSaves({ sourceFumen, analysisPattern, solver, useHold = true }, context, expandCases) {
+  const collected = collectFifth({ sourceFumen, analysisPattern, solver, useHold }, context, expandCases);
   const usages = {};
   const results = {};
   for (const piece of FIFTH_DISPLAY_ORDER) {
@@ -145,8 +145,8 @@ export async function fifthMinimalsPerSavesAsync({
   useHiGHS = "auto",
   fastStateBudget = undefined,
   tinyExactMaxCandidates = 48,
-}, context) {
-  const collected = collectFifth({ sourceFumen, analysisPattern, solver, useHold }, context);
+}, context, expandCases) {
+  const collected = collectFifth({ sourceFumen, analysisPattern, solver, useHold }, context, expandCases);
   const usages = {};
   const results = {};
   for (const piece of FIFTH_DISPLAY_ORDER) {

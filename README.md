@@ -1,6 +1,6 @@
 # sfinder-wasm
 
-**sfinder-wasm 3.2.2**
+**sfinder-wasm 3.2.3**
 
 `sfinder-wasm` is a browser-native Rust/WebAssembly implementation of selected
 Tetris Perfect Clear analysis workflows. It reproduces the intended output
@@ -18,7 +18,18 @@ repository.
 
 See `docs/API_REFERENCE.md` for APIs and compatibility notes.
 
-## What's new in 3.2.2
+## What's new in 3.2.3
+
+- Path, Fifth and Minimals workers share piece-bag data for pattern branches
+  with at least 64 queues, reducing memory use on large inputs.
+- Compact Minimals sorts its selected solutions using the coverage counts it
+  already computed. Solution order and coverage results are unchanged.
+- Repeated four-row Cover-percent requests in the same worker reuse the PC
+  solver instead of loading its board data again.
+- Two- and three-row PC solvers no longer fetch the four-row board data. If the
+  same worker later handles a four-row request, it loads the data at that point.
+
+## Changes in 3.2.2
 
 - Cover now recognizes T-spin Minis on two-row boards. Cover-percent evaluates
   each Fumen page separately and reports queues too short for a diagram.

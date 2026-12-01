@@ -202,9 +202,10 @@ function readonlyBag(info){
   Object.freeze(pieces);
   return Object.freeze({pieces,drawCount:info.drawCount});
 }
-export function expandPatternCases(pattern,options){return expandCases(pattern,options,false)}
-export function expandPatternCasesInternal(pattern,options){return expandCases(pattern,options,true)}
-function expandCases(pattern,{maxCases=MAX_PATTERN_CASES}={},shared=false){
+export function expandPatternCases(pattern,options){return expandCases(pattern,options,Infinity)}
+export function expandPatternCasesInternal(pattern,options){return expandCases(pattern,options,1)}
+export function expandWorkerPatternCases(pattern,options){return expandCases(pattern,options,64)}
+function expandCases(pattern,{maxCases=MAX_PATTERN_CASES}={},shareFrom){
   if(!Number.isInteger(maxCases)||maxCases<1)throw new RangeError(`invalid pattern expansion limit ${maxCases}`);
   const parsed=parsePattern(pattern),cases=[];
   let totalCases=0;
@@ -225,6 +226,7 @@ function expandCases(pattern,{maxCases=MAX_PATTERN_CASES}={},shared=false){
       for(const prefix of queues)for(const option of opts)next[write++]=prefix+option;
       queues=next;
     }
+    const shared=branchCases>=shareFrom;
     const lastBag=shared?readonlyBag(branch.lastBag):null;
     const observedBag=shared?readonlyBag(branch.observedBag):null;
     for(let i=0;i<queues.length;i++){

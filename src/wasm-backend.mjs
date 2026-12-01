@@ -16,11 +16,16 @@ async function bytesFor(url) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-export const loadWasmAssets = retryableLoader(async () => {
+const loadWasmExports = retryableLoader(async () => {
   const wasm = await bytesFor(new URL("../wasm/pc_wasm.wasm", import.meta.url));
-  const legal = await bytesFor(new URL("../wasm/legal_boards_4.lgb", import.meta.url));
   const { instance } = await WebAssembly.instantiate(wasm, {});
-  return { exports: instance.exports, legal };
+  return instance.exports;
+});
+
+export const loadWasmAssets = retryableLoader(async () => {
+  const exports = await loadWasmExports();
+  const legal = await bytesFor(new URL("../wasm/legal_boards_4.lgb", import.meta.url));
+  return { exports, legal };
 });
 
 export class WasmPcSolver {
@@ -105,6 +110,7 @@ export class WasmPcSolver {
 Object.assign(WasmPcSolver.prototype, enumerationMethods, minCoverMethods, compatibilityMethods);
 
 export async function createWasmSolver(height = 4, { legal = true } = {}) {
+  if (height < 4 || !legal) return new WasmPcSolver(await loadWasmExports(), height);
   const assets = await loadWasmAssets();
-  return new WasmPcSolver(assets.exports, height, legal ? assets.legal : null);
+  return new WasmPcSolver(assets.exports, height, assets.legal);
 }

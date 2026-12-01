@@ -12,12 +12,9 @@ import {
   validateFourthInput,
 } from "./features.mjs";
 import { keyedRetryableLoader } from "./promise-utils.mjs";
-import { loadWasmAssets, WasmPcSolver } from "./wasm-backend.mjs";
+import { createWasmSolver } from "./wasm-backend.mjs";
 
-const solverByHeight = keyedRetryableLoader(async (height) => {
-  const assets = await loadWasmAssets();
-  return new WasmPcSolver(assets.exports, height, assets.legal);
-});
+const solverByHeight = keyedRetryableLoader(createWasmSolver);
 
 export function getSolver(height) {
   if (!Number.isInteger(height) || height < 2 || height > 6) {

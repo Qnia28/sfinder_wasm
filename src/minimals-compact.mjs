@@ -20,6 +20,6 @@ export function collectCompactMinimals(compact, cases, wantedSave) {
       rows.get(ci).push([si, q]);
     }
   }
-  const { coverage, qualityIndex } = createNumericCoverage(geometry.keys, rows, cases);
-  return { coverage, qualityIndex, byKey: geometry.byKey };
+  const { coverage, qualityIndex, coverageCount } = createNumericCoverage(geometry.keys, rows, cases);
+  return { coverage, qualityIndex, coverageCount, byKey: geometry.byKey };
 }
