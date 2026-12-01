@@ -1,6 +1,6 @@
 import { preferredSolution } from "./human-ranking.mjs";
 import { requirePositiveQuality } from "./quality-contract.mjs";
-import { DEFAULT_SOLUTION_WORD_STRIDE, U32_MAX, queueBits, solutionKey, wasmU32 } from "./pc-wasm-abi.mjs";
+import { DEFAULT_SOLUTION_WORD_STRIDE, U32_MAX, packQueuesIntoU32, queueBits, solutionKey, wasmU32 } from "./pc-wasm-abi.mjs";
 
 export const enumerationMethods = {
 saveOutcomesPattern(board, queues, useHold = true) {
@@ -23,12 +23,9 @@ _withPackedQueues(queues, callback) {
     try {
       const lengthPointer = wasmU32(this.e.wasm_alloc(count));
       try {
-        const queueBuffer = new BigUint64Array(this.e.memory.buffer, queuePointer, count);
+        const queueBuffer = new Uint32Array(this.e.memory.buffer, queuePointer, count * 2);
         const lengthBuffer = new Uint8Array(this.e.memory.buffer, lengthPointer, count);
-        for (let index = 0; index < count; index += 1) {
-          queueBuffer[index] = queueBits(queues[index]);
-          lengthBuffer[index] = queues[index].length;
-        }
+        packQueuesIntoU32(queues, queueBuffer, lengthBuffer);
         return callback(queuePointer, lengthPointer);
       } finally {
         this.e.wasm_dealloc(lengthPointer, count);

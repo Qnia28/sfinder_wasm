@@ -1,5 +1,5 @@
 import { coverageUniverse, packCoverageRows } from './pc-wasm-cover-matrix.mjs';
-import { createNumericCoverage } from './numeric-cover-data.mjs';
+import { createNumericCoverageFromCsr } from './numeric-cover-data.mjs';
 import { minimumCoverAdaptiveAsync } from './min-cover-adaptive.mjs';
 import { primaryRequest } from './primary-backend.mjs';
 
@@ -32,19 +32,59 @@ export function restoreFilterTask(payload) {
       || (qualities !== null && (!(qualities instanceof Uint32Array) || qualities.length !== ids.length))) {
     throw new Error('invalid filter matrix payload');
   }
-  const rows = new Map();
-  for (let row = 0; row < caseIds.length; row++) {
-    if (offsets[row] >= offsets[row + 1] || offsets[row + 1] > ids.length) throw new Error('invalid filter row offsets');
-    const entries = [], seen = new Set();
-    for (let edge = offsets[row]; edge < offsets[row + 1]; edge++) {
-      const id = ids[edge], quality = qualities === null ? 1 : qualities[edge];
-      if (id >= keys.length || seen.has(id) || !quality) throw new Error('invalid filter matrix edge');
-      seen.add(id); entries.push([id, quality]);
+
+  const keyCount = keys.length;
+  const caseCount = caseIds.length;
+  const seenStamp = new Uint32Array(keyCount);
+  const coverageCounts = new Uint32Array(keyCount);
+  const resolvedQualities = qualities === null ? new Uint32Array(ids.length).fill(1) : qualities;
+  let activeCount = 0;
+  let maxQuality = 0;
+
+  for (let row = 0; row < caseCount; row += 1) {
+    const start = offsets[row];
+    const end = offsets[row + 1];
+    if (start >= end || end > ids.length) throw new Error('invalid filter row offsets');
+    const stamp = row + 1;
+    for (let edge = start; edge < end; edge += 1) {
+      const id = ids[edge];
+      const quality = resolvedQualities[edge];
+      if (id >= keyCount || seenStamp[id] === stamp || !quality) throw new Error('invalid filter matrix edge');
+      seenStamp[id] = stamp;
+      if (coverageCounts[id]++ === 0) activeCount += 1;
+      if (quality > maxQuality) maxQuality = quality;
     }
-    rows.set(row, entries);
   }
+
+  let viewKeys = keys;
+  let viewIds = ids;
+  let viewCounts = coverageCounts;
+  if (activeCount < keyCount) {
+    viewKeys = new Array(activeCount);
+    viewCounts = new Uint32Array(activeCount);
+    const remap = new Int32Array(keyCount).fill(-1);
+    let next = 0;
+    for (let id = 0; id < keyCount; id += 1) {
+      if (coverageCounts[id] > 0) {
+        viewKeys[next] = keys[id];
+        viewCounts[next] = coverageCounts[id];
+        remap[id] = next++;
+      }
+    }
+    viewIds = new Uint32Array(ids.length);
+    for (let i = 0; i < ids.length; i += 1) viewIds[i] = remap[ids[i]];
+  }
+
   // Includes real primaryCases AND quality cases, unlike the secondary-only worker.
-  const view = createNumericCoverage(keys, rows, caseIds.map(caseId => ({ caseId })));
+  const view = createNumericCoverageFromCsr({
+    keys: viewKeys,
+    orderedCaseIds: caseIds,
+    offsets,
+    ids: viewIds,
+    qualities: resolvedQualities,
+    coverageCounts: viewCounts,
+    maxQuality,
+  });
   return { ...view, qualityFor: qualities === null ? null : (key, caseId) => view.qualityIndex.get(caseId)?.get(key) };
 }
 

@@ -1,3 +1,5 @@
+import { numericPacked } from './numeric-cover-data.mjs';
+
 // Selected after the 2026-10-18 secondary screen and frozen-input confirmation.
 // Explicit integrated budgets retain the legacy scaling/precedence contract.
 export const DEFAULT_FAST_POLICY = 'U192_OR_D16';
@@ -33,14 +35,32 @@ export function selectFastBudget(prepared, K, budgets) {
   const cutoff = Math.max(S - u, K - d);
   if (cutoff < 0) return result(100000, 'S/K-upper-bound');
   if (cutoff >= K) return result(10000, 'F<=K-bound');
-  const forced = new Set();
+  const packed = numericPacked(prepared) ?? (prepared.rawCases ? numericPacked(prepared.rawCases) : null);
+  const seen = new Uint8Array(S);
+  let forcedCount = 0;
   let visited = 0;
-  for (const row of prepared.cases) {
-    visited++;
-    if (row.length === 1) forced.add(row[0][0]);
-    if (forced.size > cutoff) return result(100000, 'singleton-lower-bound', visited, forced.size, visited === prepared.cases.length);
+  if (packed) {
+    const { caseCount, offsets, ids } = packed;
+    for (let r = 0; r < caseCount; r += 1) {
+      visited += 1;
+      const start = offsets[r];
+      if (offsets[r + 1] - start === 1) {
+        const id = ids[start];
+        if (!seen[id]) { seen[id] = 1; forcedCount += 1; }
+      }
+      if (forcedCount > cutoff) return result(100000, 'singleton-lower-bound', visited, forcedCount, visited === caseCount);
+    }
+    return result(10000, 'singleton-complete', visited, forcedCount, true);
   }
-  return result(10000, 'singleton-complete', visited, forced.size, true);
+  for (const row of prepared.cases) {
+    visited += 1;
+    if (row.length === 1) {
+      const id = row[0][0];
+      if (!seen[id]) { seen[id] = 1; forcedCount += 1; }
+    }
+    if (forcedCount > cutoff) return result(100000, 'singleton-lower-bound', visited, forcedCount, visited === prepared.cases.length);
+  }
+  return result(10000, 'singleton-complete', visited, forcedCount, true);
 }
 
 export function createFastTelemetry(mode, policy = DEFAULT_FAST_POLICY) {

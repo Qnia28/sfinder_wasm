@@ -1,4 +1,4 @@
-# Building sfinder-wasm 3.2.3
+# Building sfinder-wasm 3.3.0
 
 This guide applies to the source repository. The user distribution ZIP includes
 ready-to-use JavaScript, WASM and data assets; it excludes Rust source, build
@@ -31,7 +31,7 @@ wasm/batch_wasm.wasm
 The default threshold configuration is `B`, enabling current propagation and
 root-forced handling. Leave `SFINDER_THRESHOLD_MODE` unset for the product
 configuration. The script also accepts `A` and `reference` as alternative source
-configurations; these are not the default 3.2 binaries.
+configurations; these are not the default 3.3.0 binaries.
 
 ## Generate the legal-board data
 
@@ -58,7 +58,7 @@ The committed `.gitattributes` excludes `rust/`, `scripts/`, this guide, and
 After review, create a ZIP from the approved commit:
 
 ```sh
-git archive --format=zip --prefix=sfinder-wasm-3.2.3/ --output=sfinder-wasm-3.2.3.zip APPROVED_COMMIT
+git archive --format=zip --prefix=sfinder-wasm-3.3.0/ --output=sfinder-wasm-3.3.0.zip APPROVED_COMMIT
 ```
 
 Replace `APPROVED_COMMIT` with the reviewed commit ID. Keep the archive outside

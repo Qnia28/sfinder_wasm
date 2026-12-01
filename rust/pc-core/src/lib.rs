@@ -38,9 +38,57 @@ pub use movement::{
 };
 use movement::{MAX_X, MAX_Y, add_rotation_frontier, place_bits, valid_anchor_masks};
 pub use piece::{Physics, Piece};
-use queue_trie::{QueueTrie, QueueTrieScratch};
+use queue_trie::{LanguageCoverageScratch, QueueTrie, QueueTrieScratch};
 use std::hash::Hash;
 use std::rc::Rc;
+
+// Canonical shifted 4-cell bit patterns for each (piece, orientation) anchored at (0, 0).
+const CANON_SHAPES: [[u64; 4]; 7] = {
+    let mut table = [[0u64; 4]; 7];
+    let mut p = 0usize;
+    while p < 7 {
+        let mut o = 0usize;
+        while o < 4 {
+            let mut bits = 0u64;
+            let mut k = 0usize;
+            while k < 4 {
+                let (dx, dy) = CELLS[p][o][k];
+                bits |= 1u64 << (dy as u32 * 10 + dx as u32);
+                k += 1;
+            }
+            table[p][o] = bits;
+            o += 1;
+        }
+        p += 1;
+    }
+    table
+};
+
+// Exact O(1) geometric shape test for the final 4 empty cells of a PC board.
+#[inline]
+pub(crate) fn piece_fits_last_4(board: u64, p: Piece, height: u8) -> bool {
+    let target = board_mask(height) & !board;
+    if target == 0 {
+        return false;
+    }
+    let min_y = target.trailing_zeros() / 10;
+    let shifted_y = target >> (min_y * 10);
+    if (shifted_y >> 40) != 0 {
+        return false;
+    }
+    let cols = (shifted_y | (shifted_y >> 10) | (shifted_y >> 20) | (shifted_y >> 30)) & 0x3ff;
+    let min_x = cols.trailing_zeros();
+    let pattern = shifted_y >> min_x;
+    let shapes = &CANON_SHAPES[p as usize];
+    let max_x = &MAX_X[p as usize];
+    let max_y = &MAX_Y[p as usize];
+    let h = height as u32;
+    (0..4).any(|o| {
+        pattern == shapes[o]
+            && min_x <= max_x[o] as u32
+            && min_y + (max_y[o] as u32) < h
+    })
+}
 
 #[derive(Clone)]
 struct PlacementSet {
@@ -100,6 +148,28 @@ fn trim_placement_cache<K: Copy + Eq + Hash>(
     }
     let before = cache.len();
     cache.retain(|key, _| keep.contains(key));
+    if cache.capacity() > cache.len().saturating_mul(4).max(1024) {
+        cache.shrink_to_fit();
+    }
+    *bytes = retained;
+    before - cache.len()
+}
+
+fn evict_older_epochs<K: Copy + Eq + Hash>(
+    cache: &mut FastMap<K, PlacementCacheEntry>,
+    bytes: &mut usize,
+    current_epoch: u64,
+) -> usize {
+    let before = cache.len();
+    let mut retained = 0usize;
+    cache.retain(|_, entry| {
+        if entry.epoch == current_epoch {
+            retained += entry.bytes;
+            true
+        } else {
+            false
+        }
+    });
     *bytes = retained;
     before - cache.len()
 }
@@ -132,6 +202,9 @@ pub struct PcSolver {
     compat_placement_cache: FastMap<CompatPlacementCacheKey, PlacementCacheEntry>,
     placement_cache_bytes: usize,
     compat_placement_cache_bytes: usize,
+    placement_cache_oldest_epoch: u64,
+    compat_placement_cache_oldest_epoch: u64,
+    empty_placements: Rc<[Placement]>,
     cache_epoch: u64,
     cache_budget: usize,
     pub placement_cache_evictions: u64,
@@ -154,6 +227,9 @@ impl PcSolver {
             compat_placement_cache: FastMap::default(),
             placement_cache_bytes: 0,
             compat_placement_cache_bytes: 0,
+            placement_cache_oldest_epoch: 0,
+            compat_placement_cache_oldest_epoch: 0,
+            empty_placements: Rc::from(Vec::<Placement>::new()),
             cache_epoch: 0,
             cache_budget: PLACEMENT_CACHE_BUDGET_BYTES,
             placement_cache_evictions: 0,
@@ -190,6 +266,8 @@ impl PcSolver {
             self.compat_placement_cache.clear();
             self.placement_cache_bytes = 0;
             self.compat_placement_cache_bytes = 0;
+            self.placement_cache_oldest_epoch = self.cache_epoch;
+            self.compat_placement_cache_oldest_epoch = self.cache_epoch;
         }
     }
     pub fn load_legal_pack(&mut self, bytes: &[u8]) -> bool {
@@ -292,9 +370,15 @@ impl PcSolver {
         self.placement_cache_misses += 1;
         let mut ps = reachable_placements(board, p, self.height);
         // These two topology prunes are deliberately kept on the established
-        // four-line fast path only. Compatibility mode uses generic search.
-        if self.prune && self.height == 4 {
-            ps.retain(|x| !has_isolated_cell(x.board) && !has_imbalanced_split(x.board))
+        // four-line fast path only. Compatibility mode filters impossible
+        // disconnected column runs once per cached board instead of per multiset.
+        if self.prune {
+            if self.height == 4 {
+                ps.retain(|x| !has_isolated_cell(x.board) && !has_imbalanced_split(x.board));
+            } else if self.height > 4 {
+                let full = full_board(self.height);
+                ps.retain(|x| x.board == full || !column_run_reject(x.board, self.height));
+            }
         }
         if self.legal.is_some() {
             ps.retain(|x| self.legal_accept(x.board));
@@ -303,42 +387,113 @@ impl PcSolver {
             placements: Rc::from(ps),
         };
         let bytes = set.placements.len() * std::mem::size_of::<Placement>() + 96;
-        let entry = PlacementCacheEntry {
-            set: set.clone(),
-            epoch: self.cache_epoch,
-            bytes,
-        };
+        // Enforce cache_budget in-flight so wide 5..=6-line BFS sweeps keep
+        // high-reuse shallow boards without bloating WASM memory with deep
+        // single-use leaf boards or stalling the next request with O(N log N) eviction.
         if self.height <= 4 {
-            self.placement_cache_bytes += bytes;
-            self.placement_cache
-                .insert(Self::cache_key(board, p), entry);
+            if self.placement_cache_bytes + bytes > self.cache_budget
+                && self.placement_cache_oldest_epoch < self.cache_epoch
+            {
+                self.placement_cache_evictions += evict_older_epochs(
+                    &mut self.placement_cache,
+                    &mut self.placement_cache_bytes,
+                    self.cache_epoch,
+                ) as u64;
+                self.placement_cache_oldest_epoch = self.cache_epoch;
+            }
+            if self.placement_cache_bytes + bytes <= self.cache_budget {
+                if self.placement_cache.is_empty() {
+                    self.placement_cache_oldest_epoch = self.cache_epoch;
+                }
+                self.placement_cache_bytes += bytes;
+                self.placement_cache.insert(
+                    Self::cache_key(board, p),
+                    PlacementCacheEntry {
+                        set: set.clone(),
+                        epoch: self.cache_epoch,
+                        bytes,
+                    },
+                );
+            }
         } else {
-            self.compat_placement_cache_bytes += bytes;
-            self.compat_placement_cache
-                .insert(CompatPlacementCacheKey { board, piece: p }, entry);
+            if self.compat_placement_cache_bytes + bytes > self.cache_budget
+                && self.compat_placement_cache_oldest_epoch < self.cache_epoch
+            {
+                self.placement_cache_evictions += evict_older_epochs(
+                    &mut self.compat_placement_cache,
+                    &mut self.compat_placement_cache_bytes,
+                    self.cache_epoch,
+                ) as u64;
+                self.compat_placement_cache_oldest_epoch = self.cache_epoch;
+            }
+            if self.compat_placement_cache_bytes + bytes <= self.cache_budget {
+                if self.compat_placement_cache.is_empty() {
+                    self.compat_placement_cache_oldest_epoch = self.cache_epoch;
+                }
+                self.compat_placement_cache_bytes += bytes;
+                self.compat_placement_cache.insert(
+                    CompatPlacementCacheKey { board, piece: p },
+                    PlacementCacheEntry {
+                        set: set.clone(),
+                        epoch: self.cache_epoch,
+                        bytes,
+                    },
+                );
+            }
         }
         set
     }
+    // Lookup with an optional per-layer fallback cache used by wide BFS sweeps
+    // when persistent cache_budget is already saturated. Preserves 100%
+    // intra-request hit rate without bloating persistent WASM memory.
+    pub(crate) fn placement_set_with_layer(
+        &mut self,
+        board: u64,
+        p: Piece,
+        layer_cache: &mut FastMap<(u64, Piece), PlacementSet>,
+    ) -> PlacementSet {
+        if self.height <= 4 {
+            let k = Self::cache_key(board, p);
+            if let Some(v) = self.placement_cache.get_mut(&k) {
+                self.placement_cache_hits += 1;
+                v.epoch = self.cache_epoch;
+                return v.set.clone();
+            }
+        } else {
+            let k = CompatPlacementCacheKey { board, piece: p };
+            if let Some(v) = self.compat_placement_cache.get_mut(&k) {
+                self.placement_cache_hits += 1;
+                v.epoch = self.cache_epoch;
+                return v.set.clone();
+            }
+        }
+        if let Some(v) = layer_cache.get(&(board, p)) {
+            self.placement_cache_hits += 1;
+            return v.clone();
+        }
+        let before_len = if self.height <= 4 {
+            self.placement_cache.len()
+        } else {
+            self.compat_placement_cache.len()
+        };
+        let set = self.placement_set(board, p);
+        let after_len = if self.height <= 4 {
+            self.placement_cache.len()
+        } else {
+            self.compat_placement_cache.len()
+        };
+        if after_len <= before_len {
+            layer_cache.insert((board, p), set.clone());
+        }
+        set
+    }
+
     // Generic 5..=6-line final-piece fast path. Reuse the same forward
     // frontier reachability as reachable_placements(), but search only for the
     // unique four-cell PC target and stop at the first matching lock.
     fn generic_finish_placement(&self, board: u64, p: Piece) -> Option<Placement> {
         let target = board_mask(self.height) & !board;
-        if target.count_ones() != 4 {
-            return None;
-        }
-        let mut min_x = 10i8;
-        let min_y = (target.trailing_zeros() / 10) as i8;
-        let mut cells = target;
-        while cells != 0 {
-            min_x = min_x.min((cells.trailing_zeros() % 10) as i8);
-            cells &= cells - 1;
-        }
-        if !(0..4).any(|o| {
-            min_x <= MAX_X[p as usize][o as usize]
-                && min_y + MAX_Y[p as usize][o as usize] < self.height as i8
-                && place_bits(p, o, min_x, min_y) == target
-        }) {
+        if target.count_ones() != 4 || !piece_fits_last_4(board, p, self.height) {
             return None;
         }
         let (valid, inside) = valid_anchor_masks(board, p, self.height);
@@ -426,32 +581,36 @@ impl PcSolver {
             })
     }
 
+    // Fast zero-allocation lookup when exactly one tetromino remains.
+    // Returns Some(pl_opt) when the finish oracle/fast-path handles it directly,
+    // or None when the caller must fall back to placement_set() (e.g. 2..=4L without LGB2).
+    #[inline]
+    pub(crate) fn finish_placement_direct(&self, board: u64, p: Piece) -> Option<Option<Placement>> {
+        if let Some(result) = self.tail_finish_placement(board, p) {
+            return Some(result);
+        }
+        if self.height > 4 {
+            return Some(self.generic_finish_placement(board, p));
+        }
+        None
+    }
+
     // When exactly one tetromino remains, LGB2 contains the exact finishing
     // lock state.  Enumeration therefore keeps the same final geometry while
     // avoiding a full movement search.  LGB1 transparently falls back to the
     // normal placement cache.
     fn placement_set_for_remaining(&mut self, board: u64, p: Piece, remaining: u8) -> PlacementSet {
-        if remaining == 1 {
-            if let Some(result) = self.tail_finish_placement(board, p) {
-                return match result {
-                    Some(pl) => PlacementSet {
-                        placements: Rc::from(vec![pl]),
-                    },
-                    None => PlacementSet {
-                        placements: Rc::from(Vec::<Placement>::new()),
-                    },
-                };
-            }
-            if self.height > 4 {
-                return match self.generic_finish_placement(board, p) {
-                    Some(pl) => PlacementSet {
-                        placements: Rc::from(vec![pl]),
-                    },
-                    None => PlacementSet {
-                        placements: Rc::from(Vec::<Placement>::new()),
-                    },
-                };
-            }
+        if remaining == 1
+            && let Some(result) = self.finish_placement_direct(board, p)
+        {
+            return match result {
+                Some(pl) => PlacementSet {
+                    placements: Rc::from([pl]),
+                },
+                None => PlacementSet {
+                    placements: Rc::clone(&self.empty_placements),
+                },
+            };
         }
         self.placement_set(board, p)
     }

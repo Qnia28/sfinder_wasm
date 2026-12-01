@@ -62,8 +62,17 @@ impl CompletionKey for CompatCompletionKey {
 }
 
 impl PcSolver {
-    fn valid_packed_queue(qbits: u64, qlen: u8) -> bool {
-        qlen <= 21 && (0..qlen).all(|i| Self::packed_piece(qbits, i).is_some())
+    #[inline]
+    pub(crate) fn valid_packed_queue(qbits: u64, qlen: u8) -> bool {
+        if qlen > 21 {
+            return false;
+        }
+        if qlen == 0 {
+            return true;
+        }
+        let mask = (1u64 << (qlen as u32 * 3)) - 1;
+        let sevens = qbits & (qbits >> 1) & (qbits >> 2) & 0x1249_2492_4924_9249u64;
+        (sevens & mask) == 0
     }
 
     /// Exact existence if the bounded DFS finishes; None means invalid input or budget exhaustion.

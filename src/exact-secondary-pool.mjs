@@ -1,22 +1,9 @@
 import { numericPacked } from './numeric-cover-data.mjs';
 import { packNumericQualityRows } from './pc-wasm-cover-matrix.mjs';
+import { loadWasmModule } from './wasm-backend.mjs';
 
-let modulePromise;
 export function compiledCoverModule() {
-  if (!modulePromise) modulePromise = (async () => {
-    const url = new URL('../wasm/pc_wasm.wasm', import.meta.url);
-    let bytes;
-    if (typeof process !== 'undefined' && process.versions?.node) {
-      const name = 'node:fs/promises';
-      bytes = await (await import(/* @vite-ignore */ name)).readFile(url);
-    } else {
-      const response = await fetch(url);
-      if (!response.ok) throw new Error(`secondary WASM fetch: ${response.status}`);
-      bytes = await response.arrayBuffer();
-    }
-    return WebAssembly.compile(bytes);
-  })().catch(error => { modulePromise = null; throw error; });
-  return modulePromise;
+  return loadWasmModule();
 }
 
 export class ExactSecondaryPool {

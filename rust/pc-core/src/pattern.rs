@@ -129,34 +129,30 @@ impl PcSolver {
         // in one arena. Child states are queued instead of being recursively
         // built between parent edges.
         let mut cursor = 0usize;
+        let mut cur_remaining = 0u8;
+        let mut layer_cache: FastMap<(u64, Piece), PlacementSet> = FastMap::default();
+        let full = full_board(self.height);
+        let total_cells = self.height as u32 * 10;
+
         while cursor < states.len() {
             let st = states[cursor];
             self.nodes += 1;
             let remaining = Self::multiset_total(st.remaining_counts);
+            if remaining != cur_remaining {
+                layer_cache.clear();
+                cur_remaining = remaining;
+            }
             let edge_start = edges.len();
             for piece in Piece::ALL {
                 if Self::multiset_count(st.remaining_counts, piece) == 0 {
                     continue;
                 }
                 let next_counts = Self::multiset_dec(st.remaining_counts, piece);
-                if self.height > 4 && remaining == 2 {
-                    let mut next_mask = 0u8;
-                    for next in Piece::ALL {
-                        if Self::multiset_count(next_counts, next) != 0 {
-                            next_mask |= 1 << next as u8;
-                        }
-                    }
-                    if !self.stage8_pair_allows(st.board, piece, next_mask, remaining) {
-                        continue;
-                    }
-                }
-                let set = self.placement_set_for_remaining(st.board, piece, remaining);
-                // reachable_placements already deduplicates lock operations
-                // for a piece on this board, so a second per-node hash set is
-                // redundant here.
-                for &pl in set.placements.iter() {
-                    if pl.board == full_board(self.height) {
-                        if remaining == 1 {
+                if remaining == 1 {
+                    if let Some(opt_pl) = self.finish_placement_direct(st.board, piece) {
+                        if let Some(pl) = opt_pl
+                            && pl.board == full
+                        {
                             edges.push(DagEdge {
                                 raw_board: pl.raw_board,
                                 next: TERMINAL_NODE,
@@ -169,14 +165,51 @@ impl PcSolver {
                         }
                         continue;
                     }
-                    if remaining <= 1 {
+                    let set = self.placement_set(st.board, piece);
+                    for &pl in set.placements.iter() {
+                        if pl.board == full {
+                            edges.push(DagEdge {
+                                raw_board: pl.raw_board,
+                                next: TERMINAL_NODE,
+                                piece,
+                                orientation: pl.orientation,
+                                x: pl.x,
+                                y: pl.y,
+                                saved: 7,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let last_piece = if remaining == 2 {
+                    let next_idx = (next_counts.trailing_zeros() >> 2) as u8;
+                    let next_mask = 1u8 << next_idx;
+                    if !self.stage8_pair_allows(st.board, piece, next_mask, 2) {
                         continue;
                     }
-                    let remaining_cells = self.height as u32 * 10 - pl.board.count_ones();
-                    if remaining_cells != (remaining - 1) as u32 * 4 {
+                    Piece::from_u8(next_idx)
+                } else {
+                    None
+                };
+                let set = self.placement_set_with_layer(st.board, piece, &mut layer_cache);
+                let expected_cells = (remaining - 1) as u32 * 4;
+                for &pl in set.placements.iter() {
+                    if pl.board == full {
                         continue;
                     }
-                    if self.height > 4 && column_run_reject(pl.board, self.height) {
+                    let remaining_cells = total_cells - pl.board.count_ones();
+                    if remaining_cells != expected_cells {
+                        continue;
+                    }
+                    if let Some(lp) = last_piece
+                        && !piece_fits_last_4(pl.board, lp, self.height)
+                    {
+                        continue;
+                    } else if last_piece.is_none()
+                        && !self.prune
+                        && self.height > 4
+                        && column_run_reject(pl.board, self.height)
+                    {
                         continue;
                     }
                     let child = Self::ensure_multiset_state(
@@ -369,7 +402,7 @@ impl PcSolver {
             || qbits
                 .iter()
                 .zip(qlens)
-                .any(|(&bits, &len)| len > 21 || decode_queue_array(bits, len).is_none())
+                .any(|(&bits, &len)| !Self::valid_packed_queue(bits, len))
         {
             return None;
         }
@@ -388,39 +421,55 @@ impl PcSolver {
             return Some(Vec::new());
         }
         let (dag, root_ids, root_counts) = self.build_multiset_dag(start_board, &roots);
+        if root_ids.is_empty() {
+            return Some(Vec::new());
+        }
         let trie = QueueTrie::new(qbits, qlens)?;
         let compressed = crate::order_language::OrderLanguage::build_separate(
             &dag,
             &root_ids,
             self.probability_node_budget,
         );
+        let mut lang_scratch = compressed
+            .as_ref()
+            .map(|_| LanguageCoverageScratch::new(trie.node_count()));
+        let mut covered = vec![0u64; trie.words];
         let mut scratch = None;
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(root_ids.len());
         for (index, (&root, &counts)) in root_ids.iter().zip(&root_counts).enumerate() {
-            let coverage = compressed.as_ref().and_then(|(language, ids)| {
-                trie.coverage_for_language(language, ids[index], use_hold)
-            });
-            let coverage = coverage.unwrap_or_else(|| {
+            let ok = match (&compressed, &mut lang_scratch) {
+                (Some((language, ids)), Some(ls)) => trie
+                    .coverage_for_language_into(language, ids[index], use_hold, ls, &mut covered)
+                    .is_some(),
+                _ => false,
+            };
+            if !ok {
+                covered.fill(0);
                 // Budget exhaustion is unknown, never an empty save outcome.
                 let scratch =
                     scratch.get_or_insert_with(|| QueueTrieScratch::new(trie.node_count()));
                 let mut orders = FastSet::default();
                 collect_flat_dag_orders(&dag, root, 0, 0, &mut orders);
-                let mut covered = vec![0u64; trie.words];
                 for order in orders {
                     let bits = trie.coverage_for_order(order, req, use_hold, scratch);
                     for (dst, src) in covered.iter_mut().zip(bits) {
                         *dst |= src;
                     }
                 }
-                covered
-            });
-            let mut cases = Vec::new();
-            for (word_index, mut word) in coverage.into_iter().enumerate() {
+            }
+            let total_set: usize = covered.iter().map(|w| w.count_ones() as usize).sum();
+            if total_set == 0 {
+                continue;
+            }
+            let mut cases = Vec::with_capacity(total_set);
+            for (word_index, &word_raw) in covered.iter().enumerate() {
+                let mut word = word_raw;
+                let base = word_index * 64;
                 while word != 0 {
                     let bit = word.trailing_zeros() as usize;
                     word &= word - 1;
-                    if let Some(&case) = trie.perm.get(word_index * 64 + bit) {
+                    let dfs_idx = base + bit;
+                    if let Some(&case) = trie.perm.get(dfs_idx) {
                         cases.push(case);
                     }
                 }
@@ -552,58 +601,221 @@ impl PcSolver {
 
         let queue_trie = QueueTrie::new(qbits, qlens)?;
         let mut queue_scratch = QueueTrieScratch::new(queue_trie.node_count());
-        let mut order_coverage: FastMap<u64, Vec<u64>> = FastMap::default();
+
+        // Project all unique playable orders via a shared order-prefix trie into
+        // compact merged DFS intervals instead of per-order dense bitmaps.
+        let mut order_to_id: FastMap<u64, u32> = FastMap::default();
+        let mut unique_orders: Vec<u64> = Vec::new();
         for orders in compact.values() {
             for &order in orders {
-                order_coverage.entry(order).or_insert_with(|| {
-                    queue_trie.coverage_for_order(order, req, use_hold, &mut queue_scratch)
-                });
+                if let std::collections::hash_map::Entry::Vacant(e) = order_to_id.entry(order) {
+                    let id = unique_orders.len() as u32;
+                    e.insert(id);
+                    unique_orders.push(order);
+                }
             }
         }
 
-        let mut case_order_counts = vec![0u32; qbits.len()];
-        let mut touched = Vec::new();
-        let mut out = Vec::new();
-        for (solution, orders) in compact {
-            touched.clear();
-            for order in &orders {
-                let covered = &order_coverage[order];
-                for (word_index, &word) in covered.iter().enumerate() {
-                    let mut bits = word;
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let dfs_idx = word_index * 64 + bit;
-                        if dfs_idx >= queue_trie.perm.len() {
-                            continue;
-                        }
-                        let case = queue_trie.perm[dfs_idx] as usize;
-                        if case >= qbits.len() {
-                            continue;
-                        }
-                        if case_order_counts[case] == 0 {
-                            touched.push(case as u32);
-                        }
-                        case_order_counts[case] = case_order_counts[case].saturating_add(1);
-                    }
+        const NO_ORDER_CHILD: u32 = u32::MAX;
+        struct OrderTrieNode {
+            children: [u32; 7],
+            order_id: u32,
+        }
+        let mut ot_nodes = vec![OrderTrieNode {
+            children: [NO_ORDER_CHILD; 7],
+            order_id: u32::MAX,
+        }];
+        for (id, &order) in unique_orders.iter().enumerate() {
+            let mut cur = 0usize;
+            let mut valid = true;
+            for step in 0..req {
+                let code = ((order >> (step as u32 * 3)) & 7) as u8;
+                if code == 0 || code > 7 {
+                    valid = false;
+                    break;
+                }
+                let p = (code - 1) as usize;
+                let next = ot_nodes[cur].children[p];
+                if next == NO_ORDER_CHILD {
+                    let child = ot_nodes.len() as u32;
+                    ot_nodes.push(OrderTrieNode {
+                        children: [NO_ORDER_CHILD; 7],
+                        order_id: u32::MAX,
+                    });
+                    ot_nodes[cur].children[p] = child;
+                    cur = child as usize;
+                } else {
+                    cur = next as usize;
                 }
             }
-            if touched.is_empty() {
+            if valid {
+                ot_nodes[cur].order_id = id as u32;
+            }
+        }
+
+        let mut order_intervals: Vec<(u32, u32)> = vec![(0, 0); unique_orders.len()];
+        let mut interval_arena: Vec<(u32, u32)> = Vec::new();
+        let mut raw_intervals: Vec<(u32, u32)> = Vec::new();
+        if !queue_trie.perm.is_empty() {
+            let mut frontier_arena: Vec<u32> = vec![queue_trie.initial_state()];
+            struct Frame {
+                ot_node: usize,
+                f_start: usize,
+                f_end: usize,
+                next_piece: u8,
+            }
+            let mut frames = Vec::with_capacity(req as usize + 1);
+            frames.push(Frame {
+                ot_node: 0,
+                f_start: 0,
+                f_end: 1,
+                next_piece: 0,
+            });
+            while let Some(frame) = frames.last_mut() {
+                let ot_node = frame.ot_node;
+                if frame.next_piece == 0 && ot_nodes[ot_node].order_id != u32::MAX {
+                    let oid = ot_nodes[ot_node].order_id as usize;
+                    let start = interval_arena.len() as u32;
+                    queue_trie.collect_frontier_intervals(
+                        &frontier_arena[frame.f_start..frame.f_end],
+                        &mut queue_scratch,
+                        &mut raw_intervals,
+                        &mut interval_arena,
+                    );
+                    order_intervals[oid] = (start, interval_arena.len() as u32 - start);
+                }
+                let mut pushed = false;
+                while frame.next_piece < 7 {
+                    let p = frame.next_piece;
+                    frame.next_piece += 1;
+                    let child = ot_nodes[ot_node].children[p as usize];
+                    if child == NO_ORDER_CHILD {
+                        continue;
+                    }
+                    let f_start = frame.f_start;
+                    let f_end = frame.f_end;
+                    let child_start = frontier_arena.len();
+                    // Split borrow via indices: read parent slice before appending child.
+                    let parent_len = f_end - f_start;
+                    let mut parent_copy = [0u32; 64];
+                    if parent_len <= parent_copy.len() {
+                        parent_copy[..parent_len]
+                            .copy_from_slice(&frontier_arena[f_start..f_end]);
+                        queue_trie.advance_frontier_into(
+                            &parent_copy[..parent_len],
+                            p,
+                            use_hold,
+                            &mut queue_scratch,
+                            &mut frontier_arena,
+                        );
+                    } else {
+                        let parent_vec = frontier_arena[f_start..f_end].to_vec();
+                        queue_trie.advance_frontier_into(
+                            &parent_vec,
+                            p,
+                            use_hold,
+                            &mut queue_scratch,
+                            &mut frontier_arena,
+                        );
+                    }
+                    let child_end = frontier_arena.len();
+                    if child_end > child_start {
+                        frames.push(Frame {
+                            ot_node: child as usize,
+                            f_start: child_start,
+                            f_end: child_end,
+                            next_piece: 0,
+                        });
+                        pushed = true;
+                        break;
+                    }
+                }
+                if !pushed {
+                    let done = frames.pop().unwrap();
+                    frontier_arena.truncate(done.f_start);
+                }
+            }
+        }
+
+        // Accumulate playable-order counts in DFS-index space (difference array
+        // for dense solutions, direct touched list for sparse solutions), then
+        // map through perm[] once per solution.
+        let n_dfs = queue_trie.perm.len();
+        let mut diff = vec![0i32; n_dfs + 1];
+        let mut dfs_counts = vec![0u32; n_dfs];
+        let mut touched_dfs: Vec<u32> = Vec::new();
+        let mut out = Vec::with_capacity(compact.len());
+
+        for (solution, orders) in compact {
+            let mut min_lo = u32::MAX;
+            let mut max_hi = 0u32;
+            let mut total_span = 0usize;
+            for order in &orders {
+                let (start, len) = order_intervals[order_to_id[order] as usize];
+                if len == 0 {
+                    continue;
+                }
+                let slice = &interval_arena[start as usize..(start + len) as usize];
+                min_lo = min_lo.min(slice[0].0);
+                max_hi = max_hi.max(slice[slice.len() - 1].1);
+                for &(lo, hi) in slice {
+                    total_span += (hi - lo) as usize;
+                }
+            }
+            if total_span == 0 {
                 continue;
             }
-            touched.sort_unstable();
-            debug_assert!(
-                touched
-                    .iter()
-                    .all(|&case| case_order_counts[case as usize] >= 1)
-            );
-            let cases = touched
-                .iter()
-                .map(|&case| (case, case_order_counts[case as usize]))
-                .collect();
-            for &case in &touched {
-                case_order_counts[case as usize] = 0;
+            let range_len = (max_hi - min_lo) as usize;
+            let mut cases = if total_span <= 256 || total_span.saturating_mul(2) <= range_len {
+                touched_dfs.clear();
+                for order in &orders {
+                    let (start, len) = order_intervals[order_to_id[order] as usize];
+                    for &(lo, hi) in &interval_arena[start as usize..(start + len) as usize] {
+                        for d in lo as usize..hi as usize {
+                            if dfs_counts[d] == 0 {
+                                touched_dfs.push(d as u32);
+                            }
+                            dfs_counts[d] = dfs_counts[d].saturating_add(1);
+                        }
+                    }
+                }
+                let mut v = Vec::with_capacity(touched_dfs.len());
+                for &d in &touched_dfs {
+                    let c = dfs_counts[d as usize];
+                    dfs_counts[d as usize] = 0;
+                    let case = queue_trie.perm[d as usize];
+                    if (case as usize) < qbits.len() {
+                        v.push((case, c));
+                    }
+                }
+                v
+            } else {
+                for order in &orders {
+                    let (start, len) = order_intervals[order_to_id[order] as usize];
+                    for &(lo, hi) in &interval_arena[start as usize..(start + len) as usize] {
+                        diff[lo as usize] += 1;
+                        diff[hi as usize] -= 1;
+                    }
+                }
+                let mut v = Vec::new();
+                let mut acc = 0i32;
+                for d in min_lo as usize..max_hi as usize {
+                    acc += diff[d];
+                    diff[d] = 0;
+                    if acc > 0 {
+                        let case = queue_trie.perm[d];
+                        if (case as usize) < qbits.len() {
+                            v.push((case, acc as u32));
+                        }
+                    }
+                }
+                diff[max_hi as usize] = 0;
+                v
+            };
+            if cases.is_empty() {
+                continue;
             }
+            cases.sort_unstable_by_key(|&(case, _)| case);
             out.push(PatternSolutionCoverage {
                 solution: Solution {
                     masks: solution.masks(self.height),

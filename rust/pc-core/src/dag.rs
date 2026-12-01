@@ -89,9 +89,29 @@ impl CompactSolution {
     }
 }
 
+// Precomputed un-cleared row indices for every 6-bit cleared_rows bitmask.
+const AVAILABLE_LUT: [[u8; MAX_HEIGHT as usize]; 64] = {
+    let mut table = [[0u8; MAX_HEIGHT as usize]; 64];
+    let mut mask = 0usize;
+    while mask < 64 {
+        let mut an = 0usize;
+        let mut r = 0u8;
+        while r < MAX_HEIGHT {
+            if mask & (1usize << r) == 0 {
+                table[mask][an] = r;
+                an += 1;
+            }
+            r += 1;
+        }
+        mask += 1;
+    }
+    table
+};
+
 // Maps a placement in the normalized current board back to the original rows.
 // Unlike the legacy enumerator this returns only the current placement mask;
 // previous colouring is not copied into the structural state.
+#[inline]
 pub(crate) fn map_placement_to_original(
     height: u8,
     cleared_rows: u8,
@@ -101,17 +121,29 @@ pub(crate) fn map_placement_to_original(
     y: i8,
     raw_board: u64,
 ) -> Option<(u8, u64)> {
-    let c = cleared_rows.count_ones() as i8;
-    let mut available = [0u8; MAX_HEIGHT as usize];
-    let mut an = 0usize;
-    for r in 0..height {
-        if cleared_rows & (1 << r) == 0 {
-            available[an] = r;
-            an += 1;
+    let cells = &CELLS[piece as usize][orientation as usize];
+    if cleared_rows == 0 {
+        let mut original_mask = 0u64;
+        for &(dx, dy) in cells {
+            let ny = y + dy;
+            if ny < 0 || ny >= height as i8 {
+                return None;
+            }
+            original_mask |= 1u64 << (ny as u32 * 10 + (x + dx) as u32);
         }
+        let mut next_cleared = 0u8;
+        for ny in 0..height {
+            if row(raw_board, ny) == FULL_ROW {
+                next_cleared |= 1 << ny;
+            }
+        }
+        return Some((next_cleared, original_mask));
     }
+    let c = cleared_rows.count_ones() as i8;
+    let an = (height as i8 - c) as usize;
+    let available = &AVAILABLE_LUT[(cleared_rows & 63) as usize];
     let mut original_mask = 0u64;
-    for &(dx, dy) in &CELLS[piece as usize][orientation as usize] {
+    for &(dx, dy) in cells {
         let nx = x + dx;
         let ny = y + dy;
         if ny < c {

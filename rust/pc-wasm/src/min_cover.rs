@@ -7,6 +7,7 @@ use pc_core::min_cover::{
     exact_quality_cover_at_count_integrated_dominance_bounded,
     exact_quality_cover_at_count_integrated_partitioned_bounded,
     exact_quality_cover_at_count_with_locked_prefix,
+    refine_minimum_cover_quality_csr,
 };
 
 unsafe fn raw_cover_csr<'a>(
@@ -603,6 +604,52 @@ pub unsafe extern "C" fn solver_min_cover_searched_states(ptr: *mut WasmSolver) 
     } else {
         unsafe { &*ptr }.min_cover_searched_states
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solver_refine_2x2(
+    ptr: *mut WasmSolver,
+    offsets_ptr: *const u32,
+    case_count: u32,
+    ids_ptr: *const u32,
+    quality_ptr: *const u32,
+    entry_count: u32,
+    solution_count: u32,
+    seed_ptr: *const u32,
+    seed_count: u32,
+    max_passes: u32,
+) -> u32 {
+    if ptr.is_null() {
+        return u32::MAX;
+    }
+    let Some((offsets, ids)) =
+        (unsafe { raw_cover_csr(offsets_ptr, case_count, ids_ptr, entry_count, solution_count) })
+    else {
+        return u32::MAX;
+    };
+    let Some(qualities) = (unsafe { raw_input_slice(quality_ptr, entry_count as usize) }) else {
+        return u32::MAX;
+    };
+    let Some(seed) = (unsafe { raw_input_slice(seed_ptr, seed_count as usize) }) else {
+        return u32::MAX;
+    };
+    let solver = unsafe { &mut *ptr };
+    solver.min_cover_selected.clear();
+    solver.min_cover_quality.clear();
+    let Some((selected, quality, passes)) = refine_minimum_cover_quality_csr(
+        offsets,
+        ids,
+        qualities,
+        solution_count as usize,
+        seed,
+        max_passes as usize,
+    ) else {
+        return u32::MAX;
+    };
+    solver.min_cover_selected = selected;
+    solver.min_cover_quality = quality;
+    passes
 }
 
 #[cfg(test)]

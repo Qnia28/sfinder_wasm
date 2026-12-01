@@ -1,6 +1,6 @@
 # sfinder-wasm
 
-**sfinder-wasm 3.2.3**
+**sfinder-wasm 3.3.0**
 
 `sfinder-wasm` is a browser-native Rust/WebAssembly implementation of selected
 Tetris Perfect Clear analysis workflows. It reproduces the intended output
@@ -18,7 +18,17 @@ repository.
 
 See `docs/API_REFERENCE.md` for APIs and compatibility notes.
 
-## What's new in 3.2.3
+## What's new in 3.3.0
+
+- Minimals and Per-save Minimals use compact coverage matrices during search.
+  The WASM engine can refine a minimum cover without rebuilding it in JavaScript.
+- Pattern searches share work across queue prefixes. Saves processes packed
+  queues and piece counts directly, and the solver limits the placements it
+  retains between requests.
+- As in 3.2.3, multiple minimum covers can be valid: the Fumen can differ while
+  the number of placements and the full set of covered queues stay the same.
+
+## Changes in 3.2.3
 
 - Path, Fifth and Minimals workers share piece-bag data for pattern branches
   with at least 64 queues, reducing memory use on large inputs.

@@ -16,9 +16,14 @@ async function bytesFor(url) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-const loadWasmExports = retryableLoader(async () => {
+export const loadWasmModule = retryableLoader(async () => {
   const wasm = await bytesFor(new URL("../wasm/pc_wasm.wasm", import.meta.url));
-  const { instance } = await WebAssembly.instantiate(wasm, {});
+  return WebAssembly.compile(wasm);
+});
+
+const loadWasmExports = retryableLoader(async () => {
+  const module = await loadWasmModule();
+  const instance = await WebAssembly.instantiate(module, {});
   return instance.exports;
 });
 

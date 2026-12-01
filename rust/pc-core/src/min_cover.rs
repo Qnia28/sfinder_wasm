@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use crate::{FastMap, FastSet};
+#[cfg(test)]
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MinimumCoverResult {
@@ -11,24 +13,44 @@ pub struct MinimumCoverResult {
 mod primary;
 pub use primary::{PrimaryKernelResult, exact_primary_cardinality_kernel};
 
-#[inline]
-fn subset_sorted(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
-    // Candidate IDs are sorted and unique. Quality is ignored for cardinality.
-    if a.len() > b.len() {
-        return false;
-    }
-    let mut j = 0usize;
-    for &(id, _) in a {
-        while j < b.len() && b[j].0 < id {
-            j += 1;
-        }
-        if j == b.len() || b[j].0 != id {
-            return false;
-        }
-    }
-    true
+#[path = "min_cover_refine.rs"]
+mod refine;
+pub use refine::refine_minimum_cover_quality_csr;
+
+#[derive(Clone, Debug)]
+struct FlatBitMatrix {
+    words: usize,
+    rows: usize,
+    data: Vec<u64>,
 }
 
+impl FlatBitMatrix {
+    fn new(rows: usize, words: usize) -> Self {
+        Self {
+            words,
+            rows,
+            data: vec![0u64; rows * words],
+        }
+    }
+
+    #[inline]
+    fn row(&self, r: usize) -> &[u64] {
+        let start = r * self.words;
+        &self.data[start..start + self.words]
+    }
+
+    #[inline]
+    fn set_bit(&mut self, r: usize, col: usize) {
+        self.data[r * self.words + (col >> 6)] |= 1u64 << (col & 63);
+    }
+
+    #[inline]
+    fn popcount(&self, r: usize) -> u32 {
+        self.row(r).iter().map(|w| w.count_ones()).sum()
+    }
+}
+
+#[cfg(test)]
 #[inline]
 fn bit_is_set(words: &[u64], index: usize) -> bool {
     words[index >> 6] & (1u64 << (index & 63)) != 0
@@ -37,6 +59,11 @@ fn bit_is_set(words: &[u64], index: usize) -> bool {
 #[inline]
 fn set_bit(words: &mut [u64], index: usize) {
     words[index >> 6] |= 1u64 << (index & 63);
+}
+
+#[inline]
+fn clear_bit(words: &mut [u64], index: usize) {
+    words[index >> 6] &= !(1u64 << (index & 63));
 }
 
 #[inline]
@@ -52,67 +79,312 @@ fn is_full(covered: &[u64], full: &[u64]) -> bool {
 }
 
 #[inline]
-fn uncovered_count(covered: &[u64], full: &[u64]) -> u32 {
-    covered
+fn compute_uncovered(covered: &[u64], full: &[u64], out: &mut [u64]) -> usize {
+    let mut rem = 0usize;
+    for ((o, &c), &f) in out.iter_mut().zip(covered).zip(full) {
+        let u = f & !c;
+        *o = u;
+        rem += u.count_ones() as usize;
+    }
+    rem
+}
+
+#[inline]
+fn gain_uncovered(coverage: &[u64], uncovered: &[u64]) -> u32 {
+    coverage
         .iter()
-        .zip(full)
-        .map(|(a, b)| (b & !a).count_ones())
+        .zip(uncovered)
+        .map(|(&s, &u)| (s & u).count_ones())
         .sum()
 }
 
 #[inline]
-fn gain(coverage: &[u64], covered: &[u64], full: &[u64]) -> u32 {
-    coverage
-        .iter()
-        .zip(covered)
-        .zip(full)
-        .map(|((s, c), f)| (s & (f & !c)).count_ones())
-        .sum()
+fn compute_uncovered_nz(
+    covered: &[u64],
+    full: &[u64],
+    out: &mut [u64],
+    nz_words: &mut Vec<usize>,
+) -> usize {
+    let mut rem = 0usize;
+    for (w, ((o, &c), &f)) in out.iter_mut().zip(covered).zip(full).enumerate() {
+        let u = f & !c;
+        *o = u;
+        if u != 0 {
+            nz_words.push(w);
+            rem += u.count_ones() as usize;
+        }
+    }
+    rem
 }
 
-fn lower_bound(covered: &[u64], full: &[u64], solution_coverage: &[Vec<u64>]) -> usize {
-    let remaining = uncovered_count(covered, full) as usize;
+#[inline]
+fn gain_uncovered_nz(coverage: &[u64], uncovered: &[u64], nz_words: &[usize]) -> u32 {
+    let mut g = 0u32;
+    for &w in nz_words {
+        g += (coverage[w] & uncovered[w]).count_ones();
+    }
+    g
+}
+
+#[inline]
+fn covers_all_uncovered_nz(coverage: &[u64], uncovered: &[u64], nz_words: &[usize]) -> bool {
+    for &w in nz_words {
+        let u = uncovered[w];
+        if (coverage[w] & u) != u {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn first_uncovered_case_nz(uncovered: &[u64], nz_words: &[usize]) -> Option<usize> {
+    let &w = nz_words.first()?;
+    Some(w * 64 + uncovered[w].trailing_zeros() as usize)
+}
+
+// Exact equivalence to `remaining.div_ceil(max_gain) > max_slots`:
+// returns true iff no candidate can cover at least `remaining.div_ceil(max_slots)` uncovered cases.
+#[inline]
+fn lower_bound_prunes(
+    uncovered: &[u64],
+    nz_words: &[usize],
+    remaining: usize,
+    max_slots: usize,
+    first_case_candidates: &[u32],
+    solution_coverage: &FlatBitMatrix,
+    candidates_by_size: &[(u32, u32)],
+) -> bool {
     if remaining == 0 {
-        return 0;
+        return false;
     }
-    let max_gain = solution_coverage
-        .iter()
-        .map(|s| gain(s, covered, full) as usize)
-        .max()
-        .unwrap_or(0);
-    if max_gain == 0 {
-        usize::MAX
-    } else {
-        remaining.div_ceil(max_gain)
+    if max_slots == 0 {
+        return true;
     }
+    if max_slots == 1 {
+        // One remaining slot must cover ALL uncovered cases, so it must belong
+        // to the first uncovered case's candidate list.
+        for &solution in first_case_candidates {
+            if covers_all_uncovered_nz(
+                solution_coverage.row(solution as usize),
+                uncovered,
+                nz_words,
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let min_needed = remaining.div_ceil(max_slots);
+    for &(solution, static_size) in candidates_by_size {
+        if (static_size as usize) < min_needed {
+            return true;
+        }
+        if gain_uncovered_nz(
+            solution_coverage.row(solution as usize),
+            uncovered,
+            nz_words,
+        ) as usize
+            >= min_needed
+        {
+            return false;
+        }
+    }
+    true
 }
 
-fn choose_case(covered: &[u64], full: &[u64], case_candidates: &[Vec<u32>]) -> Option<usize> {
-    let mut best = None;
-    let mut best_count = usize::MAX;
-    for (case, candidates) in case_candidates.iter().enumerate() {
-        if bit_is_set(full, case) && !bit_is_set(covered, case) {
-            let count = candidates.len();
-            if count < best_count {
-                best = Some(case);
-                best_count = count;
-                if count <= 1 {
-                    break;
+#[inline]
+fn available_lower_bound_prunes(
+    uncovered: &[u64],
+    nz_words: &[usize],
+    remaining: usize,
+    max_slots: usize,
+    first_case_candidates: &[u32],
+    solution_coverage: &FlatBitMatrix,
+    candidates_by_size: &[(u32, u32)],
+    selected: &[bool],
+    excluded: &[bool],
+) -> bool {
+    if remaining == 0 {
+        return false;
+    }
+    if max_slots == 0 {
+        return true;
+    }
+    if max_slots == 1 {
+        for &solution in first_case_candidates {
+            let sol = solution as usize;
+            if available_candidate(sol, selected, excluded)
+                && covers_all_uncovered_nz(solution_coverage.row(sol), uncovered, nz_words)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    let min_needed = remaining.div_ceil(max_slots);
+    for &(solution, static_size) in candidates_by_size {
+        if (static_size as usize) < min_needed {
+            return true;
+        }
+        let sol = solution as usize;
+        if available_candidate(sol, selected, excluded)
+            && gain_uncovered_nz(solution_coverage.row(sol), uncovered, nz_words) as usize
+                >= min_needed
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Exact inclusion-minimal row selection via hash dedup + rarest-candidate
+// inverted index + O(1) stamp check. Preserves exact original row order.
+fn minimal_row_indices_u32(rows: &[Vec<u32>], solution_count: usize) -> Vec<usize> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: FastSet<&[u32]> = FastSet::default();
+    seen.reserve(rows.len());
+    let mut unique: Vec<usize> = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        if seen.insert(row.as_slice()) {
+            unique.push(idx);
+        }
+    }
+
+    let mut cand_freq = vec![0u32; solution_count];
+    for &orig in &unique {
+        for &id in &rows[orig] {
+            cand_freq[id as usize] += 1;
+        }
+    }
+
+    let mut order: Vec<usize> = unique;
+    order.sort_unstable_by_key(|&orig| (rows[orig].len(), orig));
+
+    let mut kept_by_rep: Vec<Vec<usize>> = vec![Vec::new(); solution_count];
+    let mut mark = vec![0u32; solution_count];
+    let mut stamp = 0u32;
+    let mut keep = vec![false; rows.len()];
+
+    for orig in order {
+        let row = &rows[orig];
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            mark.fill(0);
+            stamp = 1;
+        }
+        for &id in row {
+            mark[id as usize] = stamp;
+        }
+        let mut dominated = false;
+        'check: for &id in row {
+            for &prior in &kept_by_rep[id as usize] {
+                if rows[prior].iter().all(|&x| mark[x as usize] == stamp) {
+                    dominated = true;
+                    break 'check;
                 }
             }
         }
+        if !dominated {
+            keep[orig] = true;
+            let mut rep = row[0] as usize;
+            let mut rep_freq = cand_freq[rep];
+            for &id in &row[1..] {
+                let f = cand_freq[id as usize];
+                if f < rep_freq {
+                    rep = id as usize;
+                    rep_freq = f;
+                }
+            }
+            kept_by_rep[rep].push(orig);
+        }
     }
-    best
+
+    (0..rows.len()).filter(|&i| keep[i]).collect()
 }
 
-fn greedy_cover(full: &[u64], solution_coverage: &[Vec<u64>]) -> Option<Vec<u32>> {
-    let mut covered = vec![0u64; full.len()];
+fn minimal_active_id_rows(normalized: &[Vec<(u32, u32)>], solution_count: usize) -> Vec<Vec<u32>> {
+    let id_rows: Vec<Vec<u32>> = normalized
+        .iter()
+        .map(|row| row.iter().map(|&(id, _)| id).collect())
+        .collect();
+    let kept = minimal_row_indices_u32(&id_rows, solution_count);
+    kept.into_iter().map(|i| id_rows[i].clone()).collect()
+}
+
+// Build flat CSR case_candidates sorted stably by degree (so first_uncovered_case
+// is identical to scanning all cases for minimum degree), plus flat coverage matrix
+// and descending-size candidate order for early-exit lower bounds.
+struct StaticCoverModel {
+    full: Vec<u64>,
+    case_offsets: Vec<u32>,
+    case_ids: Vec<u32>,
+    solution_coverage: FlatBitMatrix,
+    candidates_by_size: Vec<(u32, u32)>,
+}
+
+impl StaticCoverModel {
+    fn from_case_candidates(mut case_candidates: Vec<Vec<u32>>, solution_count: usize) -> Self {
+        // Stable sort by row length preserves original active index tie-break.
+        case_candidates.sort_by_key(Vec::len);
+        let active_count = case_candidates.len();
+        let words = active_count.div_ceil(64);
+        let mut full = vec![u64::MAX; words];
+        if let Some(last) = full.last_mut() {
+            let rem = active_count & 63;
+            if rem != 0 {
+                *last = (1u64 << rem) - 1;
+            }
+        }
+        let total_entries: usize = case_candidates.iter().map(Vec::len).sum();
+        let mut case_offsets = Vec::with_capacity(active_count + 1);
+        let mut case_ids = Vec::with_capacity(total_entries);
+        let mut solution_coverage = FlatBitMatrix::new(solution_count, words);
+        let mut sizes = vec![0u32; solution_count];
+        case_offsets.push(0);
+        for (active_case, ids) in case_candidates.into_iter().enumerate() {
+            for id in ids {
+                solution_coverage.set_bit(id as usize, active_case);
+                sizes[id as usize] += 1;
+                case_ids.push(id);
+            }
+            case_offsets.push(case_ids.len() as u32);
+        }
+        let mut candidates_by_size: Vec<(u32, u32)> = sizes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(id, sz)| (sz > 0).then_some((id as u32, sz)))
+            .collect();
+        candidates_by_size.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        Self {
+            full,
+            case_offsets,
+            case_ids,
+            solution_coverage,
+            candidates_by_size,
+        }
+    }
+
+    #[inline]
+    fn case_slice(&self, case: usize) -> &[u32] {
+        let start = self.case_offsets[case] as usize;
+        let end = self.case_offsets[case + 1] as usize;
+        &self.case_ids[start..end]
+    }
+}
+
+fn greedy_cover(full: &[u64], solution_coverage: &FlatBitMatrix) -> Option<Vec<u32>> {
+    let words = full.len();
+    let mut covered = vec![0u64; words];
+    let mut uncovered = vec![0u64; words];
     let mut selected = Vec::new();
-    while !is_full(&covered, full) {
+    while compute_uncovered(&covered, full, &mut uncovered) > 0 {
         let mut best = None;
         let mut best_gain = 0u32;
-        for (solution, coverage) in solution_coverage.iter().enumerate() {
-            let current_gain = gain(coverage, &covered, full);
+        for solution in 0..solution_coverage.rows {
+            let current_gain = gain_uncovered(solution_coverage.row(solution), &uncovered);
             if current_gain > best_gain {
                 best = Some(solution);
                 best_gain = current_gain;
@@ -123,20 +395,19 @@ fn greedy_cover(full: &[u64], solution_coverage: &[Vec<u64>]) -> Option<Vec<u32>
             return None;
         }
         selected.push(solution as u32);
-        or_into(&mut covered, &solution_coverage[solution]);
+        or_into(&mut covered, solution_coverage.row(solution));
     }
     Some(selected)
 }
 
 struct CardinalitySearch<'a> {
-    // Buffers are retained across siblings and grow with actual search depth.
     covered_buffers: Vec<Vec<u64>>,
-    full: &'a [u64],
-    case_candidates: &'a [Vec<u32>],
-    solution_coverage: &'a [Vec<u64>],
+    branches_scratch: Vec<(u32, u32)>,
+    nz_scratch: Vec<usize>,
+    model: &'a StaticCoverModel,
     best_count: usize,
     best_selected: Vec<u32>,
-    best_depth_by_covered: HashMap<Vec<u64>, usize>,
+    best_depth_by_covered: FastMap<Vec<u64>, usize>,
     searched_states: u64,
 }
 
@@ -144,10 +415,11 @@ impl CardinalitySearch<'_> {
     fn run(&mut self, covered: &[u64], selected: &mut Vec<u32>) {
         self.searched_states += 1;
         let depth = selected.len();
-        if is_full(&covered, self.full) {
+        if is_full(covered, &self.model.full) {
             if depth < self.best_count {
                 self.best_count = depth;
-                self.best_selected = selected.clone();
+                self.best_selected.clear();
+                self.best_selected.extend_from_slice(selected);
                 self.best_selected.sort_unstable();
             }
             return;
@@ -161,36 +433,60 @@ impl CardinalitySearch<'_> {
             return;
         }
         self.best_depth_by_covered.insert(covered.to_vec(), depth);
-        let bound = lower_bound(&covered, self.full, self.solution_coverage);
-        if bound == usize::MAX || depth.saturating_add(bound) >= self.best_count {
-            return;
-        }
-        let Some(case) = choose_case(&covered, self.full, self.case_candidates) else {
+
+        let mut uncovered = self.covered_buffers.pop().unwrap_or_default();
+        uncovered.resize(self.model.full.len(), 0);
+        let nz_start = self.nz_scratch.len();
+        let remaining =
+            compute_uncovered_nz(covered, &self.model.full, &mut uncovered, &mut self.nz_scratch);
+        let nz = &self.nz_scratch[nz_start..];
+        let Some(case) = first_uncovered_case_nz(&uncovered, nz) else {
+            self.nz_scratch.truncate(nz_start);
+            self.covered_buffers.push(uncovered);
             return;
         };
-        let mut branches: Vec<(u32, u32)> = self.case_candidates[case]
-            .iter()
-            .copied()
-            .map(|solution| {
-                let g = gain(
-                    &self.solution_coverage[solution as usize],
-                    &covered,
-                    self.full,
-                );
-                (solution, g)
-            })
-            .collect();
-        branches.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        for (solution, _) in branches {
+        let case_cands = self.model.case_slice(case);
+        let max_slots = self.best_count.saturating_sub(1).saturating_sub(depth);
+        if lower_bound_prunes(
+            &uncovered,
+            nz,
+            remaining,
+            max_slots,
+            case_cands,
+            &self.model.solution_coverage,
+            &self.model.candidates_by_size,
+        ) {
+            self.nz_scratch.truncate(nz_start);
+            self.covered_buffers.push(uncovered);
+            return;
+        }
+
+        let b_start = self.branches_scratch.len();
+        for &solution in case_cands {
+            let g = gain_uncovered_nz(
+                self.model.solution_coverage.row(solution as usize),
+                &uncovered,
+                nz,
+            );
+            self.branches_scratch.push((solution, g));
+        }
+        self.nz_scratch.truncate(nz_start);
+        self.covered_buffers.push(uncovered);
+        self.branches_scratch[b_start..].sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        let b_end = self.branches_scratch.len();
+        for idx in b_start..b_end {
+            let solution = self.branches_scratch[idx].0;
             let mut next = self.covered_buffers.pop().unwrap_or_default();
             next.clear();
             next.extend_from_slice(covered);
-            or_into(&mut next, &self.solution_coverage[solution as usize]);
+            or_into(&mut next, self.model.solution_coverage.row(solution as usize));
             selected.push(solution);
             self.run(&next, selected);
             self.covered_buffers.push(next);
             selected.pop();
         }
+        self.branches_scratch.truncate(b_start);
     }
 }
 
@@ -230,18 +526,12 @@ fn quality_better(candidate: &[u32], current: Option<&[u32]>) -> bool {
     false
 }
 
-// Keep the common small-search path as cheap as the historical implementation.
-// Once enough distinct complete K-covers have been evaluated, repeated
-// quality-vector reconstruction becomes dominant and an incremental histogram
-// pays for its push/pop maintenance.
 const QUALITY_HISTOGRAM_SWITCH_COMPLETE_COVERS: u64 = 64;
 
 #[inline]
 fn histogram_better(candidate: &[usize], current: &[usize]) -> bool {
     for (a, b) in candidate.iter().zip(current) {
         if a != b {
-            // Sorted quality vectors are lexicographically larger exactly when
-            // the first differing low-quality bucket contains fewer cases.
             return a < b;
         }
     }
@@ -258,16 +548,12 @@ struct QualityHistogramState {
     quality_values: Vec<u32>,
     row_classes: Vec<QualityRowClass>,
     sol_to_classes: Vec<Vec<(usize, u32)>>,
-    // DFS removes candidates in reverse insertion order. Each class therefore
-    // needs a stack of prefix maxima, not a sorted multiset of active ranks.
     class_active_qualities: Vec<Vec<u32>>,
     histogram: Vec<usize>,
 }
 
 impl QualityHistogramState {
     fn build(raw_cases: &[Vec<(u32, u32)>], solution_count: usize, selected: &[u32]) -> Self {
-        // Rank-compress sparse u32 qualities. This avoids allocating by
-        // maxQuality and therefore remains safe for values such as u32::MAX.
         let mut quality_values = vec![0u32];
         for case in raw_cases {
             for &(_, quality) in case {
@@ -276,31 +562,31 @@ impl QualityHistogramState {
         }
         quality_values.sort_unstable();
         quality_values.dedup();
-        let quality_to_rank: HashMap<u32, u32> = quality_values
-            .iter()
-            .enumerate()
-            .map(|(rank, &quality)| (quality, rank as u32))
-            .collect();
+        let mut quality_to_rank: FastMap<u32, u32> = FastMap::default();
+        quality_to_rank.reserve(quality_values.len());
+        for (rank, &quality) in quality_values.iter().enumerate() {
+            quality_to_rank.insert(quality, rank as u32);
+        }
 
-        // Cases with exactly the same candidate->quality-rank mapping evolve
-        // identically under every selected set. Collapse them and retain their
-        // multiplicity so histogram updates touch each equivalence class once.
-        let mut class_map: HashMap<Vec<(u32, u32)>, usize> = HashMap::new();
+        let mut class_map: FastMap<Vec<(u32, u32)>, usize> = FastMap::default();
+        class_map.reserve(raw_cases.len());
         let mut row_classes: Vec<QualityRowClass> = Vec::new();
         let mut sol_to_classes = vec![Vec::<(usize, u32)>::new(); solution_count];
+        let mut key_buf: Vec<(u32, u32)> = Vec::new();
         for case in raw_cases {
-            let key: Vec<(u32, u32)> = case
-                .iter()
-                .map(|&(solution, quality)| (solution, quality_to_rank[&quality]))
-                .collect();
-            if let Some(&class_id) = class_map.get(&key) {
+            key_buf.clear();
+            key_buf.extend(
+                case.iter()
+                    .map(|&(solution, quality)| (solution, quality_to_rank[&quality])),
+            );
+            if let Some(&class_id) = class_map.get(&key_buf) {
                 row_classes[class_id].multiplicity += 1;
             } else {
                 let class_id = row_classes.len();
-                for &(solution, rank) in &key {
+                for &(solution, rank) in &key_buf {
                     sol_to_classes[solution as usize].push((class_id, rank));
                 }
-                class_map.insert(key, class_id);
+                class_map.insert(key_buf.clone(), class_id);
                 row_classes.push(QualityRowClass { multiplicity: 1 });
             }
         }
@@ -364,9 +650,14 @@ impl QualityHistogramState {
         histogram
     }
 
+    #[cfg(test)]
     fn quality_vector(&self) -> Vec<u32> {
-        let mut quality = Vec::with_capacity(self.histogram.iter().sum());
-        for (rank, &count) in self.histogram.iter().enumerate() {
+        self.quality_vector_from_histogram(&self.histogram)
+    }
+
+    fn quality_vector_from_histogram(&self, histogram: &[usize]) -> Vec<u32> {
+        let mut quality = Vec::with_capacity(histogram.iter().sum());
+        for (rank, &count) in histogram.iter().enumerate() {
             quality.extend(std::iter::repeat_n(self.quality_values[rank], count));
         }
         quality
@@ -374,19 +665,17 @@ impl QualityHistogramState {
 }
 
 struct BestSetSearch<'a, const PARTITION: bool> {
-    // Buffers are retained across siblings and grow with actual search depth.
     covered_buffers: Vec<Vec<u64>>,
-    // Experimental sibling partitioning only. Earlier siblings are excluded
-    // from later branches at the SAME pivot; no global ID ordering is imposed.
+    branches_scratch: Vec<(u32, u32)>,
+    nz_scratch: Vec<usize>,
+    selected_flags: Vec<bool>,
     sibling_excluded: Vec<bool>,
     exclusion_trail: Vec<u32>,
-    full: &'a [u64],
-    case_candidates: &'a [Vec<u32>],
-    solution_coverage: &'a [Vec<u64>],
+    model: &'a StaticCoverModel,
     raw_cases: &'a [Vec<(u32, u32)>],
     solution_count: usize,
     best_count: usize,
-    completed: HashSet<Vec<u32>>,
+    completed: FastSet<Vec<u32>>,
     best_selected: Option<Vec<u32>>,
     best_quality: Option<Vec<u32>>,
     best_histogram: Option<Vec<usize>>,
@@ -415,9 +704,10 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
     fn consider(&mut self, selected: &[u32]) {
         let mut stable = selected.to_vec();
         stable.sort_unstable();
-        if !self.completed.insert(stable.clone()) {
+        if self.completed.contains(&stable) {
             return;
         }
+        self.completed.insert(stable.clone());
 
         self.maybe_activate_histogram(selected);
         if let Some(state) = self.quality_histogram.as_ref() {
@@ -427,13 +717,13 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
                 Some(current) if state.histogram.as_slice() == current => self
                     .best_selected
                     .as_deref()
-                    .is_none_or(|selected| stable.as_slice() < selected),
+                    .is_none_or(|cur| stable.as_slice() < cur),
                 Some(_) => false,
             };
             if replace {
                 self.best_selected = Some(stable);
                 self.best_histogram = Some(state.histogram.clone());
-                self.best_quality = Some(state.quality_vector());
+                self.best_quality = None;
             }
             return;
         }
@@ -451,6 +741,16 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
         }
     }
 
+    fn finish_quality(&self, selected: &[u32]) -> Vec<u32> {
+        if let Some(q) = self.best_quality.as_ref() {
+            return q.clone();
+        }
+        if let (Some(state), Some(hist)) = (self.quality_histogram.as_ref(), self.best_histogram.as_ref()) {
+            return state.quality_vector_from_histogram(hist);
+        }
+        quality_vector(self.raw_cases, selected, self.solution_count)
+    }
+
     fn run(&mut self, covered: &[u64], selected: &mut Vec<u32>) {
         if self.budget_exceeded {
             return;
@@ -463,7 +763,7 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
             return;
         }
         self.searched_states += 1;
-        if is_full(&covered, self.full) {
+        if is_full(covered, &self.model.full) {
             if selected.len() == self.best_count {
                 self.consider(selected);
             }
@@ -472,36 +772,62 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
         if selected.len() >= self.best_count {
             return;
         }
-        let bound = lower_bound(&covered, self.full, self.solution_coverage);
-        if bound == usize::MAX || selected.len().saturating_add(bound) > self.best_count {
-            return;
-        }
-        let Some(case) = choose_case(&covered, self.full, self.case_candidates) else {
+
+        let mut uncovered = self.covered_buffers.pop().unwrap_or_default();
+        uncovered.resize(self.model.full.len(), 0);
+        let nz_start = self.nz_scratch.len();
+        let remaining =
+            compute_uncovered_nz(covered, &self.model.full, &mut uncovered, &mut self.nz_scratch);
+        let nz = &self.nz_scratch[nz_start..];
+        let Some(case) = first_uncovered_case_nz(&uncovered, nz) else {
+            self.nz_scratch.truncate(nz_start);
+            self.covered_buffers.push(uncovered);
             return;
         };
-        let mut branches: Vec<(u32, u32)> = self.case_candidates[case]
-            .iter()
-            .copied()
-            .filter(|&solution| !PARTITION || !self.sibling_excluded[solution as usize])
-            .map(|solution| {
-                let g = gain(
-                    &self.solution_coverage[solution as usize],
-                    &covered,
-                    self.full,
-                );
-                (solution, g)
-            })
-            .collect();
-        branches.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let case_cands = self.model.case_slice(case);
+        let max_slots = self.best_count - selected.len();
+        if lower_bound_prunes(
+            &uncovered,
+            nz,
+            remaining,
+            max_slots,
+            case_cands,
+            &self.model.solution_coverage,
+            &self.model.candidates_by_size,
+        ) {
+            self.nz_scratch.truncate(nz_start);
+            self.covered_buffers.push(uncovered);
+            return;
+        }
+
+        let b_start = self.branches_scratch.len();
+        for &solution in case_cands {
+            if PARTITION && self.sibling_excluded[solution as usize] {
+                continue;
+            }
+            let g = gain_uncovered_nz(
+                self.model.solution_coverage.row(solution as usize),
+                &uncovered,
+                nz,
+            );
+            self.branches_scratch.push((solution, g));
+        }
+        self.nz_scratch.truncate(nz_start);
+        self.covered_buffers.push(uncovered);
+        self.branches_scratch[b_start..].sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        let b_end = self.branches_scratch.len();
         let exclusion_checkpoint = self.exclusion_trail.len();
-        for (solution, _) in branches {
-            if selected.contains(&solution) {
+        for idx in b_start..b_end {
+            let solution = self.branches_scratch[idx].0;
+            if self.selected_flags[solution as usize] {
                 continue;
             }
             let mut next = self.covered_buffers.pop().unwrap_or_default();
             next.clear();
             next.extend_from_slice(covered);
-            or_into(&mut next, &self.solution_coverage[solution as usize]);
+            or_into(&mut next, self.model.solution_coverage.row(solution as usize));
+            self.selected_flags[solution as usize] = true;
             selected.push(solution);
             if let Some(state) = self.quality_histogram.as_mut() {
                 state.push(solution);
@@ -512,10 +838,8 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
                 state.pop(solution);
             }
             selected.pop();
+            self.selected_flags[solution as usize] = false;
             if PARTITION {
-                // Every feasible extension belongs to its earliest selected
-                // sibling. Restore only this frame's additions on return,
-                // including a state-budget exit; ancestor exclusions survive.
                 self.sibling_excluded[solution as usize] = true;
                 self.exclusion_trail.push(solution);
                 if self.budget_exceeded {
@@ -523,6 +847,7 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
                 }
             }
         }
+        self.branches_scratch.truncate(b_start);
         if PARTITION {
             for &solution in &self.exclusion_trail[exclusion_checkpoint..] {
                 self.sibling_excluded[solution as usize] = false;
@@ -533,9 +858,6 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
 }
 
 /// Exact minimum-cardinality set cover without secondary quality enumeration.
-///
-/// This is intended for callers that only require an exact K and one
-/// deterministic K-cover seed. Quality values in `raw_cases` are ignored.
 pub fn exact_minimum_cardinality_cover(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
@@ -551,67 +873,33 @@ pub fn exact_minimum_cardinality_cover(
         return None;
     }
 
-    let mut normalized = Vec::with_capacity(raw_cases.len());
+    let mut id_rows = Vec::with_capacity(raw_cases.len());
     for case in raw_cases {
-        let mut ids: Vec<(u32, u32)> = case.iter().map(|&(solution, _)| (solution, 0)).collect();
-        ids.sort_unstable_by_key(|x| x.0);
-        ids.dedup_by_key(|x| x.0);
-        if ids
-            .iter()
-            .any(|&(solution, _)| solution as usize >= solution_count)
-            || ids.is_empty()
-        {
+        let mut ids: Vec<u32> = case.iter().map(|&(solution, _)| solution).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.iter().any(|&solution| solution as usize >= solution_count) || ids.is_empty() {
             return None;
         }
-        normalized.push(ids);
+        id_rows.push(ids);
     }
 
-    let mut active = vec![true; normalized.len()];
-    let mut order: Vec<usize> = (0..normalized.len()).collect();
-    order.sort_unstable_by_key(|&i| (normalized[i].len(), i));
-    for ai in 0..order.len() {
-        let a = order[ai];
-        if !active[a] {
-            continue;
-        }
-        for &b in &order[ai + 1..] {
-            if active[b] && subset_sorted(&normalized[a], &normalized[b]) {
-                active[b] = false;
-            }
-        }
-    }
+    let kept = minimal_row_indices_u32(&id_rows, solution_count);
+    let case_candidates: Vec<Vec<u32>> = kept.into_iter().map(|i| id_rows[i].clone()).collect();
+    let model = StaticCoverModel::from_case_candidates(case_candidates, solution_count);
 
-    let active_original: Vec<usize> = (0..normalized.len()).filter(|&i| active[i]).collect();
-    let active_count = active_original.len();
-    let words = active_count.div_ceil(64);
-    let mut full = vec![u64::MAX; words];
-    if let Some(last) = full.last_mut() {
-        let rem = active_count & 63;
-        if rem != 0 {
-            *last = (1u64 << rem) - 1;
-        }
-    }
-    let mut case_candidates = Vec::with_capacity(active_count);
-    let mut solution_coverage = vec![vec![0u64; words]; solution_count];
-    for (active_case, &original_case) in active_original.iter().enumerate() {
-        let ids: Vec<u32> = normalized[original_case].iter().map(|x| x.0).collect();
-        for &solution in &ids {
-            set_bit(&mut solution_coverage[solution as usize], active_case);
-        }
-        case_candidates.push(ids);
-    }
-
-    let greedy = greedy_cover(&full, &solution_coverage)?;
-    let mut greedy_stable = greedy.clone();
+    let greedy = greedy_cover(&model.full, &model.solution_coverage)?;
+    let mut greedy_stable = greedy;
     greedy_stable.sort_unstable();
+    let words = model.full.len();
     let mut search = CardinalitySearch {
         covered_buffers: Vec::new(),
-        full: &full,
-        case_candidates: &case_candidates,
-        solution_coverage: &solution_coverage,
-        best_count: greedy.len(),
+        branches_scratch: Vec::new(),
+        nz_scratch: Vec::new(),
+        model: &model,
+        best_count: greedy_stable.len(),
         best_selected: greedy_stable,
-        best_depth_by_covered: HashMap::new(),
+        best_depth_by_covered: FastMap::default(),
         searched_states: 0,
     };
     search.run(&vec![0u64; words], &mut Vec::new());
@@ -622,13 +910,6 @@ pub fn exact_minimum_cardinality_cover(
     })
 }
 
-/// Exact minimum set cover with a secondary maximin-style quality objective.
-///
-/// `raw_cases[case]` contains `(solution_id, quality)` pairs. Candidate IDs must
-/// be in `0..solution_count`. The primary objective is minimum cardinality.
-/// Among equal-cardinality covers, each case receives the best quality offered
-/// by the selected solutions; these per-case scores are sorted ascending and
-/// maximized lexicographically, so the worst-covered case improves first.
 fn exact_minimum_cover_with_histogram_switch(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
@@ -645,94 +926,38 @@ fn exact_minimum_cover_with_histogram_switch(
         return None;
     }
 
-    let mut normalized = Vec::with_capacity(raw_cases.len());
-    for case in raw_cases {
-        let mut rows = case.clone();
-        rows.sort_unstable_by_key(|x| x.0);
-        let mut deduped: Vec<(u32, u32)> = Vec::with_capacity(rows.len());
-        for (solution, quality) in rows {
-            if solution as usize >= solution_count {
-                return None;
-            }
-            if let Some(last) = deduped.last_mut()
-                && last.0 == solution
-            {
-                last.1 = last.1.max(quality);
-            } else {
-                deduped.push((solution, quality));
-            }
-        }
-        if deduped.is_empty() {
-            return None;
-        }
-        normalized.push(deduped);
-    }
+    let normalized = normalize_quality_cases(raw_cases, solution_count)?;
+    let case_candidates = minimal_active_id_rows(&normalized, solution_count);
+    let model = StaticCoverModel::from_case_candidates(case_candidates, solution_count);
+    let words = model.full.len();
 
-    // A case whose candidate set is a superset of another case is redundant
-    // for the primary cardinality search. It is retained in `normalized` for
-    // the secondary per-case human-quality objective.
-    let mut active = vec![true; normalized.len()];
-    let mut order: Vec<usize> = (0..normalized.len()).collect();
-    order.sort_unstable_by_key(|&i| (normalized[i].len(), i));
-    for ai in 0..order.len() {
-        let a = order[ai];
-        if !active[a] {
-            continue;
-        }
-        for &b in &order[ai + 1..] {
-            if active[b] && subset_sorted(&normalized[a], &normalized[b]) {
-                active[b] = false;
-            }
-        }
-    }
-
-    let active_original: Vec<usize> = (0..normalized.len()).filter(|&i| active[i]).collect();
-    let active_count = active_original.len();
-    let words = active_count.div_ceil(64);
-    let mut full = vec![u64::MAX; words];
-    if let Some(last) = full.last_mut() {
-        let rem = active_count & 63;
-        if rem != 0 {
-            *last = (1u64 << rem) - 1;
-        }
-    }
-
-    let mut case_candidates = Vec::with_capacity(active_count);
-    let mut solution_coverage = vec![vec![0u64; words]; solution_count];
-    for (active_case, &original_case) in active_original.iter().enumerate() {
-        let ids: Vec<u32> = normalized[original_case].iter().map(|x| x.0).collect();
-        for &solution in &ids {
-            set_bit(&mut solution_coverage[solution as usize], active_case);
-        }
-        case_candidates.push(ids);
-    }
-
-    let greedy = greedy_cover(&full, &solution_coverage)?;
+    let greedy = greedy_cover(&model.full, &model.solution_coverage)?;
     let mut greedy_stable = greedy.clone();
     greedy_stable.sort_unstable();
     let mut cardinality = CardinalitySearch {
         covered_buffers: Vec::new(),
-        full: &full,
-        case_candidates: &case_candidates,
-        solution_coverage: &solution_coverage,
+        branches_scratch: Vec::new(),
+        nz_scratch: Vec::new(),
+        model: &model,
         best_count: greedy.len(),
         best_selected: greedy_stable,
-        best_depth_by_covered: HashMap::new(),
+        best_depth_by_covered: FastMap::default(),
         searched_states: 0,
     };
     cardinality.run(&vec![0u64; words], &mut Vec::new());
 
     let mut best_search = BestSetSearch::<false> {
         covered_buffers: Vec::new(),
+        branches_scratch: Vec::new(),
+        nz_scratch: Vec::new(),
+        selected_flags: vec![false; solution_count],
         sibling_excluded: Vec::new(),
         exclusion_trail: Vec::new(),
-        full: &full,
-        case_candidates: &case_candidates,
-        solution_coverage: &solution_coverage,
+        model: &model,
         raw_cases: &normalized,
         solution_count,
         best_count: cardinality.best_count,
-        completed: HashSet::new(),
+        completed: FastSet::default(),
         best_selected: None,
         best_quality: None,
         best_histogram: None,
@@ -744,7 +969,7 @@ fn exact_minimum_cover_with_histogram_switch(
     };
     best_search.run(&vec![0u64; words], &mut Vec::new());
 
-    let selected = best_search.best_selected.or_else(|| {
+    let selected = best_search.best_selected.clone().or_else(|| {
         if greedy.len() == cardinality.best_count {
             let mut fallback = greedy;
             fallback.sort_unstable();
@@ -753,9 +978,7 @@ fn exact_minimum_cover_with_histogram_switch(
             None
         }
     })?;
-    let quality = best_search
-        .best_quality
-        .unwrap_or_else(|| quality_vector(&normalized, &selected, solution_count));
+    let quality = best_search.finish_quality(&selected);
 
     Some(MinimumCoverResult {
         selected,
@@ -775,11 +998,6 @@ pub fn exact_minimum_cover(
     )
 }
 
-/// Optimize the legacy human-quality objective at an already-proven exact
-/// cardinality using the same integrated BestSetSearch as `exact_minimum_cover`.
-/// This deliberately skips the cardinality B&B; for ordinary workloads its
-/// search tree therefore matches the canonical secondary search while starting
-/// with K already known.
 fn exact_quality_cover_at_count_integrated_bounded_with_histogram_switch(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
@@ -812,8 +1030,6 @@ fn exact_quality_cover_at_count_integrated_with_options(
     candidate_dominance: bool,
     partition_siblings: bool,
 ) -> Option<BoundedQualityResult> {
-    // Specialize the DFS so the historical traversal pays no per-state
-    // runtime flag checks for the experimental sibling exclusions.
     if partition_siblings {
         integrated_with_options_impl::<true>(
             raw_cases,
@@ -866,50 +1082,24 @@ fn integrated_with_options_impl<const PARTITION: bool>(
         return None;
     }
 
-    // Primary case dominance is safe here exactly as in the canonical solver:
-    // redundant cases are dropped only from the coverage proof, while all raw
-    // cases remain in `normalized` for the secondary quality vector.
-    let mut active = vec![true; normalized.len()];
-    let mut order: Vec<usize> = (0..normalized.len()).collect();
-    order.sort_unstable_by_key(|&i| (normalized[i].len(), i));
-    for ai in 0..order.len() {
-        let a = order[ai];
-        if !active[a] {
-            continue;
-        }
-        for &b in &order[ai + 1..] {
-            if active[b] && subset_sorted(&normalized[a], &normalized[b]) {
-                active[b] = false;
-            }
-        }
-    }
-
-    let active_original: Vec<usize> = (0..normalized.len()).filter(|&i| active[i]).collect();
-    let words = active_original.len().div_ceil(64);
-    let mut full = vec![u64::MAX; words];
-    if let Some(last) = full.last_mut() {
-        let rem = active_original.len() & 63;
+    let mut case_candidates = minimal_active_id_rows(&normalized, solution_count);
+    let words = case_candidates.len().div_ceil(64);
+    let mut pre_full = vec![u64::MAX; words];
+    if let Some(last) = pre_full.last_mut() {
+        let rem = case_candidates.len() & 63;
         if rem != 0 {
             *last = (1u64 << rem) - 1;
         }
     }
-    let mut case_candidates = Vec::with_capacity(active_original.len());
-    let mut solution_coverage = vec![vec![0u64; words]; solution_count];
-    for (active_case, &original_case) in active_original.iter().enumerate() {
-        let ids: Vec<u32> = normalized[original_case].iter().map(|x| x.0).collect();
-        for &solution in &ids {
-            set_bit(&mut solution_coverage[solution as usize], active_case);
+    let mut pre_coverage = FlatBitMatrix::new(solution_count, words);
+    for (active_case, ids) in case_candidates.iter().enumerate() {
+        for &solution in ids {
+            pre_coverage.set_bit(solution as usize, active_case);
         }
-        case_candidates.push(ids);
     }
 
-    // Speculative Fast preview only: remove candidates that are provably no
-    // better than a lower stable-ID candidate in coverage and every quality
-    // row.  This changes DFS traversal, so callers must only trust the result
-    // when the bounded search completes exactly; a timed-out preview is
-    // discarded and the historical search is restarted from the original seed.
     let dominated = candidate_dominance
-        .then(|| quality_candidate_dominance_mask(&normalized, solution_count, &solution_coverage));
+        .then(|| quality_candidate_dominance_mask(&normalized, solution_count, &pre_coverage));
     if let Some(dominated) = dominated.as_deref() {
         for row in &mut case_candidates {
             row.retain(|&solution| !dominated[solution as usize]);
@@ -919,49 +1109,40 @@ fn integrated_with_options_impl<const PARTITION: bool>(
         }
     }
 
-    // The supplied seed must prove that this K is feasible on the full primary
-    // problem.  K optimality itself is the caller's responsibility (the primary
-    // backend has already proven it).
+    // Validate seed on the full primary coverage before zeroing dominated candidates.
     let mut seed_covered = vec![0u64; words];
     for &solution in &seed {
-        or_into(&mut seed_covered, &solution_coverage[solution as usize]);
+        or_into(&mut seed_covered, pre_coverage.row(solution as usize));
     }
-    if !is_full(&seed_covered, &full) {
+    if !is_full(&seed_covered, &pre_full) {
         return None;
     }
 
-    // After seed validation, remove dominated solutions from the gain/lower-bound
-    // universe as well as from branch candidate lists. Keeping their coverage
-    // here would make lower_bound artificially weak and can turn a tiny exact
-    // preview into an unnecessary timeout.
-    if let Some(dominated) = dominated.as_deref() {
-        for (solution, &is_dominated) in dominated.iter().enumerate() {
-            if is_dominated {
-                solution_coverage[solution].fill(0);
-            }
-        }
-    }
+    // Build degree-sorted flat model AFTER dominance retain so degree order and
+    // zeroed dominated candidates match historical choose_case & lower_bound exactly.
+    let model = StaticCoverModel::from_case_candidates(case_candidates, solution_count);
 
     let seed_quality = quality_vector(&normalized, &seed, solution_count);
-    let mut completed = HashSet::new();
+    let mut completed = FastSet::default();
     completed.insert(seed.clone());
     let mut search = BestSetSearch::<PARTITION> {
         covered_buffers: Vec::new(),
+        branches_scratch: Vec::new(),
+        nz_scratch: Vec::new(),
+        selected_flags: vec![false; solution_count],
         sibling_excluded: if PARTITION {
             vec![false; solution_count]
         } else {
             Vec::new()
         },
         exclusion_trail: Vec::new(),
-        full: &full,
-        case_candidates: &case_candidates,
-        solution_coverage: &solution_coverage,
+        model: &model,
         raw_cases: &normalized,
         solution_count,
         best_count: exact_count,
         completed,
         best_selected: Some(seed.clone()),
-        best_quality: Some(seed_quality.clone()),
+        best_quality: Some(seed_quality),
         best_histogram: None,
         histogram_switch_after,
         quality_histogram: None,
@@ -969,14 +1150,12 @@ fn integrated_with_options_impl<const PARTITION: bool>(
         state_budget,
         budget_exceeded: false,
     };
-    search.run(&vec![0u64; words], &mut Vec::new());
+    search.run(&vec![0u64; model.full.len()], &mut Vec::new());
     debug_assert!(search.exclusion_trail.is_empty());
     debug_assert!(search.sibling_excluded.iter().all(|&v| !v));
 
-    let selected = search.best_selected.unwrap_or(seed);
-    let quality = search
-        .best_quality
-        .unwrap_or_else(|| quality_vector(&normalized, &selected, solution_count));
+    let selected = search.best_selected.clone().unwrap_or(seed);
+    let quality = search.finish_quality(&selected);
     let result = MinimumCoverResult {
         selected,
         quality,
@@ -1007,9 +1186,6 @@ pub fn exact_quality_cover_at_count_integrated_bounded(
     )
 }
 
-/// Experimental fixed-minimum-K search that partitions sibling branches.
-/// A bounded result is only an incumbent; only Exact proves quality and ties.
-/// Production entry points continue to use the historical traversal.
 pub fn exact_quality_cover_at_count_integrated_partitioned_bounded(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
@@ -1029,12 +1205,6 @@ pub fn exact_quality_cover_at_count_integrated_partitioned_bounded(
     )
 }
 
-/// Speculative exact fixed-K search with sound candidate dominance.
-///
-/// Candidate dominance changes the DFS tree, so a bounded timeout must not be
-/// used as a production incumbent.  The Fast JS caller uses this only as a
-/// small preview: an `Exact` result is accepted, while `BudgetExceeded` is
-/// discarded before restarting the historical integrated search.
 pub fn exact_quality_cover_at_count_integrated_dominance_bounded(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
@@ -1074,58 +1244,153 @@ pub fn exact_quality_cover_at_count_integrated(
 #[derive(Clone, Debug)]
 struct QualityThresholdData {
     weights: Vec<u32>,
-    group_candidates: Vec<Vec<u32>>,
-    candidate_groups: Vec<Vec<u32>>,
-    candidate_group_bits: Vec<Vec<u64>>,
+    max_group_weight: u32,
+    group_cand_offsets: Vec<u32>,
+    group_cand_ids: Vec<u32>,
+    cand_group_offsets: Vec<u32>,
+    cand_group_ids: Vec<u32>,
+    candidate_group_bits: FlatBitMatrix,
     total_weight: u32,
 }
 
 impl QualityThresholdData {
-    fn build(cases: &[Vec<(u32, u32)>], solution_count: usize, threshold: u32) -> Self {
-        #[cfg(test)]
-        THRESHOLD_DATA_BUILDS.with(|count| count.set(count.get() + 1));
-        let mut grouped: HashMap<Vec<u32>, u32> = HashMap::new();
-        for row in cases {
-            let mut ids: Vec<u32> = row
-                .iter()
-                .filter_map(|&(id, quality)| (quality >= threshold).then_some(id))
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            *grouped.entry(ids).or_insert(0) += 1;
-        }
+    #[inline]
+    fn group_candidates(&self, group: usize) -> &[u32] {
+        let s = self.group_cand_offsets[group] as usize;
+        let e = self.group_cand_offsets[group + 1] as usize;
+        &self.group_cand_ids[s..e]
+    }
+
+    #[inline]
+    fn candidate_groups(&self, solution: usize) -> &[u32] {
+        let s = self.cand_group_offsets[solution] as usize;
+        let e = self.cand_group_offsets[solution + 1] as usize;
+        &self.cand_group_ids[s..e]
+    }
+
+    fn from_grouped(grouped: FastMap<Vec<u32>, u32>, solution_count: usize) -> Self {
         let mut entries: Vec<(Vec<u32>, u32)> = grouped.into_iter().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let group_count = entries.len();
         let group_words = group_count.div_ceil(64);
+        let total_edges: usize = entries.iter().map(|(ids, _)| ids.len()).sum();
         let mut weights = Vec::with_capacity(group_count);
-        let mut group_candidates = Vec::with_capacity(group_count);
-        let mut candidate_groups = vec![Vec::new(); solution_count];
-        let mut candidate_group_bits = vec![vec![0u64; group_words]; solution_count];
+        let mut group_cand_offsets = Vec::with_capacity(group_count + 1);
+        let mut group_cand_ids = Vec::with_capacity(total_edges);
+        let mut cand_deg = vec![0u32; solution_count];
+        let mut candidate_group_bits = FlatBitMatrix::new(solution_count, group_words);
         let mut total_weight = 0u32;
+        let mut max_group_weight = 0u32;
+        group_cand_offsets.push(0);
         for (group, (ids, weight)) in entries.into_iter().enumerate() {
             weights.push(weight);
             total_weight += weight;
+            max_group_weight = max_group_weight.max(weight);
             for &id in &ids {
-                candidate_groups[id as usize].push(group as u32);
-                set_bit(&mut candidate_group_bits[id as usize], group);
+                cand_deg[id as usize] += 1;
+                candidate_group_bits.set_bit(id as usize, group);
+                group_cand_ids.push(id);
             }
-            group_candidates.push(ids);
+            group_cand_offsets.push(group_cand_ids.len() as u32);
+        }
+        let mut cand_group_offsets = vec![0u32; solution_count + 1];
+        let mut cand_write = vec![0u32; solution_count];
+        let mut pos = 0u32;
+        for id in 0..solution_count {
+            cand_group_offsets[id] = pos;
+            cand_write[id] = pos;
+            pos += cand_deg[id];
+        }
+        cand_group_offsets[solution_count] = pos;
+        let mut cand_group_ids = vec![0u32; total_edges];
+        for group in 0..group_count {
+            let s = group_cand_offsets[group] as usize;
+            let e = group_cand_offsets[group + 1] as usize;
+            for &id in &group_cand_ids[s..e] {
+                let wp = cand_write[id as usize] as usize;
+                cand_write[id as usize] += 1;
+                cand_group_ids[wp] = group as u32;
+            }
         }
         Self {
             weights,
-            group_candidates,
-            candidate_groups,
+            max_group_weight,
+            group_cand_offsets,
+            group_cand_ids,
+            cand_group_offsets,
+            cand_group_ids,
             candidate_group_bits,
             total_weight,
         }
     }
+
+    #[cfg(test)]
+    fn build(cases: &[Vec<(u32, u32)>], solution_count: usize, threshold: u32) -> Self {
+        THRESHOLD_DATA_BUILDS.with(|count| count.set(count.get() + 1));
+        let mut grouped: FastMap<Vec<u32>, u32> = FastMap::default();
+        let mut scratch = Vec::new();
+        for row in cases {
+            scratch.clear();
+            scratch.extend(
+                row.iter()
+                    .filter_map(|&(id, quality)| (quality >= threshold).then_some(id)),
+            );
+            scratch.sort_unstable();
+            scratch.dedup();
+            if let Some(count) = grouped.get_mut(&scratch) {
+                *count += 1;
+            } else {
+                grouped.insert(scratch.clone(), 1);
+            }
+        }
+        Self::from_grouped(grouped, solution_count)
+    }
+
+    fn build_weighted(
+        weighted_rows: &[(Vec<(u32, u32)>, u32)],
+        solution_count: usize,
+        threshold: u32,
+    ) -> Self {
+        #[cfg(test)]
+        THRESHOLD_DATA_BUILDS.with(|count| count.set(count.get() + 1));
+        let mut grouped: FastMap<Vec<u32>, u32> = FastMap::default();
+        grouped.reserve(weighted_rows.len());
+        let mut scratch = Vec::new();
+        for (row, weight) in weighted_rows {
+            // `row` comes from `normalized`, so IDs are already sorted and unique.
+            scratch.clear();
+            scratch.extend(
+                row.iter()
+                    .filter_map(|&(id, quality)| (quality >= threshold).then_some(id)),
+            );
+            if let Some(count) = grouped.get_mut(&scratch) {
+                *count += *weight;
+            } else {
+                grouped.insert(scratch.clone(), *weight);
+            }
+        }
+        Self::from_grouped(grouped, solution_count)
+    }
+}
+
+fn compress_weighted_rows(normalized: &[Vec<(u32, u32)>]) -> Vec<(Vec<(u32, u32)>, u32)> {
+    let mut map: FastMap<&[(u32, u32)], usize> = FastMap::default();
+    map.reserve(normalized.len());
+    let mut out: Vec<(Vec<(u32, u32)>, u32)> = Vec::with_capacity(normalized.len());
+    for row in normalized {
+        if let Some(&idx) = map.get(row.as_slice()) {
+            out[idx].1 += 1;
+        } else {
+            let idx = out.len();
+            map.insert(row.as_slice(), idx);
+            out.push((row.clone(), 1));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 std::thread_local! {
-    // Per-thread accounting keeps parallel unit tests independent. No product
-    // instrumentation or runtime branch is emitted for this counter.
     static THRESHOLD_DATA_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1134,19 +1399,29 @@ struct QualityThresholdState {
     cover_count: Vec<usize>,
     available_count: Vec<usize>,
     gains: Vec<u32>,
+    uncovered_group_bits: Vec<u64>,
+    unit_uncovered_bits: Vec<u64>,
     good: u32,
     dead_bad: u32,
 }
 
 impl QualityThresholdState {
     fn new(data: &QualityThresholdData, solution_count: usize) -> Self {
+        let group_count = data.weights.len();
+        let group_words = group_count.div_ceil(64);
         let mut gains = vec![0u32; solution_count];
-        let mut available_count = Vec::with_capacity(data.weights.len());
+        let mut available_count = Vec::with_capacity(group_count);
+        let mut uncovered_group_bits = vec![0u64; group_words];
+        let mut unit_uncovered_bits = vec![0u64; group_words];
         let mut dead_bad = 0u32;
-        for (group, candidates) in data.group_candidates.iter().enumerate() {
+        for group in 0..group_count {
+            let candidates = data.group_candidates(group);
+            set_bit(&mut uncovered_group_bits, group);
             available_count.push(candidates.len());
             if candidates.is_empty() {
                 dead_bad += data.weights[group];
+            } else if candidates.len() == 1 {
+                set_bit(&mut unit_uncovered_bits, group);
             }
             let weight = data.weights[group];
             for &candidate in candidates {
@@ -1154,46 +1429,62 @@ impl QualityThresholdState {
             }
         }
         Self {
-            cover_count: vec![0; data.weights.len()],
+            cover_count: vec![0; group_count],
             available_count,
             gains,
+            uncovered_group_bits,
+            unit_uncovered_bits,
             good: 0,
             dead_bad,
         }
     }
 
     fn disable_candidate(&mut self, data: &QualityThresholdData, solution: usize) {
-        for &group in &data.candidate_groups[solution] {
+        for &group in data.candidate_groups(solution) {
             let group = group as usize;
-            debug_assert!(self.available_count[group] > 0);
-            if self.cover_count[group] == 0 && self.available_count[group] == 1 {
-                self.dead_bad += data.weights[group];
+            let avail = self.available_count[group];
+            debug_assert!(avail > 0);
+            if self.cover_count[group] == 0 {
+                if avail == 1 {
+                    self.dead_bad += data.weights[group];
+                    clear_bit(&mut self.unit_uncovered_bits, group);
+                } else if avail == 2 {
+                    set_bit(&mut self.unit_uncovered_bits, group);
+                }
             }
-            self.available_count[group] -= 1;
+            self.available_count[group] = avail - 1;
         }
     }
 
     fn enable_candidate(&mut self, data: &QualityThresholdData, solution: usize) {
-        for &group in &data.candidate_groups[solution] {
+        for &group in data.candidate_groups(solution) {
             let group = group as usize;
-            if self.cover_count[group] == 0 && self.available_count[group] == 0 {
-                self.dead_bad -= data.weights[group];
+            let avail = self.available_count[group];
+            if self.cover_count[group] == 0 {
+                if avail == 0 {
+                    self.dead_bad -= data.weights[group];
+                    set_bit(&mut self.unit_uncovered_bits, group);
+                } else if avail == 1 {
+                    clear_bit(&mut self.unit_uncovered_bits, group);
+                }
             }
-            self.available_count[group] += 1;
+            self.available_count[group] = avail + 1;
         }
     }
 
     fn add(&mut self, data: &QualityThresholdData, solution: usize) {
         self.disable_candidate(data, solution);
-        for &group in &data.candidate_groups[solution] {
+        for &group in data.candidate_groups(solution) {
             let group = group as usize;
             if self.cover_count[group] == 0 {
                 let weight = data.weights[group];
+                clear_bit(&mut self.uncovered_group_bits, group);
+                clear_bit(&mut self.unit_uncovered_bits, group);
                 if self.available_count[group] == 0 {
                     self.dead_bad -= weight;
                 }
                 self.good += weight;
-                for &candidate in &data.group_candidates[group] {
+                for &candidate in data.group_candidates(group) {
                     self.gains[candidate as usize] -= weight;
                 }
             }
@@ -1202,17 +1493,21 @@ impl QualityThresholdState {
     }
 
     fn remove(&mut self, data: &QualityThresholdData, solution: usize) {
-        for &group in &data.candidate_groups[solution] {
+        for &group in data.candidate_groups(solution) {
             let group = group as usize;
             self.cover_count[group] -= 1;
             if self.cover_count[group] == 0 {
                 let weight = data.weights[group];
+                set_bit(&mut self.uncovered_group_bits, group);
                 self.good -= weight;
-                for &candidate in &data.group_candidates[group] {
+                for &candidate in data.group_candidates(group) {
                     self.gains[candidate as usize] += weight;
                 }
-                if self.available_count[group] == 0 {
+                let avail = self.available_count[group];
+                if avail == 0 {
                     self.dead_bad += weight;
+                } else if avail == 1 {
+                    set_bit(&mut self.unit_uncovered_bits, group);
                 }
             }
         }
@@ -1222,13 +1517,13 @@ impl QualityThresholdState {
 
 #[inline]
 fn words_subset(a: &[u64], b: &[u64]) -> bool {
-    a.iter().zip(b).all(|(a, b)| a & !b == 0)
+    a.iter().zip(b).all(|(&a, &b)| a & !b == 0)
 }
 
 fn quality_candidate_dominance_mask(
     normalized: &[Vec<(u32, u32)>],
     solution_count: usize,
-    solution_coverage: &[Vec<u64>],
+    solution_coverage: &FlatBitMatrix,
 ) -> Vec<bool> {
     let case_count = normalized.len();
     let mut quality = vec![0u32; solution_count.saturating_mul(case_count)];
@@ -1237,26 +1532,23 @@ fn quality_candidate_dominance_mask(
             quality[solution as usize * case_count + case] = score;
         }
     }
+    let popcounts: Vec<u32> = (0..solution_count)
+        .map(|s| solution_coverage.popcount(s))
+        .collect();
 
     let mut dominated = vec![false; solution_count];
-    // Only a lower stable ID may dominate a higher one.  Coverage is compared
-    // on the active primary rows; quality is compared on every normalized row
-    // with absence represented as zero.  These three conditions preserve the
-    // exact fixed-K quality objective and its final stable-ID tie-break.
     for y in 0..solution_count {
+        let py = popcounts[y];
+        let y_cov = solution_coverage.row(y);
+        let yq = &quality[y * case_count..(y + 1) * case_count];
         for x in 0..y {
-            if dominated[x] {
+            if dominated[x] || popcounts[x] < py {
                 continue;
             }
-            let coverage_superset = solution_coverage[x]
-                .iter()
-                .zip(&solution_coverage[y])
-                .all(|(&cx, &cy)| cx & cy == cy);
-            if !coverage_superset {
+            if !words_subset(y_cov, solution_coverage.row(x)) {
                 continue;
             }
             let xq = &quality[x * case_count..(x + 1) * case_count];
-            let yq = &quality[y * case_count..(y + 1) * case_count];
             if xq.iter().zip(yq).all(|(qx, qy)| qx >= qy) {
                 dominated[y] = true;
                 break;
@@ -1295,39 +1587,65 @@ fn normalize_quality_cases(
     Some(normalized)
 }
 
-fn full_primary_coverage(cases: &[Vec<(u32, u32)>], solution_count: usize) -> Vec<Vec<u64>> {
+fn full_primary_coverage(
+    cases: &[Vec<(u32, u32)>],
+    solution_count: usize,
+) -> (FlatBitMatrix, Vec<u32>, Vec<usize>) {
     let words = cases.len().div_ceil(64);
-    let mut coverage = vec![vec![0u64; words]; solution_count];
+    let mut coverage = FlatBitMatrix::new(solution_count, words);
+    let mut popcount = vec![0u32; solution_count];
+    let mut best_case = vec![usize::MAX; solution_count];
+    let mut best_len = vec![usize::MAX; solution_count];
     for (case, row) in cases.iter().enumerate() {
+        let rlen = row.len();
         for &(solution, _) in row {
-            set_bit(&mut coverage[solution as usize], case);
+            let s = solution as usize;
+            coverage.set_bit(s, case);
+            popcount[s] += 1;
+            if rlen < best_len[s] {
+                best_len[s] = rlen;
+                best_case[s] = case;
+            }
         }
     }
-    coverage
+    (coverage, popcount, best_case)
 }
 
 fn threshold_static_active_candidates(
-    primary_coverage: &[Vec<u64>],
+    cases: &[Vec<(u32, u32)>],
+    primary_coverage: &FlatBitMatrix,
+    primary_popcount: &[u32],
+    best_case_for_sol: &[usize],
     threshold_data: &[QualityThresholdData],
     through: usize,
     stable_tie: bool,
 ) -> Vec<bool> {
-    let solution_count = primary_coverage.len();
+    let solution_count = primary_coverage.rows;
     let mut active = vec![true; solution_count];
     for a in 0..solution_count {
-        if primary_coverage[a].iter().all(|&word| word == 0) {
+        let pa = primary_popcount[a];
+        if pa == 0 {
             active[a] = false;
             continue;
         }
-        for b in 0..solution_count {
-            if a == b || !words_subset(&primary_coverage[a], &primary_coverage[b]) {
+        let a_cov = primary_coverage.row(a);
+        let pivot = best_case_for_sol[a];
+        // Any candidate `b` with primary_coverage[a] <= primary_coverage[b] must
+        // cover `a`'s sparsest original case `pivot`.
+        for &(b_raw, _) in &cases[pivot] {
+            let b = b_raw as usize;
+            if a == b || primary_popcount[b] < pa {
+                continue;
+            }
+            let b_cov = primary_coverage.row(b);
+            if !words_subset(a_cov, b_cov) {
                 continue;
             }
             let mut dominates = true;
-            let mut strict = primary_coverage[a] != primary_coverage[b];
+            let mut strict = pa != primary_popcount[b];
             for data in &threshold_data[..=through] {
-                let a_bits = &data.candidate_group_bits[a];
-                let b_bits = &data.candidate_group_bits[b];
+                let a_bits = data.candidate_group_bits.row(a);
+                let b_bits = data.candidate_group_bits.row(b);
                 if !words_subset(a_bits, b_bits) {
                     dominates = false;
                     break;
@@ -1343,43 +1661,32 @@ fn threshold_static_active_candidates(
     active
 }
 
-type PrimaryKernel = (Vec<u64>, Vec<Vec<u32>>, Vec<Vec<u64>>);
+struct ThresholdPrimaryKernel {
+    full: Vec<u64>,
+    base_case_candidates: Vec<Vec<u32>>,
+    solution_coverage: FlatBitMatrix,
+    candidates_by_size: Vec<(u32, u32)>,
+    sol_to_cases: Vec<Vec<u32>>,
+}
 
 fn kernelize_primary_for_candidates(
     cases: &[Vec<(u32, u32)>],
     solution_count: usize,
     active_candidate: &[bool],
-) -> Option<PrimaryKernel> {
+) -> Option<ThresholdPrimaryKernel> {
     let mut rows: Vec<Vec<u32>> = Vec::with_capacity(cases.len());
     for row in cases {
-        let mut ids: Vec<u32> = row
+        let ids: Vec<u32> = row
             .iter()
             .filter_map(|&(id, _)| active_candidate[id as usize].then_some(id))
             .collect();
-        ids.sort_unstable();
-        ids.dedup();
         if ids.is_empty() {
             return None;
         }
         rows.push(ids);
     }
 
-    let mut active_case = vec![true; rows.len()];
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_unstable_by_key(|&case| (rows[case].len(), case));
-    for ai in 0..order.len() {
-        let a = order[ai];
-        if !active_case[a] {
-            continue;
-        }
-        for &b in &order[ai + 1..] {
-            if active_case[b] && rows[a].iter().all(|id| rows[b].binary_search(id).is_ok()) {
-                active_case[b] = false;
-            }
-        }
-    }
-
-    let kept: Vec<usize> = (0..rows.len()).filter(|&case| active_case[case]).collect();
+    let kept = minimal_row_indices_u32(&rows, solution_count);
     let words = kept.len().div_ceil(64);
     let mut full = vec![u64::MAX; words];
     if let Some(last) = full.last_mut() {
@@ -1388,15 +1695,32 @@ fn kernelize_primary_for_candidates(
             *last = (1u64 << rem) - 1;
         }
     }
-    let mut case_candidates = Vec::with_capacity(kept.len());
-    let mut solution_coverage = vec![vec![0u64; words]; solution_count];
-    for (active_case_index, &case) in kept.iter().enumerate() {
+    let mut base_case_candidates = Vec::with_capacity(kept.len());
+    let mut solution_coverage = FlatBitMatrix::new(solution_count, words);
+    let mut sol_to_cases = vec![Vec::<u32>::new(); solution_count];
+    let mut sizes = vec![0u32; solution_count];
+    for (active_case_index, case) in kept.into_iter().enumerate() {
         for &solution in &rows[case] {
-            set_bit(&mut solution_coverage[solution as usize], active_case_index);
+            let s = solution as usize;
+            solution_coverage.set_bit(s, active_case_index);
+            sol_to_cases[s].push(active_case_index as u32);
+            sizes[s] += 1;
         }
-        case_candidates.push(rows[case].clone());
+        base_case_candidates.push(std::mem::take(&mut rows[case]));
     }
-    Some((full, case_candidates, solution_coverage))
+    let mut candidates_by_size: Vec<(u32, u32)> = sizes
+        .into_iter()
+        .enumerate()
+        .filter_map(|(id, sz)| (sz > 0).then_some((id as u32, sz)))
+        .collect();
+    candidates_by_size.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    Some(ThresholdPrimaryKernel {
+        full,
+        base_case_candidates,
+        solution_coverage,
+        candidates_by_size,
+        sol_to_cases,
+    })
 }
 
 #[inline]
@@ -1404,74 +1728,49 @@ fn available_candidate(id: usize, selected: &[bool], excluded: &[bool]) -> bool 
     !selected[id] && !excluded[id]
 }
 
-fn choose_available_case(
-    covered: &[u64],
-    full: &[u64],
-    case_candidates: &[Vec<u32>],
-    selected: &[bool],
-    excluded: &[bool],
+#[inline]
+fn choose_available_case_fast(
+    uncovered: &[u64],
+    nz_words: &[usize],
+    case_available_count: &[u32],
 ) -> Option<(usize, usize)> {
     let mut best = None;
     let mut best_count = usize::MAX;
-    for (case, candidates) in case_candidates.iter().enumerate() {
-        if !bit_is_set(full, case) || bit_is_set(covered, case) {
-            continue;
-        }
-        let count = candidates
-            .iter()
-            .filter(|&&id| available_candidate(id as usize, selected, excluded))
-            .count();
-        if count < best_count {
-            best = Some(case);
-            best_count = count;
-            if count <= 1 {
-                break;
+    for &w in nz_words {
+        let mut bits = uncovered[w];
+        let base = w * 64;
+        while bits != 0 {
+            let case = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let count = case_available_count[case] as usize;
+            if count < best_count {
+                best = Some(case);
+                best_count = count;
+                if count <= 1 {
+                    return Some((case, count));
+                }
             }
         }
     }
     best.map(|case| (case, best_count))
 }
 
-fn available_primary_lower_bound(
-    covered: &[u64],
-    full: &[u64],
-    solution_coverage: &[Vec<u64>],
-    selected: &[bool],
-    excluded: &[bool],
-) -> usize {
-    let remaining = uncovered_count(covered, full) as usize;
-    if remaining == 0 {
-        return 0;
-    }
-    let mut max_gain = 0usize;
-    for (solution, coverage) in solution_coverage.iter().enumerate() {
-        if available_candidate(solution, selected, excluded) {
-            max_gain = max_gain.max(gain(coverage, covered, full) as usize);
-        }
-    }
-    if max_gain == 0 {
-        usize::MAX
-    } else {
-        remaining.div_ceil(max_gain)
-    }
-}
-
-fn top_available_gain_sum(
+#[inline]
+fn top_available_gain_sum_and_max(
     gains: &[u32],
+    active_ids: &[usize],
     selected: &[bool],
     excluded: &[bool],
     slots: usize,
-) -> u32 {
+) -> (u32, u32) {
     if slots == 0 {
-        return 0;
+        return (0, 0);
     }
     if slots <= 64 {
         let mut top = [0u32; 64];
-        for (id, &value) in gains.iter().enumerate() {
-            if !available_candidate(id, selected, excluded) {
-                continue;
-            }
-            if value <= top[slots - 1] {
+        for &id in active_ids {
+            let value = gains[id];
+            if value <= top[slots - 1] || !available_candidate(id, selected, excluded) {
                 continue;
             }
             let mut at = slots - 1;
@@ -1481,33 +1780,40 @@ fn top_available_gain_sum(
             }
             top[at] = value;
         }
-        top[..slots].iter().sum()
+        let sum: u32 = top[..slots].iter().sum();
+        (sum, top[0])
     } else {
-        gains
-            .iter()
-            .enumerate()
-            .filter(|(id, _)| available_candidate(*id, selected, excluded))
-            .map(|(_, &gain)| gain)
-            .sum()
+        let mut sum = 0u32;
+        let mut best = 0u32;
+        for &id in active_ids {
+            if available_candidate(id, selected, excluded) {
+                let gain = gains[id];
+                sum = sum.saturating_add(gain);
+                best = best.max(gain);
+            }
+        }
+        (sum, best)
     }
 }
 
+#[inline]
 fn pair_overlap_weight(
     data: &QualityThresholdData,
     state: &QualityThresholdState,
     a: usize,
     b: usize,
 ) -> u32 {
-    let (small, other) = if data.candidate_groups[a].len() <= data.candidate_groups[b].len() {
-        (a, b)
-    } else {
-        (b, a)
-    };
+    let a_bits = data.candidate_group_bits.row(a);
+    let b_bits = data.candidate_group_bits.row(b);
+    let u_bits = &state.uncovered_group_bits;
     let mut overlap = 0u32;
-    for &group in &data.candidate_groups[small] {
-        let group = group as usize;
-        if state.cover_count[group] == 0 && bit_is_set(&data.candidate_group_bits[other], group) {
-            overlap += data.weights[group];
+    for (w, ((&ab, &bb), &ub)) in a_bits.iter().zip(b_bits).zip(u_bits).enumerate() {
+        let mut common = ab & bb & ub;
+        let base = w * 64;
+        while common != 0 {
+            let g = base + common.trailing_zeros() as usize;
+            common &= common - 1;
+            overlap += data.weights[g];
         }
     }
     overlap
@@ -1516,67 +1822,58 @@ fn pair_overlap_weight(
 fn exact_pair_gain_bound(
     data: &QualityThresholdData,
     state: &QualityThresholdState,
+    active_ids: &[usize],
     selected: &[bool],
     excluded: &[bool],
+    early_target: u32,
+    scratch: &mut Vec<usize>,
 ) -> u32 {
-    let mut candidates: Vec<usize> = (0..state.gains.len())
-        .filter(|&id| available_candidate(id, selected, excluded) && state.gains[id] > 0)
-        .collect();
-    candidates.sort_unstable_by(|&a, &b| state.gains[b].cmp(&state.gains[a]).then(a.cmp(&b)));
-    if candidates.is_empty() {
+    scratch.clear();
+    for &id in active_ids {
+        if state.gains[id] > 0 && available_candidate(id, selected, excluded) {
+            scratch.push(id);
+        }
+    }
+    scratch.sort_unstable_by(|&a, &b| state.gains[b].cmp(&state.gains[a]).then(a.cmp(&b)));
+    if scratch.is_empty() {
         return 0;
     }
-    if candidates.len() == 1 {
-        return state.gains[candidates[0]];
+    if scratch.len() == 1 {
+        return state.gains[scratch[0]];
     }
-    let mut best = state.gains[candidates[0]];
-    for i in 0..candidates.len() {
-        let a = candidates[i];
-        if state.gains[a].saturating_add(state.gains[candidates[0]]) <= best {
+    let mut best = state.gains[scratch[0]];
+    if best >= early_target {
+        return best;
+    }
+    let top_gain = state.gains[scratch[0]];
+    for i in 0..scratch.len() {
+        let a = scratch[i];
+        let ga = state.gains[a];
+        if ga.saturating_add(top_gain) <= best {
             break;
         }
-        for &b in &candidates[i + 1..] {
-            let sum = state.gains[a].saturating_add(state.gains[b]);
+        for &b in &scratch[i + 1..] {
+            let sum = ga.saturating_add(state.gains[b]);
             if sum <= best {
                 break;
             }
-            best = best.max(sum.saturating_sub(pair_overlap_weight(data, state, a, b)));
+            let val = sum.saturating_sub(pair_overlap_weight(data, state, a, b));
+            if val > best {
+                best = val;
+                if best >= early_target {
+                    return best;
+                }
+            }
         }
     }
     best
 }
 
-fn optimistic_quality_gain(
-    data: &QualityThresholdData,
-    state: &QualityThresholdState,
-    selected: &[bool],
-    excluded: &[bool],
-    slots: usize,
-) -> u32 {
-    if slots == 0 {
-        return 0;
-    }
-    let reachable_bad = data
-        .total_weight
-        .saturating_sub(state.good)
-        .saturating_sub(state.dead_bad);
-    let simple = top_available_gain_sum(&state.gains, selected, excluded, slots).min(reachable_bad);
-    if slots == 1 {
-        return simple;
-    }
-    if slots <= 4 {
-        let pair = exact_pair_gain_bound(data, state, selected, excluded);
-        let single = top_available_gain_sum(&state.gains, selected, excluded, 1);
-        let pair_sum = (slots / 2) as u32 * pair + (slots % 2) as u32 * single;
-        return simple.min(pair_sum.min(reachable_bad));
-    }
-    simple
-}
-
 struct DynamicDominanceContext<'a> {
-    branches: &'a [u32],
-    covered: &'a [u64],
-    solution_coverage: &'a [Vec<u64>],
+    branches: &'a [(u32, u32, u32)],
+    uncovered: &'a [u64],
+    nz_words: &'a [usize],
+    solution_coverage: &'a FlatBitMatrix,
     threshold_data: &'a [QualityThresholdData],
     states: &'a [QualityThresholdState],
     selected: &'a [bool],
@@ -1584,47 +1881,55 @@ struct DynamicDominanceContext<'a> {
     stable_tie: bool,
 }
 
-fn dynamic_branch_dominated(a: usize, context: &DynamicDominanceContext<'_>) -> bool {
-    'candidate: for &b_raw in context.branches {
+fn dynamic_branch_dominated(
+    a: usize,
+    a_qg: u32,
+    a_pg: u32,
+    context: &DynamicDominanceContext<'_>,
+) -> bool {
+    let a_cov = context.solution_coverage.row(a);
+    // `branches` is sorted descending by (qg, pg, id asc). Any dominator `b`
+    // must satisfy b_qg >= a_qg and b_pg >= a_pg, so we can stop as soon as
+    // b_qg drops below a_qg (or b_qg == a_qg && b_pg < a_pg).
+    'candidate: for &(b_raw, b_qg, b_pg) in context.branches {
+        if b_qg < a_qg {
+            break;
+        }
+        if b_pg < a_pg {
+            if b_qg == a_qg {
+                break;
+            }
+            continue;
+        }
         let b = b_raw as usize;
         if b == a || !available_candidate(b, context.selected, context.excluded) {
             continue;
         }
-        // During intermediate threshold proofs stable IDs are irrelevant, so
-        // any strict dominator is safe. During the final threshold (where the
-        // legacy stable-ID tie is resolved), only a lower-ID replacement is
-        // allowed.
         if context.stable_tie && b >= a {
             continue;
         }
-        let mut strict = false;
-        for word in 0..context.covered.len() {
-            let a_need = context.solution_coverage[a][word] & !context.covered[word];
-            let b_need = context.solution_coverage[b][word] & !context.covered[word];
+        let b_cov = context.solution_coverage.row(b);
+        let mut strict = b_pg > a_pg || b_qg > a_qg;
+        for &w in context.nz_words {
+            let u = context.uncovered[w];
+            let a_need = a_cov[w] & u;
+            let b_need = b_cov[w] & u;
             if a_need & !b_need != 0 {
                 continue 'candidate;
             }
             strict |= b_need & !a_need != 0;
         }
         for (data, state) in context.threshold_data.iter().zip(context.states) {
-            for &group in &data.candidate_groups[a] {
-                let group = group as usize;
-                if state.cover_count[group] == 0
-                    && !bit_is_set(&data.candidate_group_bits[b], group)
-                {
+            let a_bits = data.candidate_group_bits.row(a);
+            let b_bits = data.candidate_group_bits.row(b);
+            let u_bits = &state.uncovered_group_bits;
+            for ((&ab, &bb), &ub) in a_bits.iter().zip(b_bits).zip(u_bits) {
+                let a_unc = ab & ub;
+                let b_unc = bb & ub;
+                if a_unc & !b_unc != 0 {
                     continue 'candidate;
                 }
-            }
-            if !strict {
-                for &group in &data.candidate_groups[b] {
-                    let group = group as usize;
-                    if state.cover_count[group] == 0
-                        && !bit_is_set(&data.candidate_group_bits[a], group)
-                    {
-                        strict = true;
-                        break;
-                    }
-                }
+                strict |= b_unc & !a_unc != 0;
             }
         }
         if strict || b < a {
@@ -1634,6 +1939,7 @@ fn dynamic_branch_dominated(a: usize, context: &DynamicDominanceContext<'_>) -> 
     false
 }
 
+#[cfg(test)]
 fn threshold_count_for_selected(
     cases: &[Vec<(u32, u32)>],
     selected: &[u32],
@@ -1653,26 +1959,51 @@ fn threshold_count_for_selected(
         .count() as u32
 }
 
-fn optimistic_lex_completion(
+fn threshold_count_for_selected_weighted(
+    weighted_rows: &[(Vec<(u32, u32)>, u32)],
+    selected: &[u32],
+    threshold: u32,
+    solution_count: usize,
+) -> u32 {
+    let mut chosen = vec![false; solution_count];
+    for &id in selected {
+        chosen[id as usize] = true;
+    }
+    let mut total = 0u32;
+    for (case, weight) in weighted_rows {
+        if case
+            .iter()
+            .any(|&(id, q)| q >= threshold && chosen[id as usize])
+        {
+            total += *weight;
+        }
+    }
+    total
+}
+
+fn optimistic_lex_completion_into(
     selected_ids: &[u32],
+    active_ids: &[usize],
     selected: &[bool],
     excluded: &[bool],
     exact_count: usize,
-) -> Option<Vec<u32>> {
-    let mut result = selected_ids.to_vec();
-    for id in 0..selected.len() {
-        if result.len() >= exact_count {
+    out: &mut Vec<u32>,
+) -> bool {
+    out.clear();
+    out.extend_from_slice(selected_ids);
+    for &id in active_ids {
+        if out.len() >= exact_count {
             break;
         }
         if available_candidate(id, selected, excluded) {
-            result.push(id as u32);
+            out.push(id as u32);
         }
     }
-    if result.len() != exact_count {
-        return None;
+    if out.len() != exact_count {
+        return false;
     }
-    result.sort_unstable();
-    Some(result)
+    out.sort_unstable();
+    true
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1682,11 +2013,19 @@ pub enum BoundedQualityResult {
 }
 
 struct SequentialThresholdSearch<'a, const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool> {
-    // Buffers are retained across siblings and grow with actual search depth.
     covered_buffers: Vec<Vec<u64>>,
+    nz_buffers: Vec<Vec<usize>>,
+    branches_scratch: Vec<(u32, u32, u32)>,
+    excluded_scratch: Vec<usize>,
+    pair_scratch: Vec<usize>,
+    lex_scratch: Vec<u32>,
     full: &'a [u64],
     case_candidates: &'a [Vec<u32>],
-    solution_coverage: &'a [Vec<u64>],
+    solution_coverage: &'a FlatBitMatrix,
+    candidates_by_size: &'a [(u32, u32)],
+    sol_to_cases: &'a [Vec<u32>],
+    active_ids: Vec<usize>,
+    case_available_count: Vec<u32>,
     threshold_data: &'a [QualityThresholdData],
     prior_targets: &'a [u32],
     current_index: usize,
@@ -1709,6 +2048,9 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
     fn add_solution(&mut self, solution: usize) {
         self.selected_flags[solution] = true;
         self.selected_ids.push(solution as u32);
+        for &c in &self.sol_to_cases[solution] {
+            self.case_available_count[c as usize] -= 1;
+        }
         for (data, state) in self.threshold_data.iter().zip(&mut self.states) {
             state.add(data, solution);
         }
@@ -1720,6 +2062,9 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
         for (data, state) in self.threshold_data.iter().zip(&mut self.states) {
             state.remove(data, solution);
         }
+        for &c in &self.sol_to_cases[solution] {
+            self.case_available_count[c as usize] += 1;
+        }
         self.selected_ids.pop();
         self.selected_flags[solution] = false;
         #[cfg(test)]
@@ -1729,6 +2074,9 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
     fn exclude_solution(&mut self, solution: usize) {
         debug_assert!(!self.excluded[solution]);
         self.excluded[solution] = true;
+        for &c in &self.sol_to_cases[solution] {
+            self.case_available_count[c as usize] -= 1;
+        }
         for (data, state) in self.threshold_data.iter().zip(&mut self.states) {
             state.disable_candidate(data, solution);
         }
@@ -1741,39 +2089,127 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
         for (data, state) in self.threshold_data.iter().zip(&mut self.states) {
             state.enable_candidate(data, solution);
         }
+        for &c in &self.sol_to_cases[solution] {
+            self.case_available_count[c as usize] += 1;
+        }
         self.excluded[solution] = false;
         #[cfg(test)]
         self.assert_state();
     }
 
-    fn prior_possible(&self, slots: usize) -> bool {
+    fn prior_possible(&mut self, slots: usize) -> bool {
         for index in 0..self.current_index {
-            let upper = self.states[index]
-                .good
-                .saturating_add(optimistic_quality_gain(
-                    &self.threshold_data[index],
-                    &self.states[index],
+            let target = self.prior_targets[index];
+            let good = self.states[index].good;
+            if good >= target {
+                continue;
+            }
+            if slots == 0 {
+                return false;
+            }
+            let needed = target - good;
+            let data = &self.threshold_data[index];
+            let state = &self.states[index];
+            let reachable_bad = data
+                .total_weight
+                .saturating_sub(good)
+                .saturating_sub(state.dead_bad);
+            if reachable_bad < needed {
+                return false;
+            }
+            let (simple, single) = top_available_gain_sum_and_max(
+                &state.gains,
+                &self.active_ids,
+                &self.selected_flags,
+                &self.excluded,
+                slots,
+            );
+            if simple < needed {
+                return false;
+            }
+            if (2..=4).contains(&slots) {
+                let odd_bonus = (slots % 2) as u32 * single;
+                let pair_target = needed.saturating_sub(odd_bonus).div_ceil((slots / 2) as u32);
+                let pair = exact_pair_gain_bound(
+                    data,
+                    state,
+                    &self.active_ids,
                     &self.selected_flags,
                     &self.excluded,
-                    slots,
-                ));
-            if upper < self.prior_targets[index] {
-                return false;
+                    pair_target,
+                    &mut self.pair_scratch,
+                );
+                let pair_sum = (slots / 2) as u32 * pair + odd_bonus;
+                if pair_sum < needed {
+                    return false;
+                }
             }
         }
         true
     }
 
-    fn current_upper(&self, slots: usize) -> u32 {
-        self.states[self.current_index]
-            .good
-            .saturating_add(optimistic_quality_gain(
-                &self.threshold_data[self.current_index],
-                &self.states[self.current_index],
+    // Returns (can_improve_or_tie, upper_equals_best_current).
+    fn check_current_bound(&mut self, slots: usize) -> (bool, bool) {
+        let data = &self.threshold_data[self.current_index];
+        let state = &self.states[self.current_index];
+        let good = state.good;
+        let strict_target = self.best_current.saturating_add(1);
+        if good >= strict_target {
+            return (true, false);
+        }
+        if slots == 0 {
+            if good < self.best_current || (!self.stable_tie && good == self.best_current) {
+                return (false, false);
+            }
+            return (true, good == self.best_current);
+        }
+        let min_target = if self.stable_tie {
+            self.best_current
+        } else {
+            strict_target
+        };
+        let reachable_bad = data
+            .total_weight
+            .saturating_sub(good)
+            .saturating_sub(state.dead_bad);
+        let max_by_bad = good.saturating_add(reachable_bad);
+        if max_by_bad < min_target {
+            return (false, false);
+        }
+        let (simple_raw, single) = top_available_gain_sum_and_max(
+            &state.gains,
+            &self.active_ids,
+            &self.selected_flags,
+            &self.excluded,
+            slots,
+        );
+        let simple_upper = good.saturating_add(simple_raw.min(reachable_bad));
+        if simple_upper < min_target {
+            return (false, false);
+        }
+        let mut upper = simple_upper;
+        if (2..=4).contains(&slots) {
+            let need_strict = strict_target.saturating_sub(good);
+            let odd_bonus = (slots % 2) as u32 * single;
+            let pair_target = need_strict
+                .saturating_sub(odd_bonus)
+                .div_ceil((slots / 2) as u32);
+            let pair = exact_pair_gain_bound(
+                data,
+                state,
+                &self.active_ids,
                 &self.selected_flags,
                 &self.excluded,
-                slots,
-            ))
+                pair_target,
+                &mut self.pair_scratch,
+            );
+            let pair_gain = ((slots / 2) as u32 * pair + odd_bonus).min(reachable_bad);
+            upper = upper.min(good.saturating_add(pair_gain));
+        }
+        if upper < min_target {
+            return (false, false);
+        }
+        (true, upper == self.best_current)
     }
 
     fn current_target(&self) -> u32 {
@@ -1805,20 +2241,21 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
                 break;
             }
             self.add_solution(id as usize);
-            or_into(&mut covered, &self.solution_coverage[id as usize]);
+            or_into(&mut covered, self.solution_coverage.row(id as usize));
         }
         if !self.budget_exceeded {
             self.run(&covered);
         }
-        // Includes a partially applied forced prefix on a budget exit.
         while let Some(&id) = self.selected_ids.last() {
             self.remove_solution(id as usize);
         }
     }
 
-    // Only the current quality threshold is propagated. Prior thresholds still
-    // constrain the search, but the rejected priorPropagation is not enabled.
-    fn propagate_current(&mut self, covered: &mut [u64]) -> bool {
+    fn propagate_current(
+        &mut self,
+        initial_covered: &[u64],
+        next_buf: &mut Option<Vec<u64>>,
+    ) -> bool {
         loop {
             let data = &self.threshold_data[self.current_index];
             let state = &self.states[self.current_index];
@@ -1828,17 +2265,23 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
             let Some(slack) = allowed_bad.checked_sub(state.dead_bad) else {
                 return false;
             };
+            if slack >= data.max_group_weight {
+                return true;
+            }
             let mut forced = None;
-            for group in 0..data.weights.len() {
-                if state.cover_count[group] == 0
-                    && state.available_count[group] == 1
-                    && data.weights[group] > slack
-                {
-                    forced = data.group_candidates[group].iter().copied().find(|&id| {
-                        available_candidate(id as usize, &self.selected_flags, &self.excluded)
-                    });
-                    debug_assert!(forced.is_some());
-                    break;
+            'scan: for (w, &word) in state.unit_uncovered_bits.iter().enumerate() {
+                let mut bits = word;
+                let base = w * 64;
+                while bits != 0 {
+                    let group = base + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if data.weights[group] > slack {
+                        forced = data.group_candidates(group).iter().copied().find(|&id| {
+                            available_candidate(id as usize, &self.selected_flags, &self.excluded)
+                        });
+                        debug_assert!(forced.is_some());
+                        break 'scan;
+                    }
                 }
             }
             let Some(id) = forced else {
@@ -1848,17 +2291,33 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
                 return false;
             }
             self.add_solution(id as usize);
-            or_into(covered, &self.solution_coverage[id as usize]);
+            let buf = next_buf.get_or_insert_with(|| {
+                let mut b = self.covered_buffers.pop().unwrap_or_default();
+                b.clear();
+                b.extend_from_slice(initial_covered);
+                b
+            });
+            or_into(buf, self.solution_coverage.row(id as usize));
         }
     }
 
     #[cfg(test)]
     fn assert_state(&self) {
+        for (c, cands) in self.case_candidates.iter().enumerate() {
+            let expected = cands
+                .iter()
+                .filter(|&&id| {
+                    available_candidate(id as usize, &self.selected_flags, &self.excluded)
+                })
+                .count() as u32;
+            assert_eq!(self.case_available_count[c], expected);
+        }
         for (data, state) in self.threshold_data.iter().zip(&self.states) {
             let mut good = 0;
             let mut dead = 0;
             let mut gains = vec![0u32; self.selected_flags.len()];
-            for (group, ids) in data.group_candidates.iter().enumerate() {
+            for group in 0..data.weights.len() {
+                let ids = data.group_candidates(group);
                 let cover = ids
                     .iter()
                     .filter(|&&id| self.selected_flags[id as usize])
@@ -1871,6 +2330,11 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
                     .count();
                 assert_eq!(state.cover_count[group], cover);
                 assert_eq!(state.available_count[group], available);
+                assert_eq!(bit_is_set(&state.uncovered_group_bits, group), cover == 0);
+                assert_eq!(
+                    bit_is_set(&state.unit_uncovered_bits, group),
+                    cover == 0 && available == 1
+                );
                 if cover > 0 {
                     good += data.weights[group];
                 } else {
@@ -1894,17 +2358,20 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
         }
         if CURRENT_PROPAGATION {
             let checkpoint = self.selected_ids.len();
-            let mut next = self.covered_buffers.pop().unwrap_or_default();
-            next.clear();
-            next.extend_from_slice(covered);
-            if self.propagate_current(&mut next) {
-                self.run_body(&next);
+            let mut next_buf: Option<Vec<u64>> = None;
+            if self.propagate_current(covered, &mut next_buf) {
+                match next_buf.as_deref() {
+                    Some(buf) => self.run_body(buf),
+                    None => self.run_body(covered),
+                }
             }
             while self.selected_ids.len() > checkpoint {
                 let id = *self.selected_ids.last().unwrap();
                 self.remove_solution(id as usize);
             }
-            self.covered_buffers.push(next);
+            if let Some(buf) = next_buf {
+                self.covered_buffers.push(buf);
+            }
         } else {
             self.run_body(covered);
         }
@@ -1931,25 +2398,27 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
         if !self.prior_possible(slots) {
             return;
         }
-        let upper = self.current_upper(slots);
-        if upper < self.best_current || (!self.stable_tie && upper == self.best_current) {
+        let (ok, eq_best) = self.check_current_bound(slots);
+        if !ok {
             return;
         }
-        if self.stable_tie && upper == self.best_current {
-            let Some(optimistic) = optimistic_lex_completion(
+        if self.stable_tie && eq_best {
+            if !optimistic_lex_completion_into(
                 &self.selected_ids,
+                &self.active_ids,
                 &self.selected_flags,
                 &self.excluded,
                 self.exact_count,
-            ) else {
+                &mut self.lex_scratch,
+            ) {
                 return;
-            };
-            if optimistic.as_slice() >= self.best_selected.as_slice() {
+            }
+            if self.lex_scratch.as_slice() >= self.best_selected.as_slice() {
                 return;
             }
         }
 
-        if is_full(&covered, self.full) {
+        if is_full(covered, self.full) {
             if depth != self.exact_count {
                 return;
             }
@@ -1975,61 +2444,72 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
             return;
         }
 
-        let bound = available_primary_lower_bound(
-            &covered,
-            self.full,
-            self.solution_coverage,
-            &self.selected_flags,
-            &self.excluded,
-        );
-        if bound == usize::MAX || bound > slots {
-            return;
-        }
-        let Some((case, available)) = choose_available_case(
-            &covered,
-            self.full,
-            self.case_candidates,
-            &self.selected_flags,
-            &self.excluded,
-        ) else {
+        let mut uncovered = self.covered_buffers.pop().unwrap_or_default();
+        uncovered.resize(self.full.len(), 0);
+        let mut nz_words = self.nz_buffers.pop().unwrap_or_default();
+        nz_words.clear();
+        let remaining = compute_uncovered_nz(covered, self.full, &mut uncovered, &mut nz_words);
+        let Some((case, available)) =
+            choose_available_case_fast(&uncovered, &nz_words, &self.case_available_count)
+        else {
+            self.nz_buffers.push(nz_words);
+            self.covered_buffers.push(uncovered);
             return;
         };
         if available == 0 {
+            self.nz_buffers.push(nz_words);
+            self.covered_buffers.push(uncovered);
+            return;
+        }
+        if available_lower_bound_prunes(
+            &uncovered,
+            &nz_words,
+            remaining,
+            slots,
+            &self.case_candidates[case],
+            self.solution_coverage,
+            self.candidates_by_size,
+            &self.selected_flags,
+            &self.excluded,
+        ) {
+            self.nz_buffers.push(nz_words);
+            self.covered_buffers.push(uncovered);
             return;
         }
 
-        let mut branches: Vec<u32> = self.case_candidates[case]
-            .iter()
-            .copied()
-            .filter(|&id| available_candidate(id as usize, &self.selected_flags, &self.excluded))
-            .collect();
-        branches.sort_unstable_by(|&a, &b| {
-            self.states[self.current_index].gains[b as usize]
-                .cmp(&self.states[self.current_index].gains[a as usize])
-                .then_with(|| {
-                    gain(&self.solution_coverage[b as usize], &covered, self.full).cmp(&gain(
-                        &self.solution_coverage[a as usize],
-                        &covered,
-                        self.full,
-                    ))
-                })
-                .then(a.cmp(&b))
+        let b_start = self.branches_scratch.len();
+        let cur_gains = &self.states[self.current_index].gains;
+        for &id in &self.case_candidates[case] {
+            let idx = id as usize;
+            if available_candidate(idx, &self.selected_flags, &self.excluded) {
+                let qg = cur_gains[idx];
+                let pg = gain_uncovered_nz(self.solution_coverage.row(idx), &uncovered, &nz_words);
+                self.branches_scratch.push((id, qg, pg));
+            }
+        }
+        self.branches_scratch[b_start..].sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0))
         });
 
-        let mut excluded_here = Vec::with_capacity(branches.len());
-        for &solution in &branches {
+        let b_end = self.branches_scratch.len();
+        let excl_start = self.excluded_scratch.len();
+        for idx in b_start..b_end {
             if self.budget_exceeded {
                 break;
             }
-            let id = solution as usize;
+            let (id_u32, a_qg, a_pg) = self.branches_scratch[idx];
+            let id = id_u32 as usize;
             if !available_candidate(id, &self.selected_flags, &self.excluded) {
                 continue;
             }
             if dynamic_branch_dominated(
                 id,
+                a_qg,
+                a_pg,
                 &DynamicDominanceContext {
-                    branches: &branches,
-                    covered: &covered,
+                    branches: &self.branches_scratch[b_start..b_end],
+                    uncovered: &uncovered,
+                    nz_words: &nz_words,
                     solution_coverage: self.solution_coverage,
                     threshold_data: self.threshold_data,
                     states: &self.states,
@@ -2039,13 +2519,13 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
                 },
             ) {
                 self.exclude_solution(id);
-                excluded_here.push(id);
+                self.excluded_scratch.push(id);
                 continue;
             }
             let mut next = self.covered_buffers.pop().unwrap_or_default();
             next.clear();
             next.extend_from_slice(covered);
-            or_into(&mut next, &self.solution_coverage[id]);
+            or_into(&mut next, self.solution_coverage.row(id));
             self.add_solution(id);
             self.run(&next);
             self.covered_buffers.push(next);
@@ -2054,20 +2534,19 @@ impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>
                 break;
             }
             self.exclude_solution(id);
-            excluded_here.push(id);
+            self.excluded_scratch.push(id);
         }
-        for id in excluded_here.into_iter().rev() {
+        self.nz_buffers.push(nz_words);
+        self.covered_buffers.push(uncovered);
+        for idx in (excl_start..self.excluded_scratch.len()).rev() {
+            let id = self.excluded_scratch[idx];
             self.include_solution(id);
         }
+        self.excluded_scratch.truncate(excl_start);
+        self.branches_scratch.truncate(b_start);
     }
 }
 
-/// Exact secondary human-quality optimization at a cardinality already proven
-/// optimal by another exact primary solver (normally HiGHS).
-///
-/// The legacy quality objective is represented exactly by sequentially
-/// maximizing the number of cases whose score reaches each increasing quality
-/// threshold. The final threshold also resolves the original stable-ID tie.
 fn fixed_quality_internal(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
@@ -2091,8 +2570,6 @@ fn fixed_quality_internal(
     )
 }
 
-// Features select the existing product entry points at compile time. No
-// experiment mask/export, routing change, or runtime configuration is needed.
 fn fixed_quality_impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
@@ -2113,9 +2590,6 @@ fn fixed_quality_impl<const CURRENT_PROPAGATION: bool, const ROOT_FORCED: bool>(
     )
 }
 
-// EAGER is instantiated only by differential unit tests. Product entry points
-// always use lazy preparation; traversal, budgets and proof publication are
-// shared so the tests can compare every bounded result and searched-state count.
 fn fixed_quality_with_preparation<
     const CURRENT_PROPAGATION: bool,
     const ROOT_FORCED: bool,
@@ -2164,10 +2638,11 @@ fn fixed_quality_with_preparation<
         return None;
     }
 
-    let primary_coverage = full_primary_coverage(&normalized, solution_count);
+    let (primary_coverage, primary_popcount, best_case_for_sol) =
+        full_primary_coverage(&normalized, solution_count);
     let mut seed_primary = vec![0u64; normalized.len().div_ceil(64)];
     for &id in &seed {
-        or_into(&mut seed_primary, &primary_coverage[id as usize]);
+        or_into(&mut seed_primary, primary_coverage.row(id as usize));
     }
     let mut all_primary = vec![u64::MAX; seed_primary.len()];
     if let Some(last) = all_primary.last_mut() {
@@ -2180,23 +2655,22 @@ fn fixed_quality_with_preparation<
         return None;
     }
 
-    let mut levels: Vec<u32> = normalized
+    let weighted_rows = compress_weighted_rows(&normalized);
+    let mut levels: Vec<u32> = weighted_rows
         .iter()
-        .flat_map(|row| row.iter().map(|&(_, quality)| quality))
+        .flat_map(|(row, _)| row.iter().map(|&(_, quality)| quality))
         .collect();
     levels.sort_unstable();
     levels.dedup();
-    // The lowest quality threshold is normally vacuous for an exact cover, so
-    // discard it only when another threshold remains. With one distinct level,
-    // removing it would skip the sequential search entirely and therefore skip
-    // the final stable candidate-ID tie-break, returning the caller's seed.
     if levels.len() > 1 {
         levels.remove(0);
     }
     let mut threshold_data: Vec<QualityThresholdData> = if EAGER {
         levels
             .iter()
-            .map(|&threshold| QualityThresholdData::build(&normalized, solution_count, threshold))
+            .map(|&threshold| {
+                QualityThresholdData::build_weighted(&weighted_rows, solution_count, threshold)
+            })
             .collect()
     } else {
         Vec::new()
@@ -2206,7 +2680,12 @@ fn fixed_quality_with_preparation<
         return None;
     }
     for (index, &target) in locked_prefix.iter().enumerate() {
-        if threshold_count_for_selected(&normalized, &seed, levels[index], solution_count) != target
+        if threshold_count_for_selected_weighted(
+            &weighted_rows,
+            &seed,
+            levels[index],
+            solution_count,
+        ) != target
         {
             return None;
         }
@@ -2215,6 +2694,8 @@ fn fixed_quality_with_preparation<
     let mut best = seed;
     let mut targets = locked_prefix.to_vec();
     let mut searched_states = 0u64;
+    let mut prev_active_candidate: Option<Vec<bool>> = None;
+    let mut cached_kernel: Option<ThresholdPrimaryKernel> = None;
 
     for current_index in locked_prefix.len()..levels.len() {
         let remaining_budget = state_budget.map(|limit| limit.saturating_sub(searched_states));
@@ -2225,40 +2706,55 @@ fn fixed_quality_with_preparation<
                 searched_states,
             }));
         }
-        // Build only the prefix this search can consult, after checking budget.
-        // Imported locks require their data too; prior levels stay resident.
         while threshold_data.len() <= current_index {
             let threshold = levels[threshold_data.len()];
-            threshold_data.push(QualityThresholdData::build(
-                &normalized,
+            threshold_data.push(QualityThresholdData::build_weighted(
+                &weighted_rows,
                 solution_count,
                 threshold,
             ));
         }
         let stable_tie = current_index + 1 == levels.len();
         let active_candidate = threshold_static_active_candidates(
+            &normalized,
             &primary_coverage,
+            &primary_popcount,
+            &best_case_for_sol,
             &threshold_data,
             current_index,
             stable_tie,
         );
-        let (full, mut case_candidates, solution_coverage) =
-            kernelize_primary_for_candidates(&normalized, solution_count, &active_candidate)?;
-        let incumbent =
-            threshold_count_for_selected(&normalized, &best, levels[current_index], solution_count);
-        let current_size: Vec<u32> = threshold_data[current_index]
-            .candidate_groups
-            .iter()
-            .map(|groups| {
-                groups
+        if prev_active_candidate.as_deref() != Some(active_candidate.as_slice()) {
+            cached_kernel = Some(kernelize_primary_for_candidates(
+                &normalized,
+                solution_count,
+                &active_candidate,
+            )?);
+            prev_active_candidate = Some(active_candidate.clone());
+        }
+        let kernel = cached_kernel.as_ref().unwrap();
+        let mut case_candidates = kernel.base_case_candidates.clone();
+
+        let incumbent = threshold_count_for_selected_weighted(
+            &weighted_rows,
+            &best,
+            levels[current_index],
+            solution_count,
+        );
+        let cur_td = &threshold_data[current_index];
+        let current_size: Vec<u32> = (0..solution_count)
+            .map(|sol| {
+                cur_td
+                    .candidate_groups(sol)
                     .iter()
-                    .map(|&g| threshold_data[current_index].weights[g as usize])
+                    .map(|&g| cur_td.weights[g as usize])
                     .sum()
             })
             .collect();
-        let best_flag: Vec<bool> = (0..solution_count)
-            .map(|id| best.binary_search(&(id as u32)).is_ok())
-            .collect();
+        let mut best_flag = vec![false; solution_count];
+        for &id in &best {
+            best_flag[id as usize] = true;
+        }
         for candidates in &mut case_candidates {
             candidates.sort_unstable_by(|a, b| {
                 best_flag[*b as usize]
@@ -2281,11 +2777,24 @@ fn fixed_quality_with_preparation<
         if forced.iter().any(|&id| !active_candidate[id as usize]) {
             return None;
         }
+        let active_ids: Vec<usize> = (0..solution_count)
+            .filter(|&id| active_candidate[id])
+            .collect();
+        let case_available_count: Vec<u32> = case_candidates.iter().map(|c| c.len() as u32).collect();
         let mut search = SequentialThresholdSearch::<CURRENT_PROPAGATION, ROOT_FORCED> {
             covered_buffers: Vec::new(),
-            full: &full,
+            nz_buffers: Vec::new(),
+            branches_scratch: Vec::new(),
+            excluded_scratch: Vec::new(),
+            pair_scratch: Vec::new(),
+            lex_scratch: Vec::with_capacity(exact_count),
+            full: &kernel.full,
             case_candidates: &case_candidates,
-            solution_coverage: &solution_coverage,
+            solution_coverage: &kernel.solution_coverage,
+            candidates_by_size: &kernel.candidates_by_size,
+            sol_to_cases: &kernel.sol_to_cases,
+            active_ids,
+            case_available_count,
             threshold_data: &threshold_data[..=current_index],
             prior_targets: &targets,
             current_index,
@@ -2312,8 +2821,6 @@ fn fixed_quality_with_preparation<
             }));
         }
         targets.push(search.best_current);
-        // Publish only fully proved thresholds. A budget-exhausted incumbent
-        // is not a certificate for the current threshold or the stable tie.
         if let Some(prefix) = proven_prefix.as_deref_mut() {
             prefix.clone_from(&targets);
         }
@@ -2328,24 +2835,31 @@ fn fixed_quality_with_preparation<
                 searched_states,
             }));
         }
-        // All quality levels may be locked, but stable-ID minimization still
-        // needs a final search and therefore the complete threshold prefix.
         while threshold_data.len() < levels.len() {
             let threshold = levels[threshold_data.len()];
-            threshold_data.push(QualityThresholdData::build(
-                &normalized,
+            threshold_data.push(QualityThresholdData::build_weighted(
+                &weighted_rows,
                 solution_count,
                 threshold,
             ));
         }
         let last = levels.len() - 1;
-        let active_candidate =
-            threshold_static_active_candidates(&primary_coverage, &threshold_data, last, true);
-        let (full, mut case_candidates, solution_coverage) =
+        let active_candidate = threshold_static_active_candidates(
+            &normalized,
+            &primary_coverage,
+            &primary_popcount,
+            &best_case_for_sol,
+            &threshold_data,
+            last,
+            true,
+        );
+        let kernel =
             kernelize_primary_for_candidates(&normalized, solution_count, &active_candidate)?;
-        let best_flag: Vec<bool> = (0..solution_count)
-            .map(|id| best.binary_search(&(id as u32)).is_ok())
-            .collect();
+        let mut case_candidates = kernel.base_case_candidates.clone();
+        let mut best_flag = vec![false; solution_count];
+        for &id in &best {
+            best_flag[id as usize] = true;
+        }
         for candidates in &mut case_candidates {
             candidates.sort_unstable_by(|a, b| {
                 best_flag[*b as usize]
@@ -2367,11 +2881,24 @@ fn fixed_quality_with_preparation<
         if forced.iter().any(|&id| !active_candidate[id as usize]) {
             return None;
         }
+        let active_ids: Vec<usize> = (0..solution_count)
+            .filter(|&id| active_candidate[id])
+            .collect();
+        let case_available_count: Vec<u32> = case_candidates.iter().map(|c| c.len() as u32).collect();
         let mut search = SequentialThresholdSearch::<CURRENT_PROPAGATION, ROOT_FORCED> {
             covered_buffers: Vec::new(),
-            full: &full,
+            nz_buffers: Vec::new(),
+            branches_scratch: Vec::new(),
+            excluded_scratch: Vec::new(),
+            pair_scratch: Vec::new(),
+            lex_scratch: Vec::with_capacity(exact_count),
+            full: &kernel.full,
             case_candidates: &case_candidates,
-            solution_coverage: &solution_coverage,
+            solution_coverage: &kernel.solution_coverage,
+            candidates_by_size: &kernel.candidates_by_size,
+            sol_to_cases: &kernel.sol_to_cases,
+            active_ids,
+            case_available_count,
             threshold_data: &threshold_data,
             prior_targets: &locked_prefix[..last],
             current_index: last,
@@ -2428,9 +2955,6 @@ pub fn exact_quality_cover_at_count_bounded(
     )
 }
 
-/// Trusted in-process progress for this exact matrix and K. Prefix values are
-/// weighted counts at increasing distinct quality thresholds (omit the lowest
-/// when there is more than one). This is not a portable proof for other inputs.
 pub fn exact_quality_cover_at_count_progress_bounded(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,

@@ -323,7 +323,7 @@ function evaluateSaveOutcomeAst(allSaves,node){
 }
 
 function evaluateSaveOutcomeAstScalar(save,node){
-  if(node.kind==='regex')return new RegExp(node.value).test(save);
+  if(node.kind==='regex'){const re=node.regex??=new RegExp(node.value);return re.test(save)}
   if(node.kind==='match')return containsSubsequence(save,node.value);
   // Scalar predicates retain AND-before-OR precedence. The queue-level
   // evaluator above deliberately folds mixed connectors left-to-right.

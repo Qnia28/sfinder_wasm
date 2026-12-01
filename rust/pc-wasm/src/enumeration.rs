@@ -63,6 +63,12 @@ pub unsafe extern "C" fn solver_save_outcomes_pattern(
     else {
         return u32::MAX;
     };
+    let total_words: usize = rows.iter().map(|(_, cases)| 2 + cases.len()).sum();
+    if solver.save_outcome_words.capacity() > total_words.saturating_mul(4).max(1 << 20) {
+        solver.save_outcome_words = Vec::with_capacity(total_words);
+    } else {
+        solver.save_outcome_words.reserve(total_words);
+    }
     for (counts, cases) in rows {
         solver.save_outcome_words.push(counts);
         solver.save_outcome_words.push(cases.len() as u32);
@@ -336,11 +342,21 @@ pub unsafe extern "C" fn solver_enumerate_pc_pattern(
     else {
         return u32::MAX;
     };
+    let total_edges: usize = rows.iter().map(|row| row.cases.len()).sum();
     s.solutions.clear();
     s.solution_saves.clear();
     s.pattern_offsets.clear();
-    s.pattern_case_ids.clear();
-    s.pattern_order_counts.clear();
+    if s.pattern_case_ids.capacity() > total_edges.saturating_mul(4).max(1 << 20) {
+        s.pattern_case_ids = Vec::with_capacity(total_edges);
+        s.pattern_order_counts = Vec::with_capacity(total_edges);
+    } else {
+        s.pattern_case_ids.clear();
+        s.pattern_order_counts.clear();
+        s.pattern_case_ids.reserve(total_edges);
+        s.pattern_order_counts.reserve(total_edges);
+    }
+    s.solutions.reserve(rows.len());
+    s.solution_saves.reserve(rows.len());
     s.pattern_offsets.reserve(rows.len() + 1);
     s.pattern_offsets.push(0);
     for row in rows {

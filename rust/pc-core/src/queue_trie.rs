@@ -66,6 +66,33 @@ impl QueueTrieScratch {
     }
 }
 
+pub struct LanguageCoverageScratch {
+    seen: crate::FastSet<u64>,
+    stack: Vec<(u32, u32)>,
+    terminal_pos_seen: Vec<u32>,
+    generation: u32,
+}
+
+impl LanguageCoverageScratch {
+    pub fn new(node_count: usize) -> Self {
+        Self {
+            seen: crate::FastSet::default(),
+            stack: Vec::with_capacity(1024),
+            terminal_pos_seen: vec![0u32; node_count * 2],
+            generation: 0,
+        }
+    }
+
+    fn next_generation(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.terminal_pos_seen.fill(0);
+            self.generation = 1;
+        }
+        self.generation
+    }
+}
+
 impl QueueTrie {
     #[inline]
     pub fn node_count(&self) -> usize {
@@ -258,35 +285,143 @@ impl QueueTrie {
         use_hold: bool,
     ) -> Option<Vec<u64>> {
         let mut covered = vec![0u64; self.words];
-        let mut seen = crate::FastSet::default();
-        let mut stack = vec![(root, Self::normal_state(0, 7))];
-        while let Some((id, state)) = stack.pop() {
-            if id == 0 || !seen.insert((id, state)) {
-                continue;
-            }
-            if seen.len() > 1_000_000 {
-                return None;
-            }
-            if id == 1 {
-                let pos = (state >> 3) as usize;
-                let n = &self.nodes[pos % self.nodes.len()];
-                let hi = if pos < self.nodes.len() {
-                    n.dfs_hi
-                } else {
-                    n.dfs_lo + n.terminal_len
-                };
-                Self::set_bit_range(&mut covered, n.dfs_lo as usize, hi as usize);
-                continue;
-            }
-            for (piece, &child) in language.children[id as usize].iter().enumerate() {
-                if child != 0 {
+        let mut scratch = LanguageCoverageScratch::new(self.nodes.len());
+        self.coverage_for_language_into(language, root, use_hold, &mut scratch, &mut covered)?;
+        Some(covered)
+    }
+
+    pub(crate) fn coverage_for_language_into(
+        &self,
+        language: &crate::order_language::OrderLanguage,
+        root: u32,
+        use_hold: bool,
+        scratch: &mut LanguageCoverageScratch,
+        covered: &mut [u64],
+    ) -> Option<()> {
+        covered.fill(0);
+        if root == 0 {
+            return Some(());
+        }
+        let node_count = self.nodes.len();
+        let initial_state = Self::normal_state(0, 7);
+        if root == 1 {
+            let n = &self.nodes[0];
+            Self::set_bit_range(covered, n.dfs_lo as usize, n.dfs_hi as usize);
+            return Some(());
+        }
+        scratch.seen.clear();
+        scratch.stack.clear();
+        let term_gen = scratch.next_generation();
+        let root_key = ((root as u64) << 32) | (initial_state as u64);
+        scratch.seen.insert(root_key);
+        scratch.stack.push((root, initial_state));
+        let mut terminal_count = 0usize;
+
+        while let Some((id, state)) = scratch.stack.pop() {
+            let children = &language.children[id as usize];
+            for (piece, &child) in children.iter().enumerate() {
+                if child == 0 {
+                    continue;
+                }
+                if child == 1 {
                     for next in self.advance(state, piece as u8, use_hold) {
-                        stack.push((child, next));
+                        let pos = (next >> 3) as usize;
+                        let slot = &mut scratch.terminal_pos_seen[pos];
+                        if *slot != term_gen {
+                            *slot = term_gen;
+                            terminal_count += 1;
+                            if scratch.seen.len() + terminal_count > 1_000_000 {
+                                return None;
+                            }
+                            let (lo, hi) = if pos < node_count {
+                                let n = &self.nodes[pos];
+                                (n.dfs_lo as usize, n.dfs_hi as usize)
+                            } else {
+                                let n = &self.nodes[pos - node_count];
+                                (n.dfs_lo as usize, (n.dfs_lo + n.terminal_len) as usize)
+                            };
+                            Self::set_bit_range(covered, lo, hi);
+                        }
+                    }
+                    continue;
+                }
+                for next in self.advance(state, piece as u8, use_hold) {
+                    let key = ((child as u64) << 32) | (next as u64);
+                    if scratch.seen.insert(key) {
+                        if scratch.seen.len() + terminal_count > 1_000_000 {
+                            return None;
+                        }
+                        scratch.stack.push((child, next));
                     }
                 }
             }
         }
-        Some(covered)
+        Some(())
+    }
+
+    // Advance one frontier slice into `out` (appending unique next states).
+    #[inline]
+    pub(crate) fn advance_frontier_into(
+        &self,
+        frontier: &[u32],
+        piece: u8,
+        use_hold: bool,
+        scratch: &mut QueueTrieScratch,
+        out: &mut Vec<u32>,
+    ) {
+        let generation = scratch.next_generation();
+        for &state in frontier {
+            for child in self.advance(state, piece, use_hold) {
+                Self::push_state(out, &mut scratch.state_seen, generation, child);
+            }
+        }
+    }
+
+    // Collect merged disjoint [lo, hi) DFS intervals for a frontier slice into `out`.
+    pub(crate) fn collect_frontier_intervals(
+        &self,
+        frontier: &[u32],
+        scratch: &mut QueueTrieScratch,
+        raw_intervals: &mut Vec<(u32, u32)>,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        raw_intervals.clear();
+        let node_count = self.nodes.len() as u32;
+        let generation = scratch.next_generation();
+        for &state in frontier {
+            let pos = state >> 3;
+            let slot = &mut scratch.position_seen[pos as usize];
+            if *slot == generation {
+                continue;
+            }
+            *slot = generation;
+            let (lo, hi) = if pos < node_count {
+                let n = &self.nodes[pos as usize];
+                (n.dfs_lo, n.dfs_hi)
+            } else {
+                let n = &self.nodes[(pos - node_count) as usize];
+                (n.dfs_lo, n.dfs_lo + n.terminal_len)
+            };
+            if lo < hi {
+                raw_intervals.push((lo, hi));
+            }
+        }
+        if raw_intervals.is_empty() {
+            return;
+        }
+        raw_intervals.sort_unstable_by_key(|&(lo, _)| lo);
+        let mut cur = raw_intervals[0];
+        for &(lo, hi) in &raw_intervals[1..] {
+            if lo <= cur.1 {
+                if hi > cur.1 {
+                    cur.1 = hi;
+                }
+            } else {
+                out.push(cur);
+                cur = (lo, hi);
+            }
+        }
+        out.push(cur);
     }
 
     /// Existence projection without allocating a bitmap over all queue cases.

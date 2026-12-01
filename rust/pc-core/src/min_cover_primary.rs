@@ -1,3 +1,5 @@
+use crate::FastSet;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrimaryKernelResult {
     pub cases: Vec<Vec<u32>>,
@@ -47,9 +49,15 @@ pub fn exact_primary_cardinality_kernel(
     let mut forced = Vec::<u32>::new();
     let mut forced_flag = vec![false; solution_count];
 
-    let mut masks = Vec::<u64>::new();
     let mut coverage = Vec::<u64>::new();
     let mut coverage_counts = vec![0usize; solution_count];
+    let mut mark = vec![0u32; solution_count];
+    let mut stamp = 0u32;
+    let mut cand_freq = vec![0u32; solution_count];
+    let mut kept_by_rep: Vec<Vec<usize>> = vec![Vec::new(); solution_count];
+    let mut best_case_for_sol = vec![usize::MAX; solution_count];
+    let mut best_case_len_for_sol = vec![usize::MAX; solution_count];
+
     loop {
         let mut changed = false;
         let mut next_cases = Vec::with_capacity(active_cases.len());
@@ -92,39 +100,79 @@ pub fn exact_primary_cardinality_kernel(
             continue;
         }
 
-        // Case dominance: retain only inclusion-minimal candidate sets. Rows are
-        // processed from smallest to largest, so the first kept subset proves a
-        // later row redundant.
-        let solution_words = solution_count.div_ceil(64);
-        masks.clear();
-        masks.resize(active_cases.len().checked_mul(solution_words)?, 0);
-        for (case, (_, row)) in active_cases.iter().enumerate() {
-            for &id in row {
-                set_bit(
-                    &mut masks[case * solution_words..(case + 1) * solution_words],
-                    id as usize,
-                );
+        // Exact duplicate row elimination first so dominance runs only on unique rows.
+        let before_dedup = active_cases.len();
+        let mut seen_rows: FastSet<Vec<u32>> = FastSet::default();
+        seen_rows.reserve(before_dedup);
+        let mut unique_cases = Vec::with_capacity(before_dedup);
+        for (orig, row) in active_cases {
+            if seen_rows.insert(row.clone()) {
+                unique_cases.push((orig, row));
             }
+        }
+        if unique_cases.len() < before_dedup {
+            changed = true;
+        }
+        active_cases = unique_cases;
+
+        // Case dominance via rarest-candidate inverted index + O(1) stamp check:
+        // a kept subset `prior` of `case` must have its representative candidate
+        // present in `case`. Processing by ascending (len, original) guarantees
+        // identical minimal rows in identical order.
+        cand_freq.fill(0);
+        for (_, row) in &active_cases {
+            for &id in row {
+                cand_freq[id as usize] += 1;
+            }
+        }
+        for bucket in &mut kept_by_rep {
+            bucket.clear();
         }
         let mut order: Vec<usize> = (0..active_cases.len()).collect();
         order.sort_unstable_by_key(|&case| (active_cases[case].1.len(), active_cases[case].0));
         let mut keep = vec![false; active_cases.len()];
-        let mut kept = Vec::<usize>::new();
+        let mut dom_removed = false;
         for case in order {
-            let dominated = kept.iter().copied().any(|prior| {
-                words_subset_u64(
-                    &masks[prior * solution_words..(prior + 1) * solution_words],
-                    &masks[case * solution_words..(case + 1) * solution_words],
-                )
-            });
+            let row = &active_cases[case].1;
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                mark.fill(0);
+                stamp = 1;
+            }
+            for &id in row {
+                mark[id as usize] = stamp;
+            }
+            let mut dominated = false;
+            'check: for &id in row {
+                for &prior in &kept_by_rep[id as usize] {
+                    if active_cases[prior]
+                        .1
+                        .iter()
+                        .all(|&x| mark[x as usize] == stamp)
+                    {
+                        dominated = true;
+                        break 'check;
+                    }
+                }
+            }
             if dominated {
-                changed = true;
+                dom_removed = true;
             } else {
                 keep[case] = true;
-                kept.push(case);
+                let mut rep = row[0] as usize;
+                let mut rep_freq = cand_freq[rep];
+                for &id in &row[1..] {
+                    let f = cand_freq[id as usize];
+                    if f < rep_freq {
+                        rep = id as usize;
+                        rep_freq = f;
+                    }
+                }
+                kept_by_rep[rep].push(case);
             }
         }
-        if changed {
+        if dom_removed {
+            changed = true;
             active_cases = active_cases
                 .into_iter()
                 .enumerate()
@@ -132,45 +180,51 @@ pub fn exact_primary_cardinality_kernel(
                 .collect();
         }
 
-        // Candidate dominance on the remaining primary cases.
+        // Candidate dominance on the remaining primary cases. Any dominator `b`
+        // of `a` must cover `a`'s sparsest active case, narrowing the inner scan
+        // from all active candidates to that single case's candidate list.
         let case_words = active_cases.len().div_ceil(64);
         coverage.clear();
         coverage.resize(solution_count.checked_mul(case_words)?, 0);
         coverage_counts.fill(0);
+        best_case_for_sol.fill(usize::MAX);
+        best_case_len_for_sol.fill(usize::MAX);
         for (case, (_, row)) in active_cases.iter().enumerate() {
+            let rlen = row.len();
             for &id in row {
-                if active_solutions[id as usize] {
-                    let id = id as usize;
+                let id = id as usize;
+                if active_solutions[id] {
                     set_bit(&mut coverage[id * case_words..(id + 1) * case_words], case);
                     coverage_counts[id] += 1;
+                    if rlen < best_case_len_for_sol[id] {
+                        best_case_len_for_sol[id] = rlen;
+                        best_case_for_sol[id] = case;
+                    }
                 }
             }
         }
-        let active_ids: Vec<usize> = (0..solution_count)
-            .filter(|&id| active_solutions[id] && coverage_counts[id] != 0)
-            .collect();
         let mut remove = vec![false; solution_count];
-        for &a in &active_ids {
-            if remove[a] {
+        for a in 0..solution_count {
+            if !active_solutions[a] || remove[a] {
                 continue;
             }
-            for &b in &active_ids {
-                if a == b || remove[b] || coverage_counts[a] > coverage_counts[b] {
+            if coverage_counts[a] == 0 {
+                remove[a] = true;
+                continue;
+            }
+            let pivot_case = best_case_for_sol[a];
+            let a_cov = &coverage[a * case_words..(a + 1) * case_words];
+            for &b_u32 in &active_cases[pivot_case].1 {
+                let b = b_u32 as usize;
+                if a == b || !active_solutions[b] || remove[b] || coverage_counts[a] > coverage_counts[b] {
                     continue;
                 }
-                if words_subset_u64(
-                    &coverage[a * case_words..(a + 1) * case_words],
-                    &coverage[b * case_words..(b + 1) * case_words],
-                ) && (coverage_counts[a] != coverage_counts[b] || a > b)
+                if words_subset_u64(a_cov, &coverage[b * case_words..(b + 1) * case_words])
+                    && (coverage_counts[a] != coverage_counts[b] || a > b)
                 {
                     remove[a] = true;
                     break;
                 }
-            }
-        }
-        for id in 0..solution_count {
-            if active_solutions[id] && coverage_counts[id] == 0 {
-                remove[id] = true;
             }
         }
         if remove.iter().any(|&value| value) {

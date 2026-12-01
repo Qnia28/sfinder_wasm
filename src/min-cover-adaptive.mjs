@@ -10,6 +10,9 @@ import {
 } from "./highs-cardinality.mjs";
 import { refineMinimumCoverQuality } from "./min-cover-quality-refine.mjs";
 import { DEFAULT_FAST_POLICY, resolveFastBudgets, selectFastBudget, createFastTelemetry } from './fast-budget-policy.mjs';
+import { numericPrepared, numericPacked } from './numeric-cover-data.mjs';
+import { WasmPcSolver } from './wasm-backend.mjs';
+import { primaryKernelizePacked } from './pc-wasm-min-cover.mjs';
 
 // Release 2.1: ordinary fixed-K quality uses canonical-style integrated
 // BestSetSearch with a deterministic state budget. Fast falls back to 2x2 on
@@ -72,6 +75,8 @@ export function resolveUseHiGHS(prepared, requested = "auto", primaryKernel = nu
 
 
 function candidateCountUpTo(coverage, limit) {
+  const prepared = numericPrepared(coverage);
+  if (prepared) return prepared.keys.length;
   const keys = new Set();
   for (const solutions of coverage.values()) {
     for (const key of solutions ?? []) {
@@ -171,7 +176,9 @@ export async function minimumCoverAsync(coverage, {
   telemetry?.end('prepare', stageStart);
   const requestedPrimary = primaryRequest({primary: primaryOption, Primary, useHiGHS});
   const requested = requestedPrimary === "highs" ? true : requestedPrimary === "rust" ? false : "auto";
-  if (!prepared.cases.length) {
+  const packed = numericPacked(prepared) ?? (prepared.rawCases ? numericPacked(prepared.rawCases) : null);
+  const caseCount = packed ? packed.caseCount : prepared.cases.length;
+  if (!caseCount) {
     return {
       count: 0, keys: [], qualityVector: [], searchedStates: 0,
       backend: "kernel", cardinalityBackend: "kernel",
@@ -184,9 +191,17 @@ export async function minimumCoverAsync(coverage, {
   }
 
   stageStart = telemetry?.begin();
-  const primaryCases = prepared.primaryCases ?? prepared.cases.map((row) => row.map(([id]) => id));
-  const primaryKernel = solver?.primaryKernelize?.(primaryCases, prepared.keys.length)
-    ?? kernelizeCardinality(primaryCases, prepared.keys.length);
+  const usePackedKernel = packed
+    && solver instanceof WasmPcSolver
+    && solver.primaryKernelize === WasmPcSolver.prototype.primaryKernelize;
+  let primaryKernel = usePackedKernel
+    ? primaryKernelizePacked(solver, packed, prepared.keys.length)
+    : null;
+  if (!primaryKernel) {
+    const primaryCases = prepared.primaryCases ?? prepared.cases.map((row) => row.map(([id]) => id));
+    primaryKernel = solver?.primaryKernelize?.(primaryCases, prepared.keys.length)
+      ?? kernelizeCardinality(primaryCases, prepared.keys.length);
+  }
   const primaryHard = isHardPrimaryKernel(primaryKernel);
   const resolved = selectPrimaryBackend(primaryKernel, requestedPrimary, {
     ortoolsAvailable: isORToolsSupported(),
@@ -237,7 +252,8 @@ export async function minimumCoverAsync(coverage, {
 
   if (qualityMode === '2x2' || primaryHard) {
     stageStart = telemetry?.begin();
-    const refined = refineMinimumCoverQuality(prepared, primary.selected);
+    const refined = solver?.refineMinimumCoverQuality?.(prepared, primary.selected)
+      ?? refineMinimumCoverQuality(prepared, primary.selected);
     telemetry?.end('refine', stageStart, { ...refined, keys: refined.selected.map(id => prepared.keys[id]) }, primaryKeys);
     return {
       count: primary.count,
@@ -270,7 +286,7 @@ export async function minimumCoverAsync(coverage, {
   try {
     return solveFastQuality({
       prepared, primary, primaryKeys, requestedPrimary, requested, kernelStats,
-      budgets, telemetry, qualityFor, releaseProbes,
+      budgets, telemetry, qualityFor, releaseProbes, solver,
       probeAtCount: session
         ? (count, options) => session.minimumCoverAtCount(count, options)
         : (count, options) => solver?.minimumCoverAtCount?.(coverage, count, options),
@@ -281,14 +297,16 @@ export async function minimumCoverAsync(coverage, {
 }
 
 function solveFastQuality({ prepared, primary, primaryKeys, requestedPrimary, requested,
-  kernelStats, budgets, telemetry, qualityFor, probeAtCount, releaseProbes }) {
+  kernelStats, budgets, telemetry, qualityFor, probeAtCount, releaseProbes, solver }) {
   let stageStart;
   let budget = budgets.integrated;
 
   // Candidate dominance changes bounded traversal; accept only completed proof.
+  const caseCount = (numericPacked(prepared) ?? (prepared.rawCases ? numericPacked(prepared.rawCases) : null))?.caseCount
+    ?? prepared.cases.length;
   const dominancePreviewEligible = kernelStats.entries <= FAST_DOMINANCE_PREVIEW_MAX_KERNEL_ENTRIES
     && prepared.keys.length <= FAST_DOMINANCE_PREVIEW_MAX_CANDIDATES
-    && prepared.keys.length * prepared.cases.length <= FAST_DOMINANCE_PREVIEW_MAX_MATRIX_CELLS;
+    && prepared.keys.length * caseCount <= FAST_DOMINANCE_PREVIEW_MAX_MATRIX_CELLS;
   const dominancePreviewBudget = dominancePreviewEligible
     ? budgets.preview
     : null;
@@ -425,7 +443,8 @@ function solveFastQuality({ prepared, primary, primaryKeys, requestedPrimary, re
     throw new Error("Fast fixed-K probe returned an unknown candidate");
   }
   stageStart = telemetry?.begin();
-  const refined = refineMinimumCoverQuality(prepared, fallbackIds);
+  const refined = solver?.refineMinimumCoverQuality?.(prepared, fallbackIds)
+    ?? refineMinimumCoverQuality(prepared, fallbackIds);
   telemetry?.end('refine', stageStart, { ...refined, keys: refined.selected.map(id => prepared.keys[id]) }, fallbackKeys);
   const fallbackDecision = 'integrated-budget-exceeded';
   return {
