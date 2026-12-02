@@ -2,7 +2,7 @@
 //! suffix languages share one node. IDs 0/1 mean empty language/empty word.
 use crate::{
     FastMap,
-    dag::{FlatDag, TERMINAL_NODE},
+    dag::{ExistDag, FlatDag, TERMINAL_NODE},
 };
 
 pub struct OrderLanguage {
@@ -106,7 +106,7 @@ impl OrderLanguage {
         self.unions.insert(key, id);
         Some(id)
     }
-    fn suffix(&mut self, dag: &FlatDag, id: u32, memo: &mut [u32]) -> Option<u32> {
+    fn suffix_exist(&mut self, dag: &ExistDag, id: u32, memo: &mut [u32]) -> Option<u32> {
         if id == TERMINAL_NODE {
             return Some(1);
         }
@@ -118,7 +118,7 @@ impl OrderLanguage {
         }
         let mut children = [0; 7];
         for edge in dag.edges(id) {
-            let suffix = self.suffix(dag, edge.next, memo)?;
+            let suffix = self.suffix_exist(dag, edge.next, memo)?;
             let p = edge.piece as usize;
             children[p] = self.union(children[p], suffix)?;
         }
@@ -126,8 +126,8 @@ impl OrderLanguage {
         memo[id as usize] = node;
         Some(node)
     }
-    pub(crate) fn path_count(dag: &FlatDag, roots: &[u32]) -> u64 {
-        fn visit(dag: &FlatDag, node: u32, memo: &mut [u64]) -> u64 {
+    pub(crate) fn path_count_exist(dag: &ExistDag, roots: &[u32]) -> u64 {
+        fn visit(dag: &ExistDag, node: u32, memo: &mut [u64]) -> u64 {
             if node == TERMINAL_NODE {
                 return 1;
             }
@@ -150,29 +150,24 @@ impl OrderLanguage {
                 .min(1_000_000_000)
         })
     }
-    pub(crate) fn build(dag: &FlatDag, roots: &[u32], node_budget: usize) -> Option<(Self, u32)> {
-        let mut language = Self {
-            node_budget,
-            children: vec![[0; 7]; 2],
-            intern: FastMap::default(),
-            unions: FastMap::default(),
-        };
+    pub(crate) fn build_exist(
+        dag: &ExistDag,
+        roots: &[u32],
+        node_budget: usize,
+    ) -> Option<(Self, u32)> {
+        let mut language = Self::new(node_budget);
         let mut memo = vec![u32::MAX; dag.nodes.len()];
         let mut root = 0;
         for &id in roots {
-            let suffix = language.suffix(dag, id, &mut memo)?;
+            let suffix = language.suffix_exist(dag, id, &mut memo)?;
             root = language.union(root, suffix)?;
         }
-        // Construction interning and union workspaces are not retained during projection.
         language.intern = FastMap::default();
         language.unions = FastMap::default();
         Some((language, root))
     }
-
-    // Keep each root's label while sharing suffix construction across roots.
-    // Saves needs the used-piece multiset; unioning roots loses that information.
-    pub(crate) fn build_separate(
-        dag: &FlatDag,
+    pub(crate) fn build_separate_exist(
+        dag: &ExistDag,
         roots: &[u32],
         node_budget: usize,
     ) -> Option<(Self, Vec<u32>)> {
@@ -180,10 +175,39 @@ impl OrderLanguage {
         let mut memo = vec![u32::MAX; dag.nodes.len()];
         let mut output = Vec::with_capacity(roots.len());
         for &root in roots {
-            output.push(language.suffix(dag, root, &mut memo)?);
+            output.push(language.suffix_exist(dag, root, &mut memo)?);
         }
         language.intern = FastMap::default();
         language.unions = FastMap::default();
         Some((language, output))
+    }
+    pub(crate) fn path_counts_for_roots(dag: &FlatDag, roots: &[u32]) -> Vec<u64> {
+        fn visit(dag: &FlatDag, node: u32, memo: &mut [u64]) -> u64 {
+            if node == TERMINAL_NODE {
+                return 1;
+            }
+            if dag.productive[node as usize] != 2 {
+                return 0;
+            }
+            if memo[node as usize] != u64::MAX {
+                return memo[node as usize];
+            }
+            let count = dag.edges(node).iter().fold(0u64, |sum, edge| {
+                sum.saturating_add(visit(dag, edge.next, memo))
+                    .min(1_000_000_000)
+            });
+            memo[node as usize] = count;
+            count
+        }
+        let mut memo = vec![u64::MAX; dag.nodes.len()];
+        roots
+            .iter()
+            .map(|&root| visit(dag, root, &mut memo))
+            .collect()
+    }
+    pub(crate) fn path_count(dag: &FlatDag, roots: &[u32]) -> u64 {
+        Self::path_counts_for_roots(dag, roots)
+            .into_iter()
+            .fold(0u64, |sum, c| sum.saturating_add(c).min(1_000_000_000))
     }
 }

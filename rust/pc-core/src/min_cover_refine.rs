@@ -47,8 +47,7 @@ fn histogram_to_quality_vector(histogram: &[u32], quality_values: &[u32]) -> Vec
 fn selected_quality_histogram(
     selected: &[u32],
     cand_offsets: &[u32],
-    cand_cases: &[u32],
-    cand_ranks: &[u32],
+    cand_entries: &[(u32, u32)],
     case_count: usize,
     rank_count: usize,
     weights: &[u32],
@@ -57,9 +56,8 @@ fn selected_quality_histogram(
     for &id in selected {
         let start = cand_offsets[id as usize] as usize;
         let end = cand_offsets[id as usize + 1] as usize;
-        for p in start..end {
-            let ci = cand_cases[p] as usize;
-            let q = cand_ranks[p];
+        for &(ci_u32, q) in &cand_entries[start..end] {
+            let ci = ci_u32 as usize;
             if q > best[ci] {
                 best[ci] = q;
             }
@@ -70,6 +68,47 @@ fn selected_quality_histogram(
         histogram[best[ci] as usize] += weights[ci];
     }
     histogram
+}
+
+#[inline]
+fn find_min_nonzero_rank(histogram: &[u32]) -> usize {
+    if histogram.is_empty() || histogram[0] != 0 {
+        return 0;
+    }
+    for (r, &c) in histogram.iter().enumerate().skip(1) {
+        if c != 0 {
+            return r;
+        }
+    }
+    0
+}
+
+fn recompute_rank_weights(
+    solution_count: usize,
+    cand_offsets: &[u32],
+    cand_entries: &[(u32, u32)],
+    weights: &[u32],
+    r_min: u32,
+    w_ge: &mut [u32],
+    w_gt: &mut [u32],
+) {
+    for id in 0..solution_count {
+        let start = cand_offsets[id] as usize;
+        let end = cand_offsets[id + 1] as usize;
+        let mut ge = 0u32;
+        let mut gt = 0u32;
+        for &(ci, q) in &cand_entries[start..end] {
+            if q >= r_min {
+                let w = weights[ci as usize];
+                ge += w;
+                if q > r_min {
+                    gt += w;
+                }
+            }
+        }
+        w_ge[id] = ge;
+        w_gt[id] = gt;
+    }
 }
 
 /// Deterministic 2-for-2 local quality refinement on a CSR matrix.
@@ -226,8 +265,7 @@ pub fn refine_minimum_cover_quality_csr(
     }
     cand_offsets[solution_count] = pos;
 
-    let mut cand_cases = vec![0u32; unique_edges];
-    let mut cand_ranks = vec![0u32; unique_edges];
+    let mut cand_entries = vec![(0u32, 0u32); unique_edges];
     for ci in 0..case_count {
         let start = row_offsets[ci] as usize;
         let end = row_offsets[ci + 1] as usize;
@@ -235,8 +273,7 @@ pub fn refine_minimum_cover_quality_csr(
             let id = row_ids[e] as usize;
             let wp = cand_write[id] as usize;
             cand_write[id] += 1;
-            cand_cases[wp] = ci as u32;
-            cand_ranks[wp] = row_quals[e];
+            cand_entries[wp] = (ci as u32, row_quals[e]);
         }
     }
 
@@ -245,8 +282,7 @@ pub fn refine_minimum_cover_quality_csr(
     let mut best_histogram = selected_quality_histogram(
         &selected,
         &cand_offsets,
-        &cand_cases,
-        &cand_ranks,
+        &cand_entries,
         case_count,
         rank_count,
         &weights,
@@ -285,6 +321,9 @@ pub fn refine_minimum_cover_quality_csr(
     let mut pivot_buf: Vec<u32> = Vec::with_capacity(solution_count);
     let mut missing_masks: Vec<u64> = Vec::new();
     let mut base_ids: Vec<u32> = Vec::with_capacity(k.saturating_sub(2));
+    let mut y_w_ge_rmin = vec![0u32; solution_count];
+    let mut y_w_gt_rmin = vec![0u32; solution_count];
+    let mut cached_r_min = 0usize;
     let mut ab_token = 0u32;
     let mut pair_stamp = 0u32;
 
@@ -302,10 +341,9 @@ pub fn refine_minimum_cover_quality_csr(
             selected_slot[id] = si as i32;
             let start = cand_offsets[id] as usize;
             let end = cand_offsets[id + 1] as usize;
-            for p in start..end {
-                let ci = cand_cases[p] as usize;
+            for &(ci_u32, q) in &cand_entries[start..end] {
+                let ci = ci_u32 as usize;
                 cover_count[ci] += 1;
-                let q = cand_ranks[p];
                 let off = ci * 3;
                 if top3_id[off] == -1 || q > top3_q[off] {
                     top3_id[off + 2] = top3_id[off + 1];
@@ -336,9 +374,9 @@ pub fn refine_minimum_cover_quality_csr(
             if irredundant {
                 let start = cand_offsets[id] as usize;
                 let end = cand_offsets[id + 1] as usize;
-                if !cand_cases[start..end]
+                if !cand_entries[start..end]
                     .iter()
-                    .any(|&ci| cover_count[ci as usize] == 1)
+                    .any(|&(ci, _)| cover_count[ci as usize] == 1)
                 {
                     irredundant = false;
                 }
@@ -382,6 +420,19 @@ pub fn refine_minimum_cover_quality_csr(
         let mut best_move = false;
         let mut pass_histogram = best_histogram.clone();
         let mut pass_selected = selected.clone();
+        let mut r_min_pass = find_min_nonzero_rank(&pass_histogram);
+        if r_min_pass != 0 && r_min_pass != cached_r_min {
+            recompute_rank_weights(
+                solution_count,
+                &cand_offsets,
+                &cand_entries,
+                &weights,
+                r_min_pass as u32,
+                &mut y_w_ge_rmin,
+                &mut y_w_gt_rmin,
+            );
+            cached_r_min = r_min_pass;
+        }
 
         for ai in 0..k {
             let a_u32 = selected[ai];
@@ -411,7 +462,7 @@ pub fn refine_minimum_cover_quality_csr(
                 }
                 missing_buf.clear();
                 missing_buf.extend_from_slice(&uncovered_seed);
-                for &ci_u32 in &cand_cases[a_start..a_end] {
+                for &(ci_u32, _) in &cand_entries[a_start..a_end] {
                     let ci = ci_u32 as usize;
                     let cc = cover_count[ci];
                     if cc == 1 {
@@ -422,7 +473,7 @@ pub fn refine_minimum_cover_quality_csr(
                 }
                 let b_start = cand_offsets[b] as usize;
                 let b_end = cand_offsets[b + 1] as usize;
-                for &ci_u32 in &cand_cases[b_start..b_end] {
+                for &(ci_u32, _) in &cand_entries[b_start..b_end] {
                     let ci = ci_u32 as usize;
                     let cc = cover_count[ci];
                     if cc == 1 || (cc == 2 && ab_mark[ci] == ab_token) {
@@ -432,6 +483,12 @@ pub fn refine_minimum_cover_quality_csr(
                 if missing_buf.is_empty() {
                     continue;
                 }
+                // Sort missing cases by ascending row length so the first uncovered
+                // bit for any candidate `x` is immediately the sparsest partner case.
+                missing_buf.sort_unstable_by_key(|&ci| {
+                    let c = ci as usize;
+                    row_offsets[c + 1] - row_offsets[c]
+                });
 
                 let missing_len = missing_buf.len();
                 let words = missing_len.div_ceil(64);
@@ -449,30 +506,58 @@ pub fn refine_minimum_cover_quality_csr(
                 let mut pivot_ci = usize::MAX;
                 let mut pivot_eligible_len = usize::MAX;
 
-                for (mi, &ci_u32) in missing_buf.iter().enumerate() {
-                    let ci = ci_u32 as usize;
-                    let word = mi >> 6;
-                    let bit = 1u64 << (mi & 63);
-                    let mut eligible_count = 0usize;
-                    let r_start = row_offsets[ci] as usize;
-                    let r_end = row_offsets[ci + 1] as usize;
-                    for &id_u32 in &row_ids[r_start..r_end] {
-                        let id = id_u32 as usize;
-                        if selected_set[id] && id != a && id != b {
-                            continue;
+                if words == 1 {
+                    for (mi, &ci_u32) in missing_buf.iter().enumerate() {
+                        let ci = ci_u32 as usize;
+                        let bit = 1u64 << mi;
+                        let mut eligible_count = 0usize;
+                        let r_start = row_offsets[ci] as usize;
+                        let r_end = row_offsets[ci + 1] as usize;
+                        for &id_u32 in &row_ids[r_start..r_end] {
+                            let id = id_u32 as usize;
+                            if selected_set[id] && id != a && id != b {
+                                continue;
+                            }
+                            eligible_count += 1;
+                            if contributes[id] != pair_stamp {
+                                contributes[id] = pair_stamp;
+                                candidates_buf.push(id_u32);
+                                missing_masks[id] = bit;
+                            } else {
+                                missing_masks[id] |= bit;
+                            }
                         }
-                        eligible_count += 1;
-                        let base_off = id * words;
-                        if contributes[id] != pair_stamp {
-                            contributes[id] = pair_stamp;
-                            candidates_buf.push(id_u32);
-                            missing_masks[base_off..base_off + words].fill(0);
+                        if eligible_count < pivot_eligible_len {
+                            pivot_eligible_len = eligible_count;
+                            pivot_ci = ci;
                         }
-                        missing_masks[base_off + word] |= bit;
                     }
-                    if eligible_count < pivot_eligible_len {
-                        pivot_eligible_len = eligible_count;
-                        pivot_ci = ci;
+                } else {
+                    for (mi, &ci_u32) in missing_buf.iter().enumerate() {
+                        let ci = ci_u32 as usize;
+                        let word = mi >> 6;
+                        let bit = 1u64 << (mi & 63);
+                        let mut eligible_count = 0usize;
+                        let r_start = row_offsets[ci] as usize;
+                        let r_end = row_offsets[ci + 1] as usize;
+                        for &id_u32 in &row_ids[r_start..r_end] {
+                            let id = id_u32 as usize;
+                            if selected_set[id] && id != a && id != b {
+                                continue;
+                            }
+                            eligible_count += 1;
+                            let base_off = id * words;
+                            if contributes[id] != pair_stamp {
+                                contributes[id] = pair_stamp;
+                                candidates_buf.push(id_u32);
+                                missing_masks[base_off..base_off + words].fill(0);
+                            }
+                            missing_masks[base_off + word] |= bit;
+                        }
+                        if eligible_count < pivot_eligible_len {
+                            pivot_eligible_len = eligible_count;
+                            pivot_ci = ci;
+                        }
                     }
                 }
                 if pivot_eligible_len == 0 {
@@ -501,27 +586,96 @@ pub fn refine_minimum_cover_quality_csr(
                     let x = x_u32 as usize;
                     let xm = x * words;
                     let mut partner_ci = usize::MAX;
-                    let mut partner_len = usize::MAX;
                     for w in 0..words {
                         let target = if w + 1 == words { last_mask } else { u64::MAX };
-                        let mut unc = (!missing_masks[xm + w]) & target;
-                        while unc != 0 {
+                        let unc = (!missing_masks[xm + w]) & target;
+                        if unc != 0 {
                             let mi = (w << 6) + unc.trailing_zeros() as usize;
-                            unc &= unc - 1;
-                            let ci = missing_buf[mi] as usize;
-                            let rlen = (row_offsets[ci + 1] - row_offsets[ci]) as usize;
-                            if rlen < partner_len {
-                                partner_len = rlen;
-                                partner_ci = ci;
-                            }
+                            partner_ci = missing_buf[mi] as usize;
+                            break;
                         }
                     }
 
                     let mut x_ready = false;
                     x_dirty.clear();
+                    let mut x_need_ge = 0u32;
+                    let mut x_need_gt = 0u32;
                     let mx0 = missing_masks[xm];
-                    let y_slice: &[u32] = if partner_ci != usize::MAX {
-                        &row_ids[row_offsets[partner_ci] as usize..row_offsets[partner_ci + 1] as usize]
+
+                    let mut narrowed_ci = partner_ci;
+                    if narrowed_ci == usize::MAX && r_min_pass != 0 {
+                        if !base_ready {
+                            base_histogram.copy_from_slice(&full_histogram);
+                            let a_i32 = a as i32;
+                            let b_i32 = b as i32;
+                            for slot in [ai, bi] {
+                                let os = owned_offsets[slot] as usize;
+                                let oe = owned_offsets[slot + 1] as usize;
+                                for &ci_u32 in &owned_cases[os..oe] {
+                                    let ci = ci_u32 as usize;
+                                    let off = ci * 3;
+                                    let id1 = top3_id[off + 1];
+                                    let new_q = if id1 != -1 {
+                                        if id1 != a_i32 && id1 != b_i32 {
+                                            top3_q[off + 1]
+                                        } else {
+                                            let id2 = top3_id[off + 2];
+                                            if id2 != -1 && id2 != a_i32 && id2 != b_i32 {
+                                                top3_q[off + 2]
+                                            } else {
+                                                0
+                                            }
+                                        }
+                                    } else {
+                                        0
+                                    };
+                                    let old_q = full_quality[ci];
+                                    if new_q != old_q {
+                                        let w = weights[ci];
+                                        base_histogram[old_q as usize] -= w;
+                                        base_histogram[new_q as usize] += w;
+                                        base_quality[ci] = new_q;
+                                        base_dirty.push(ci);
+                                    }
+                                }
+                            }
+                            base_ready = true;
+                        }
+                        x_histogram.copy_from_slice(&base_histogram);
+                        let xs = cand_offsets[x] as usize;
+                        let xe = cand_offsets[x + 1] as usize;
+                        for &(ci_u32, q) in &cand_entries[xs..xe] {
+                            let ci = ci_u32 as usize;
+                            let old = base_quality[ci];
+                            if q > old {
+                                let w = weights[ci];
+                                x_histogram[old as usize] -= w;
+                                x_histogram[q as usize] += w;
+                                x_dirty.push((ci, old));
+                                base_quality[ci] = q;
+                            }
+                        }
+                        x_ready = true;
+                        x_need_ge = x_histogram[..r_min_pass].iter().sum();
+                        x_need_gt = x_histogram[r_min_pass]
+                            .saturating_sub(pass_histogram[r_min_pass]);
+                        if x_need_ge > 0 {
+                            let mut best_len = usize::MAX;
+                            let r_min_u32 = r_min_pass as u32;
+                            for &ci in &base_dirty {
+                                if base_quality[ci] < r_min_u32 {
+                                    let rlen = (row_offsets[ci + 1] - row_offsets[ci]) as usize;
+                                    if rlen < best_len {
+                                        best_len = rlen;
+                                        narrowed_ci = ci;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let y_slice: &[u32] = if narrowed_ci != usize::MAX {
+                        &row_ids[row_offsets[narrowed_ci] as usize..row_offsets[narrowed_ci + 1] as usize]
                     } else {
                         &candidates_buf
                     };
@@ -538,25 +692,27 @@ pub fn refine_minimum_cover_quality_csr(
                             continue;
                         }
 
-                        let ym = y * words;
-                        if words == 1 {
-                            if (mx0 | missing_masks[ym]) != last_mask {
-                                continue;
-                            }
-                        } else {
-                            if (mx0 | missing_masks[ym]) != u64::MAX {
-                                continue;
-                            }
-                            let mut covers_missing = true;
-                            for w in 1..words {
-                                let target = if w + 1 == words { last_mask } else { u64::MAX };
-                                if (missing_masks[xm + w] | missing_masks[ym + w]) != target {
-                                    covers_missing = false;
-                                    break;
+                        if partner_ci != usize::MAX {
+                            let ym = y * words;
+                            if words == 1 {
+                                if (mx0 | missing_masks[ym]) != last_mask {
+                                    continue;
                                 }
-                            }
-                            if !covers_missing {
-                                continue;
+                            } else {
+                                if (mx0 | missing_masks[ym]) != u64::MAX {
+                                    continue;
+                                }
+                                let mut covers_missing = true;
+                                for w in 1..words {
+                                    let target = if w + 1 == words { last_mask } else { u64::MAX };
+                                    if (missing_masks[xm + w] | missing_masks[ym + w]) != target {
+                                        covers_missing = false;
+                                        break;
+                                    }
+                                }
+                                if !covers_missing {
+                                    continue;
+                                }
                             }
                         }
 
@@ -603,9 +759,8 @@ pub fn refine_minimum_cover_quality_csr(
                             x_dirty.clear();
                             let xs = cand_offsets[x] as usize;
                             let xe = cand_offsets[x + 1] as usize;
-                            for p in xs..xe {
-                                let ci = cand_cases[p] as usize;
-                                let q = cand_ranks[p];
+                            for &(ci_u32, q) in &cand_entries[xs..xe] {
+                                let ci = ci_u32 as usize;
                                 let old = base_quality[ci];
                                 if q > old {
                                     let w = weights[ci];
@@ -616,14 +771,24 @@ pub fn refine_minimum_cover_quality_csr(
                                 }
                             }
                             x_ready = true;
+                            if r_min_pass != 0 {
+                                x_need_ge = x_histogram[..r_min_pass].iter().sum();
+                                x_need_gt = x_histogram[r_min_pass]
+                                    .saturating_sub(pass_histogram[r_min_pass]);
+                            }
+                        }
+
+                        if r_min_pass != 0
+                            && (y_w_ge_rmin[y] < x_need_ge || y_w_gt_rmin[y] < x_need_gt)
+                        {
+                            continue;
                         }
 
                         histogram.copy_from_slice(&x_histogram);
                         let ys = cand_offsets[y] as usize;
                         let ye = cand_offsets[y + 1] as usize;
-                        for p in ys..ye {
-                            let ci = cand_cases[p] as usize;
-                            let q = cand_ranks[p];
+                        for &(ci_u32, q) in &cand_entries[ys..ye] {
+                            let ci = ci_u32 as usize;
                             let old = base_quality[ci];
                             if q > old {
                                 let w = weights[ci];
@@ -659,6 +824,27 @@ pub fn refine_minimum_cover_quality_csr(
                             pass_selected.push(lo);
                             pass_selected.push(hi);
                             pass_selected.sort_unstable();
+                            let new_r_min = find_min_nonzero_rank(&pass_histogram);
+                            if new_r_min != r_min_pass {
+                                r_min_pass = new_r_min;
+                                if r_min_pass != 0 && r_min_pass != cached_r_min {
+                                    recompute_rank_weights(
+                                        solution_count,
+                                        &cand_offsets,
+                                        &cand_entries,
+                                        &weights,
+                                        r_min_pass as u32,
+                                        &mut y_w_ge_rmin,
+                                        &mut y_w_gt_rmin,
+                                    );
+                                    cached_r_min = r_min_pass;
+                                }
+                            }
+                            if r_min_pass != 0 {
+                                x_need_ge = x_histogram[..r_min_pass].iter().sum();
+                                x_need_gt = x_histogram[r_min_pass]
+                                    .saturating_sub(pass_histogram[r_min_pass]);
+                            }
                         }
                     }
 

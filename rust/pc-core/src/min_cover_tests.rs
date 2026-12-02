@@ -988,3 +988,180 @@ fn adaptive_histogram_matches_naive_full_exact_search_on_random_matrices() {
         "expected broad randomized coverage, got {checked}"
     );
 }
+
+#[test]
+fn primary_dominators_budget_fallback_and_equivalence() {
+    // 1) Synthetic dense 1-row matrix (1,536 candidates, single quality level):
+    // skips precomputation (need_levels == 1) and handles zero-budget without allocation spike.
+    let single_row = vec![(0..1536u32).map(|id| (id, 1u32)).collect::<Vec<_>>()];
+    let res = exact_quality_cover_at_count_bounded(&single_row, 1536, 1, &[1535], None).unwrap();
+    assert_eq!(
+        res,
+        BoundedQualityResult::Exact(MinimumCoverResult {
+            selected: vec![0],
+            quality: vec![1],
+            searched_states: 2,
+        })
+    );
+    let zero_budget =
+        exact_quality_cover_at_count_bounded(&single_row, 1536, 1, &[1535], Some(0)).unwrap();
+    assert_eq!(
+        zero_budget,
+        BoundedQualityResult::BudgetExceeded(MinimumCoverResult {
+            selected: vec![1535],
+            quality: vec![1],
+            searched_states: 0,
+        })
+    );
+
+    // 2) Multi-level dense 1-row matrix exceeding PRIMARY_DOMINATOR_PAIR_BUDGET:
+    // 400 identical-coverage candidates -> 400 * 399 = 159,600 > 131,072 pairs => returns None
+    // and falls back to on-demand scanning while preserving exact quality optimality.
+    let multi_dense = vec![(0..400u32)
+        .map(|id| (id, 1 + (id % 3)))
+        .collect::<Vec<_>>()];
+    let (cov, pop, pivots) = full_primary_coverage(&multi_dense, 400);
+    assert!(
+        try_compute_primary_dominators(&multi_dense, &cov, &pop, &pivots).is_none(),
+        "dense matrix above pair budget must fall back to on-demand scan"
+    );
+    let multi_res =
+        exact_quality_cover_at_count_bounded(&multi_dense, 400, 1, &[399], None).unwrap();
+    assert_eq!(
+        multi_res,
+        BoundedQualityResult::Exact(MinimumCoverResult {
+            selected: vec![2],
+            quality: vec![3],
+            searched_states: 6,
+        })
+    );
+
+    // 3) Cached vs on-demand equivalence on multi-level matrices within budget.
+    let mut rng = 0x9e37_79b9u32;
+    let mut next = || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        rng
+    };
+    for sample in 0..40 {
+        let sol_count = 6 + (next() % 10) as usize;
+        let row_count = 4 + (next() % 8) as usize;
+        let mut raw = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
+            let mut row = Vec::new();
+            for id in 0..sol_count as u32 {
+                if next() % 3 != 0 {
+                    row.push((id, 1 + (next() % 4)));
+                }
+            }
+            if row.is_empty() {
+                row.push((next() % sol_count as u32, 1));
+            }
+            raw.push(row);
+        }
+        let normalized = normalize_quality_cases(&raw, sol_count).unwrap();
+        let weighted = compress_weighted_rows(&normalized);
+        let mut levels: Vec<u32> = weighted
+            .iter()
+            .flat_map(|(r, _)| r.iter().map(|&(_, q)| q))
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+        if levels.len() > 1 {
+            levels.remove(0);
+        }
+        let threshold_data: Vec<QualityThresholdData> = levels
+            .iter()
+            .map(|&t| QualityThresholdData::build_weighted(&weighted, sol_count, t))
+            .collect();
+        let (cov, pop, pivots) = full_primary_coverage(&normalized, sol_count);
+        let doms = try_compute_primary_dominators(&normalized, &cov, &pop, &pivots)
+            .expect("small matrix must stay within dominator pair budget");
+        for through in 0..threshold_data.len() {
+            for stable_tie in [false, true] {
+                let cached = threshold_static_active_candidates(
+                    &normalized,
+                    None,
+                    &pop,
+                    None,
+                    Some(&doms),
+                    &threshold_data,
+                    through,
+                    stable_tie,
+                );
+                let on_demand = threshold_static_active_candidates(
+                    &normalized,
+                    Some(&cov),
+                    &pop,
+                    Some(&pivots),
+                    None,
+                    &threshold_data,
+                    through,
+                    stable_tie,
+                );
+                assert_eq!(
+                    cached, on_demand,
+                    "sample={sample} through={through} stable_tie={stable_tie}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quality_histogram_state_uses_per_class_stack_capacity() {
+    // 200 distinct degree-2 row classes with max_depth=150:
+    // per-class stack capacity is 200 * (2 + 1) = 600 instead of 200 * 151 = 30,200.
+    let cases: Vec<Vec<(u32, u32)>> = (0..200u32)
+        .map(|i| vec![(2 * i, 1 + (i % 5)), (2 * i + 1, 2 + (i % 7))])
+        .collect();
+    let mut state = QualityHistogramState::build_with_depth(&cases, 400, &[], 150);
+    assert_eq!(state.active_stack.len(), 200 * 3);
+
+    // Push both candidates of several classes (hitting full per-class capacity deg=2) and pop back.
+    let mut chosen = Vec::new();
+    for sol in [0u32, 1, 2, 3, 198, 199] {
+        state.push(sol);
+        chosen.push(sol);
+        assert_eq!(state.quality_vector(), quality_vector(&cases, &chosen, 400));
+    }
+    while let Some(sol) = chosen.pop() {
+        state.pop(sol);
+        assert_eq!(state.quality_vector(), quality_vector(&cases, &chosen, 400));
+    }
+
+    // Integrated histogram switch with class_deg < best_count (deg=2 vs best_count=5) and >= 64 covers.
+    let mut sparse_cases = Vec::new();
+    for g in 0..4u32 {
+        sparse_cases.push(vec![(2 * g, 1 + g), (2 * g + 1, 5 + g)]);
+    }
+    sparse_cases.push(vec![(8, 1), (9, 2), (10, 3), (11, 4)]);
+    let seed = vec![0, 2, 4, 6, 8];
+    let adaptive = exact_quality_cover_at_count_integrated_bounded_with_histogram_switch(
+        &sparse_cases,
+        12,
+        5,
+        &seed,
+        None,
+        1,
+        false,
+    )
+    .unwrap();
+    let naive = exact_quality_cover_at_count_integrated_bounded_with_histogram_switch(
+        &sparse_cases,
+        12,
+        5,
+        &seed,
+        None,
+        u64::MAX,
+        false,
+    )
+    .unwrap();
+    assert_eq!(adaptive, naive);
+    match adaptive {
+        BoundedQualityResult::Exact(result) => {
+            assert_eq!(result.selected, vec![1, 3, 5, 7, 11]);
+            assert_eq!(result.quality, vec![4, 5, 6, 7, 8]);
+        }
+        BoundedQualityResult::BudgetExceeded(_) => unreachable!(),
+    }
+}

@@ -355,6 +355,134 @@ export function parseSaveExpressionSpec(value){
   return{raw,expression,alias,label:alias||expression};
 }
 
+function compileMatchCodeChecks(value){
+  const counts=new Uint8Array(7);
+  for(let i=0;i<value.length;i++){
+    const oi=ORDER_INDEX[value[i]];
+    if(oi===undefined)return null;
+    if(++counts[oi]>7)return false;
+  }
+  const reqs=[];
+  for(let oi=0;oi<7;oi++){
+    if(counts[oi]>0)reqs.push([oi*3,counts[oi]]);
+  }
+  if(reqs.length===0)return()=>true;
+  if(reqs.length===1){const[s0,m0]=reqs[0];return code=>((code>>>s0)&7)>=m0}
+  if(reqs.length===2){const[s0,m0]=reqs[0],[s1,m1]=reqs[1];return code=>((code>>>s0)&7)>=m0&&((code>>>s1)&7)>=m1}
+  return code=>{
+    for(let i=0;i<reqs.length;i++)if(((code>>>reqs[i][0])&7)<reqs[i][1])return false;
+    return true;
+  };
+}
+
+function compileNumericScalarAst(node){
+  if(node.kind==='regex')return null;
+  if(node.kind==='match'){
+    const fn=compileMatchCodeChecks(node.value);
+    return fn===false?()=>false:fn;
+  }
+  const terms=[];
+  for(const term of node.terms){
+    const run=compileNumericScalarAst(term.expression);
+    if(!run)return null;
+    terms.push({run,complement:term.complement,absenceTest:term.absenceTest,connector:term.connector});
+  }
+  if(terms.length===1){
+    const t=terms[0];
+    const flip=t.complement!==t.absenceTest;
+    return flip?code=>!t.run(code):t.run;
+  }
+  return code=>{
+    let current=false,disjunction=false;
+    for(let i=0;i<terms.length;i++){
+      const term=terms[i];
+      let matched=term.run(code);
+      if(term.complement)matched=!matched;
+      if(term.absenceTest)matched=!matched;
+      if(term.connector==='and')current=current&&matched;
+      else if(term.connector==='or'){disjunction=disjunction||current;current=matched}
+      else current=matched;
+    }
+    return disjunction||current;
+  };
+}
+
+// Fast uncached numeric multiplicity filter for compact minimals hot paths.
+// Falls back to the cached string/regex filter when regex or count>7 strings occur.
+export function compileMinimalsFastSaveFilter(expr){
+  const raw=String(expr??'').trim();
+  if(!raw||raw.toUpperCase()==='ALL')return null;
+  const{expression}=parseSaveExpressionSpec(raw);
+  const ast=compileSaveOutcomeAst(expression);
+  const fastNum=compileNumericScalarAst(ast);
+  const fallback=compileMinimalsSaveFilter(raw);
+  if(!fastNum)return fallback;
+  return code=>typeof code==='number'?fastNum(code):fallback(code);
+}
+
+// Queue-level boolean evaluator over a queue's outcome codes array. Uses a
+// 31-bit mask with zero Set allocations when outcomes.length <= 31 and avoids
+// string conversion on non-regex atoms while keeping lazy regex error timing.
+export function compileSaveOutcomeCodePredicate(expr){
+  const{expression}=parseSaveExpressionSpec(expr);
+  const ast=compileSaveOutcomeAst(expression);
+  const compile=node=>{
+    if(node.kind==='regex'){
+      return(codes,toString)=>{
+        const re=node.regex??=new RegExp(node.value);
+        let mask=0;
+        for(let i=0;i<codes.length;i++)if(re.test(toString(codes[i])))mask|=1<<i;
+        return mask;
+      };
+    }
+    if(node.kind==='match'){
+      const numCheck=compileMatchCodeChecks(node.value);
+      const want=node.value;
+      return(codes,toString)=>{
+        let mask=0;
+        for(let i=0;i<codes.length;i++){
+          const c=codes[i];
+          const hit=typeof c==='number'
+            ?(numCheck===false?false:numCheck?numCheck(c):containsSubsequence(toString(c),want))
+            :containsSubsequence(c,want);
+          if(hit)mask|=1<<i;
+        }
+        return mask;
+      };
+    }
+    const terms=node.terms.map(term=>({
+      run:compile(term.expression),
+      complement:term.complement,
+      absenceTest:term.absenceTest,
+      connector:term.connector,
+    }));
+    return(codes,toString,universe)=>{
+      let current=0;
+      for(let i=0;i<terms.length;i++){
+        const term=terms[i];
+        let matched=term.run(codes,toString,universe);
+        if(term.complement)matched=universe&~matched;
+        if(term.absenceTest)matched=matched?0:universe;
+        if(term.connector==='and')current=current&&matched?current|matched:0;
+        else if(term.connector==='or')current|=matched;
+        else current=matched;
+      }
+      return current;
+    };
+  };
+  const runMask=compile(ast);
+  return(codes,toString)=>{
+    const n=codes.length;
+    if(n<=31){
+      const universe=n===31?0x7fffffff:(1<<n)-1;
+      return runMask(codes,toString,universe)!==0;
+    }
+    const set=new Set();
+    for(let i=0;i<n;i++)set.add(toString(codes[i]));
+    return evaluateSaveOutcomeAst(set,ast).size>0;
+  };
+}
+
 export function compileSaveOutcomeExpression(expr){
   const{expression}=parseSaveExpressionSpec(expr);
   const ast=compileSaveOutcomeAst(expression);

@@ -9,7 +9,7 @@ struct MultisetState {
 }
 
 pub(crate) struct ProbabilityGeometry {
-    dag: std::sync::Arc<FlatDag>,
+    dag: std::sync::Arc<ExistDag>,
     roots: Vec<u32>,
 }
 pub(crate) type ProbabilityKey = (u64, Vec<u32>);
@@ -130,7 +130,7 @@ impl PcSolver {
         // built between parent edges.
         let mut cursor = 0usize;
         let mut cur_remaining = 0u8;
-        let mut layer_cache: FastMap<(u64, Piece), PlacementSet> = FastMap::default();
+        let mut layer_cache: FastMap<u64, PlacementSet> = FastMap::default();
         let full = full_board(self.height);
         let total_cells = self.height as u32 * 10;
 
@@ -153,30 +153,32 @@ impl PcSolver {
                         if let Some(pl) = opt_pl
                             && pl.board == full
                         {
-                            edges.push(DagEdge {
-                                raw_board: pl.raw_board,
-                                next: TERMINAL_NODE,
+                            edges.push(DagEdge::new(
+                                TERMINAL_NODE,
                                 piece,
-                                orientation: pl.orientation,
-                                x: pl.x,
-                                y: pl.y,
-                                saved: 7,
-                            });
+                                pl.orientation,
+                                pl.x,
+                                pl.y,
+                                7,
+                                pl.raw_board,
+                                self.height,
+                            ));
                         }
                         continue;
                     }
                     let set = self.placement_set(st.board, piece);
                     for &pl in set.placements.iter() {
                         if pl.board == full {
-                            edges.push(DagEdge {
-                                raw_board: pl.raw_board,
-                                next: TERMINAL_NODE,
+                            edges.push(DagEdge::new(
+                                TERMINAL_NODE,
                                 piece,
-                                orientation: pl.orientation,
-                                x: pl.x,
-                                y: pl.y,
-                                saved: 7,
-                            });
+                                pl.orientation,
+                                pl.x,
+                                pl.y,
+                                7,
+                                pl.raw_board,
+                                self.height,
+                            ));
                         }
                     }
                     continue;
@@ -191,7 +193,11 @@ impl PcSolver {
                 } else {
                     None
                 };
-                let set = self.placement_set_with_layer(st.board, piece, &mut layer_cache);
+                let set = if remaining == 2 {
+                    self.placement_set_layer_only(st.board, piece, &mut layer_cache)
+                } else {
+                    self.placement_set_with_layer(st.board, piece, &mut layer_cache)
+                };
                 let expected_cells = (remaining - 1) as u32 * 4;
                 for &pl in set.placements.iter() {
                     if pl.board == full {
@@ -201,12 +207,15 @@ impl PcSolver {
                     if remaining_cells != expected_cells {
                         continue;
                     }
-                    if let Some(lp) = last_piece
-                        && !piece_fits_last_4(pl.board, lp, self.height)
-                    {
+                    if let Some(lp) = last_piece {
+                        if !piece_fits_last_4(pl.board, lp, self.height)
+                            || self.stage9_can_finish_exact(pl.board, lp) == Some(false)
+                        {
+                            continue;
+                        }
+                    } else if remaining == 3 && !self.stage8_allows_counts(pl.board, next_counts) {
                         continue;
-                    } else if last_piece.is_none()
-                        && !self.prune
+                    } else if !self.prune
                         && self.height > 4
                         && column_run_reject(pl.board, self.height)
                     {
@@ -221,15 +230,16 @@ impl PcSolver {
                         &mut states,
                         &mut nodes,
                     );
-                    edges.push(DagEdge {
-                        raw_board: pl.raw_board,
-                        next: child,
+                    edges.push(DagEdge::new(
+                        child,
                         piece,
-                        orientation: pl.orientation,
-                        x: pl.x,
-                        y: pl.y,
-                        saved: 7,
-                    });
+                        pl.orientation,
+                        pl.x,
+                        pl.y,
+                        7,
+                        pl.raw_board,
+                        self.height,
+                    ));
                 }
             }
             nodes[cursor] = FlatDagNode {
@@ -251,6 +261,387 @@ impl PcSolver {
         let root_counts = root_ids
             .iter()
             .map(|&root| states[root as usize].remaining_counts)
+            .collect();
+        (dag, root_ids, root_counts)
+    }
+
+    fn ensure_exist_state(
+        st: MultisetState,
+        state_ids: &mut FastMap<MultisetState, u32>,
+        states: &mut Vec<MultisetState>,
+        nodes: &mut Vec<FlatDagNode>,
+    ) -> u32 {
+        if let Some(&id) = state_ids.get(&st) {
+            return id;
+        }
+        let id = EXIST_STATIC_NODE_COUNT + states.len() as u32;
+        state_ids.insert(st, id);
+        states.push(st);
+        nodes.push(FlatDagNode::default());
+        id
+    }
+
+    // Compact existence-only order DAG for Chance and Saves. Uses 8-byte
+    // deduplicated edges and resolves Stage 8 directly via LGB2 pair masks into
+    // 77 static terminal nodes, eliminating Stage-8/9 expansion and BFS.
+    fn build_existence_dag(
+        &mut self,
+        start_board: u64,
+        roots: &FastSet<u32>,
+    ) -> (ExistDag, Vec<u32>, Vec<u32>) {
+        let mut state_ids = FastMap::default();
+        let mut states = Vec::new();
+        let (mut nodes, mut edges) = ExistDag::init_static_nodes();
+        let mut root_ids = Vec::with_capacity(roots.len());
+        for &remaining_counts in roots {
+            root_ids.push(Self::ensure_exist_state(
+                MultisetState {
+                    board: start_board,
+                    remaining_counts,
+                },
+                &mut state_ids,
+                &mut states,
+                &mut nodes,
+            ));
+        }
+
+        let mut cursor = 0usize;
+        let mut cur_remaining = 0u8;
+        let mut layer_cache: FastMap<u64, PlacementSet> = FastMap::default();
+        let mut stage7_pair_cache: FastMap<u64, [u8; 7]> = FastMap::default();
+        let can_cache_stage7 = self.height == 4 && self.stage8_oracle_entries() > 0;
+        let full = full_board(self.height);
+        let total_cells = self.height as u32 * 10;
+
+        while cursor < states.len() {
+            let node_id = EXIST_STATIC_NODE_COUNT as usize + cursor;
+            let st = states[cursor];
+            self.nodes += 1;
+            let remaining = Self::multiset_total(st.remaining_counts);
+            if remaining != cur_remaining {
+                layer_cache.clear();
+                if cur_remaining == 3 {
+                    stage7_pair_cache.clear();
+                }
+                cur_remaining = remaining;
+            }
+            let edge_start = edges.len();
+
+            if remaining == 1 {
+                let p_idx = (st.remaining_counts.trailing_zeros() >> 2) as usize;
+                let piece = Piece::ALL[p_idx];
+                let ok = if let Some(can) = self.stage9_can_finish_exact(st.board, piece) {
+                    can
+                } else if let Some(opt_pl) = self.finish_placement_direct(st.board, piece) {
+                    opt_pl.is_some_and(|pl| pl.board == full)
+                } else {
+                    let set = self.placement_set(st.board, piece);
+                    set.placements.iter().any(|pl| pl.board == full)
+                };
+                if ok {
+                    edges.push(ExistEdge {
+                        next: TERMINAL_NODE,
+                        piece,
+                    });
+                }
+            } else if remaining == 2
+                && let Some(&masks) = self.stage8_pair_masks_exact(st.board)
+            {
+                let a = (st.remaining_counts.trailing_zeros() >> 2) as usize;
+                let rest = st.remaining_counts - (1u32 << (a * 4));
+                let b = (rest.trailing_zeros() >> 2) as usize;
+                if (masks[a] & (1u8 << b)) != 0 {
+                    edges.push(ExistEdge {
+                        next: exist_leaf_single(b),
+                        piece: Piece::ALL[a],
+                    });
+                }
+                if a != b && (masks[b] & (1u8 << a)) != 0 {
+                    edges.push(ExistEdge {
+                        next: exist_leaf_single(a),
+                        piece: Piece::ALL[b],
+                    });
+                }
+            } else if remaining == 2 {
+                // Direct Stage-8 resolution when no LGB2 pair mask applies (5..=6L
+                // or no legal pack): test final-piece finish inline without
+                // creating Stage-9 DAG nodes or polluting the persistent cache.
+                for piece in Piece::ALL {
+                    if Self::multiset_count(st.remaining_counts, piece) == 0 {
+                        continue;
+                    }
+                    let next_counts = Self::multiset_dec(st.remaining_counts, piece);
+                    let lp_idx = (next_counts.trailing_zeros() >> 2) as usize;
+                    let lp = Piece::ALL[lp_idx];
+                    let set = self.placement_set_layer_only(st.board, piece, &mut layer_cache);
+                    for &pl in set.placements.iter() {
+                        if pl.board == full || total_cells - pl.board.count_ones() != 4 {
+                            continue;
+                        }
+                        if !piece_fits_last_4(pl.board, lp, self.height) {
+                            continue;
+                        }
+                        if let Some(can) = self.stage9_can_finish_exact(pl.board, lp) {
+                            if can {
+                                edges.push(ExistEdge {
+                                    next: exist_leaf_single(lp_idx),
+                                    piece,
+                                });
+                                break;
+                            }
+                            continue;
+                        }
+                        if self
+                            .finish_placement_direct(pl.board, lp)
+                            .flatten()
+                            .is_some_and(|f| f.board == full)
+                        {
+                            edges.push(ExistEdge {
+                                next: exist_leaf_single(lp_idx),
+                                piece,
+                            });
+                            break;
+                        }
+                    }
+                }
+            } else if remaining == 3 {
+                for piece in Piece::ALL {
+                    if Self::multiset_count(st.remaining_counts, piece) == 0 {
+                        continue;
+                    }
+                    let next_counts = Self::multiset_dec(st.remaining_counts, piece);
+                    let a = (next_counts.trailing_zeros() >> 2) as usize;
+                    let rest = next_counts - (1u32 << (a * 4));
+                    let b = (rest.trailing_zeros() >> 2) as usize;
+
+                    if can_cache_stage7 {
+                        let key = Self::cache_key(st.board, piece);
+                        let union_masks = if let Some(&cached) = stage7_pair_cache.get(&key) {
+                            cached
+                        } else {
+                            let set =
+                                self.placement_set_with_layer(st.board, piece, &mut layer_cache);
+                            let mut u = [0u8; 7];
+                            let mut all_resolved = true;
+                            for &pl in set.placements.iter() {
+                                if pl.board == full || total_cells - pl.board.count_ones() != 8 {
+                                    continue;
+                                }
+                                if let Some(masks) = self.stage8_pair_masks_exact(pl.board) {
+                                    for k in 0..7 {
+                                        u[k] |= masks[k];
+                                    }
+                                } else {
+                                    all_resolved = false;
+                                    break;
+                                }
+                            }
+                            if all_resolved {
+                                stage7_pair_cache.insert(key, u);
+                                u
+                            } else {
+                                // Unresolved Stage-8 board (e.g. non-standard table): fall through below.
+                                let piece_edge_start = edges.len();
+                                let mut allow_ab = false;
+                                let mut allow_ba = false;
+                                for &pl in set.placements.iter() {
+                                    if pl.board == full || total_cells - pl.board.count_ones() != 8
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(masks) = self.stage8_pair_masks_exact(pl.board) {
+                                        allow_ab |= (masks[a] & (1u8 << b)) != 0;
+                                        if a != b {
+                                            allow_ba |= (masks[b] & (1u8 << a)) != 0;
+                                        }
+                                        if allow_ab && (a == b || allow_ba) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let child = Self::ensure_exist_state(
+                                        MultisetState {
+                                            board: pl.board,
+                                            remaining_counts: next_counts,
+                                        },
+                                        &mut state_ids,
+                                        &mut states,
+                                        &mut nodes,
+                                    );
+                                    if !edges[piece_edge_start..].iter().any(|e| e.next == child) {
+                                        edges.push(ExistEdge { next: child, piece });
+                                    }
+                                }
+                                if allow_ab && (a == b || allow_ba) {
+                                    edges.truncate(piece_edge_start);
+                                    let target = if a == b {
+                                        exist_leaf_pair_ordered(a, a)
+                                    } else {
+                                        exist_leaf_pair_both(a, b)
+                                    };
+                                    edges.push(ExistEdge {
+                                        next: target,
+                                        piece,
+                                    });
+                                } else if allow_ab {
+                                    edges.push(ExistEdge {
+                                        next: exist_leaf_pair_ordered(a, b),
+                                        piece,
+                                    });
+                                } else if allow_ba {
+                                    edges.push(ExistEdge {
+                                        next: exist_leaf_pair_ordered(b, a),
+                                        piece,
+                                    });
+                                }
+                                continue;
+                            }
+                        };
+                        let allow_ab = (union_masks[a] & (1u8 << b)) != 0;
+                        let allow_ba = a != b && (union_masks[b] & (1u8 << a)) != 0;
+                        if allow_ab && (a == b || allow_ba) {
+                            let target = if a == b {
+                                exist_leaf_pair_ordered(a, a)
+                            } else {
+                                exist_leaf_pair_both(a, b)
+                            };
+                            edges.push(ExistEdge {
+                                next: target,
+                                piece,
+                            });
+                        } else if allow_ab {
+                            edges.push(ExistEdge {
+                                next: exist_leaf_pair_ordered(a, b),
+                                piece,
+                            });
+                        } else if allow_ba {
+                            edges.push(ExistEdge {
+                                next: exist_leaf_pair_ordered(b, a),
+                                piece,
+                            });
+                        }
+                        continue;
+                    }
+
+                    let set = self.placement_set_with_layer(st.board, piece, &mut layer_cache);
+                    let piece_edge_start = edges.len();
+                    let mut allow_ab = false;
+                    let mut allow_ba = false;
+                    for &pl in set.placements.iter() {
+                        if pl.board == full || total_cells - pl.board.count_ones() != 8 {
+                            continue;
+                        }
+                        if let Some(masks) = self.stage8_pair_masks_exact(pl.board) {
+                            allow_ab |= (masks[a] & (1u8 << b)) != 0;
+                            if a != b {
+                                allow_ba |= (masks[b] & (1u8 << a)) != 0;
+                            }
+                            if allow_ab && (a == b || allow_ba) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if !self.prune
+                            && self.height > 4
+                            && column_run_reject(pl.board, self.height)
+                        {
+                            continue;
+                        }
+                        let child = Self::ensure_exist_state(
+                            MultisetState {
+                                board: pl.board,
+                                remaining_counts: next_counts,
+                            },
+                            &mut state_ids,
+                            &mut states,
+                            &mut nodes,
+                        );
+                        if !edges[piece_edge_start..].iter().any(|e| e.next == child) {
+                            edges.push(ExistEdge { next: child, piece });
+                        }
+                    }
+                    if allow_ab && (a == b || allow_ba) {
+                        edges.truncate(piece_edge_start);
+                        let target = if a == b {
+                            exist_leaf_pair_ordered(a, a)
+                        } else {
+                            exist_leaf_pair_both(a, b)
+                        };
+                        edges.push(ExistEdge {
+                            next: target,
+                            piece,
+                        });
+                    } else if allow_ab {
+                        edges.push(ExistEdge {
+                            next: exist_leaf_pair_ordered(a, b),
+                            piece,
+                        });
+                    } else if allow_ba {
+                        edges.push(ExistEdge {
+                            next: exist_leaf_pair_ordered(b, a),
+                            piece,
+                        });
+                    }
+                }
+            } else {
+                let expected_cells = (remaining - 1) as u32 * 4;
+                for piece in Piece::ALL {
+                    if Self::multiset_count(st.remaining_counts, piece) == 0 {
+                        continue;
+                    }
+                    let next_counts = Self::multiset_dec(st.remaining_counts, piece);
+                    let set = self.placement_set_with_layer(st.board, piece, &mut layer_cache);
+                    let piece_edge_start = edges.len();
+                    for &pl in set.placements.iter() {
+                        if pl.board == full {
+                            continue;
+                        }
+                        if total_cells - pl.board.count_ones() != expected_cells {
+                            continue;
+                        }
+                        if !self.prune
+                            && self.height > 4
+                            && column_run_reject(pl.board, self.height)
+                        {
+                            continue;
+                        }
+                        let child = Self::ensure_exist_state(
+                            MultisetState {
+                                board: pl.board,
+                                remaining_counts: next_counts,
+                            },
+                            &mut state_ids,
+                            &mut states,
+                            &mut nodes,
+                        );
+                        if !edges[piece_edge_start..].iter().any(|e| e.next == child) {
+                            edges.push(ExistEdge { next: child, piece });
+                        }
+                    }
+                }
+            }
+
+            nodes[node_id] = FlatDagNode {
+                edge_start: edge_start as u32,
+                edge_len: (edges.len() - edge_start) as u32,
+            };
+            cursor += 1;
+        }
+
+        let mut productive = vec![0u8; nodes.len()];
+        productive[..EXIST_STATIC_NODE_COUNT as usize].fill(2);
+        let mut dag = ExistDag {
+            productive,
+            nodes,
+            edges,
+        };
+        for &root in &root_ids {
+            exist_dag_productive(&mut dag, root);
+        }
+        root_ids.retain(|&root| dag.productive[root as usize] == 2);
+        let root_counts = root_ids
+            .iter()
+            .map(|&root| states[(root - EXIST_STATIC_NODE_COUNT) as usize].remaining_counts)
             .collect();
         (dag, root_ids, root_counts)
     }
@@ -302,9 +693,9 @@ impl PcSolver {
                 let hit = &self.probability_dags[&key];
                 (std::sync::Arc::clone(&hit.dag), hit.roots.clone())
             } else {
-                let (dag, root_ids, _) = self.build_multiset_dag(start_board, &roots);
+                let (dag, root_ids, _) = self.build_existence_dag(start_board, &roots);
                 let bytes = dag.nodes.len() * std::mem::size_of::<FlatDagNode>()
-                    + dag.edges.len() * std::mem::size_of::<DagEdge>()
+                    + dag.edges.len() * std::mem::size_of::<ExistEdge>()
                     + dag.productive.len()
                     + (root_ids.len() + key.1.len()) * 4
                     + 128;
@@ -331,11 +722,12 @@ impl PcSolver {
         let Some(queue_trie) = QueueTrie::new(qbits, qlens) else {
             return false;
         };
-        self.probability_paths = crate::order_language::OrderLanguage::path_count(&dag, &root_ids);
+        self.probability_paths =
+            crate::order_language::OrderLanguage::path_count_exist(&dag, &root_ids);
         let use_compressed = self.probability_engine == 1
             || (self.probability_engine == 0 && self.probability_paths >= 100_000);
         let compressed = if use_compressed {
-            crate::order_language::OrderLanguage::build(
+            crate::order_language::OrderLanguage::build_exist(
                 &dag,
                 &root_ids,
                 self.probability_node_budget,
@@ -354,7 +746,7 @@ impl PcSolver {
             // Exact legacy fallback after either additional representation budget.
             let mut orders = FastSet::default();
             for root in root_ids {
-                collect_flat_dag_orders(&dag, root, 0, 0, &mut orders);
+                collect_exist_dag_orders(&dag, root, 0, 0, &mut orders);
             }
             let mut scratch = QueueTrieScratch::new(queue_trie.node_count());
             let mut covered = vec![0u64; queue_trie.words];
@@ -420,12 +812,12 @@ impl PcSolver {
         if roots.is_empty() {
             return Some(Vec::new());
         }
-        let (dag, root_ids, root_counts) = self.build_multiset_dag(start_board, &roots);
+        let (dag, root_ids, root_counts) = self.build_existence_dag(start_board, &roots);
         if root_ids.is_empty() {
             return Some(Vec::new());
         }
         let trie = QueueTrie::new(qbits, qlens)?;
-        let compressed = crate::order_language::OrderLanguage::build_separate(
+        let compressed = crate::order_language::OrderLanguage::build_separate_exist(
             &dag,
             &root_ids,
             self.probability_node_budget,
@@ -449,7 +841,7 @@ impl PcSolver {
                 let scratch =
                     scratch.get_or_insert_with(|| QueueTrieScratch::new(trie.node_count()));
                 let mut orders = FastSet::default();
-                collect_flat_dag_orders(&dag, root, 0, 0, &mut orders);
+                collect_exist_dag_orders(&dag, root, 0, 0, &mut orders);
                 for order in orders {
                     let bits = trie.coverage_for_order(order, req, use_hold, scratch);
                     for (dst, src) in covered.iter_mut().zip(bits) {
@@ -578,9 +970,11 @@ impl PcSolver {
         }
         let (dag, root_ids, _) = self.build_multiset_dag(start_board, &roots);
 
-        let mut compact = FastMap::default();
-        for root in root_ids {
-            let reconstruction = collect_flat_dag_paths(
+        let mut compact: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
+        let root_path_counts =
+            crate::order_language::OrderLanguage::path_counts_for_roots(&dag, &root_ids);
+        for (root, path_count) in root_ids.into_iter().zip(root_path_counts) {
+            let reconstruction = collect_flat_dag_paths_with_memo(
                 self.height,
                 &dag,
                 root,
@@ -590,6 +984,7 @@ impl PcSolver {
                     compact: CompactSolution::default(),
                     order_bits: 0,
                 },
+                path_count >= 100_000,
                 &mut compact,
             );
             self.reconstruction_visits += reconstruction.visits;
@@ -602,19 +997,32 @@ impl PcSolver {
         let queue_trie = QueueTrie::new(qbits, qlens)?;
         let mut queue_scratch = QueueTrieScratch::new(queue_trie.node_count());
 
-        // Project all unique playable orders via a shared order-prefix trie into
-        // compact merged DFS intervals instead of per-order dense bitmaps.
+        // Deduplicate per-solution order lists and map every order to its dense
+        // ID once so the coverage accumulation loop performs zero hash lookups.
         let mut order_to_id: FastMap<u64, u32> = FastMap::default();
         let mut unique_orders: Vec<u64> = Vec::new();
-        for orders in compact.values() {
-            for &order in orders {
-                if let std::collections::hash_map::Entry::Vacant(e) = order_to_id.entry(order) {
-                    let id = unique_orders.len() as u32;
-                    e.insert(id);
-                    unique_orders.push(order);
-                }
+        let mut sol_order_ids: Vec<(CompactSolution, Vec<u32>)> = Vec::with_capacity(compact.len());
+        for (solution, mut orders) in compact {
+            if orders.len() > 1 {
+                orders.sort_unstable();
+                orders.dedup();
             }
+            let mut ids = Vec::with_capacity(orders.len());
+            for order in orders {
+                let id = match order_to_id.entry(order) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let id = unique_orders.len() as u32;
+                        e.insert(id);
+                        unique_orders.push(order);
+                        id
+                    }
+                };
+                ids.push(id);
+            }
+            sol_order_ids.push((solution, ids));
         }
+        drop(order_to_id);
 
         const NO_ORDER_CHILD: u32 = u32::MAX;
         struct OrderTrieNode {
@@ -744,14 +1152,14 @@ impl PcSolver {
         let mut diff = vec![0i32; n_dfs + 1];
         let mut dfs_counts = vec![0u32; n_dfs];
         let mut touched_dfs: Vec<u32> = Vec::new();
-        let mut out = Vec::with_capacity(compact.len());
+        let mut out = Vec::with_capacity(sol_order_ids.len());
 
-        for (solution, orders) in compact {
+        for (solution, order_ids) in sol_order_ids {
             let mut min_lo = u32::MAX;
             let mut max_hi = 0u32;
             let mut total_span = 0usize;
-            for order in &orders {
-                let (start, len) = order_intervals[order_to_id[order] as usize];
+            for &oid in &order_ids {
+                let (start, len) = order_intervals[oid as usize];
                 if len == 0 {
                     continue;
                 }
@@ -768,8 +1176,8 @@ impl PcSolver {
             let range_len = (max_hi - min_lo) as usize;
             let mut cases = if total_span <= 256 || total_span.saturating_mul(2) <= range_len {
                 touched_dfs.clear();
-                for order in &orders {
-                    let (start, len) = order_intervals[order_to_id[order] as usize];
+                for &oid in &order_ids {
+                    let (start, len) = order_intervals[oid as usize];
                     for &(lo, hi) in &interval_arena[start as usize..(start + len) as usize] {
                         for d in lo as usize..hi as usize {
                             if dfs_counts[d] == 0 {
@@ -790,8 +1198,8 @@ impl PcSolver {
                 }
                 v
             } else {
-                for order in &orders {
-                    let (start, len) = order_intervals[order_to_id[order] as usize];
+                for &oid in &order_ids {
+                    let (start, len) = order_intervals[oid as usize];
                     for &(lo, hi) in &interval_arena[start as usize..(start + len) as usize] {
                         diff[lo as usize] += 1;
                         diff[hi as usize] -= 1;
@@ -819,7 +1227,7 @@ impl PcSolver {
             out.push(PatternSolutionCoverage {
                 solution: Solution {
                     masks: solution.masks(self.height),
-                    order_count: orders.len().min(u32::MAX as usize) as u32,
+                    order_count: order_ids.len().min(u32::MAX as usize) as u32,
                 },
                 cases,
             });

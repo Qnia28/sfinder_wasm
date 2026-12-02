@@ -1,11 +1,12 @@
 import { visitCaseSolutions } from "./pc-enumeration-engine.mjs";
-import { expandPatternCasesInternal, queuesForFinder } from "./pattern.mjs";
+import { expandPatternSaveInputs, queuesForFinder } from "./pattern.mjs";
 import { decodeAndValidate } from "./pc-input.mjs";
 import { createSaveOutcomeCache } from "./save-outcome-cache.mjs";
 import { popcount } from "./board.mjs";
 import { RUST_PIECE_ORDER, TETRIS_DISPLAY_ORDER } from "./piece-order.mjs";
 import {
   compareExactSaveStrings,
+  compileSaveOutcomeCodePredicate,
   compileSaveOutcomeExpression,
   compileSaveOutcomeMaskExpression,
   parseSaveExpressionSpec,
@@ -56,81 +57,87 @@ function splitWantedSaveExpressions(value) {
   return parts;
 }
 
-function prepareFlatSaveCases(cases) {
-  const count = cases.length;
+function prepareFlatSaveInputs(expanded) {
+  const count = expanded.total;
   const queues = new Array(count);
   const baseSavedMasks = new Uint8Array(count);
   const packedQueueCounts = new Uint32Array(count);
-  const bagMaskCache = new Map();
   let flatQueueCounts = null;
+  let allSameLen = true;
+  let commonLen = -1;
+  let ci = 0;
 
-  for (let i = 0; i < count; i += 1) {
-    const entry = cases[i];
-    const lastBag = entry.lastBag;
+  for (const branch of expanded.branches) {
+    const lastBag = branch.lastBag;
+    const branchQueues = branch.queues;
     if (!lastBag) {
-      throw new Error(`save analysis branch ${entry.branchIndex + 1} does not end in a bag token`);
-    }
-    let bagMask = bagMaskCache.get(lastBag);
-    if (bagMask === undefined) {
-      bagMask = 0;
-      for (const piece of lastBag.pieces) {
-        const code = piece.charCodeAt(0);
-        const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-        if (oi >= 0) bagMask |= 1 << oi;
+      if (branchQueues.length > 0) {
+        throw new Error(`save analysis branch ${branch.branchIndex + 1} does not end in a bag token`);
       }
-      bagMaskCache.set(lastBag, bagMask);
+      continue;
     }
-    const queue = entry.queue;
-    queues[i] = queue;
-    const drawCount = lastBag.drawCount;
-    const len = queue.length;
-    const start = drawCount === 0 ? 0 : (len > drawCount ? len - drawCount : 0);
-    let drawnMask = 0;
-    for (let k = start; k < len; k += 1) {
-      const code = queue.charCodeAt(k);
+    let bagMask = 0;
+    for (const piece of lastBag.pieces) {
+      const code = piece.charCodeAt(0);
       const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-      if (oi >= 0) drawnMask |= 1 << oi;
+      if (oi >= 0) bagMask |= 1 << oi;
     }
-    baseSavedMasks[i] = bagMask & ~drawnMask;
-
-    if (!flatQueueCounts) {
-      let packed = 0;
-      let overflow = false;
-      for (let k = 0; k < len; k += 1) {
+    const drawCount = lastBag.drawCount;
+    for (let bi = 0; bi < branchQueues.length; bi += 1) {
+      const queue = branchQueues[bi];
+      const i = ci++;
+      queues[i] = queue;
+      const len = queue.length;
+      if (commonLen < 0) commonLen = len;
+      else if (commonLen !== len) allSameLen = false;
+      const start = drawCount === 0 ? 0 : (len > drawCount ? len - drawCount : 0);
+      let drawnMask = 0;
+      for (let k = start; k < len; k += 1) {
         const code = queue.charCodeAt(k);
         const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-        if (oi >= 0) {
-          const shift = oi << 2;
-          const next = ((packed >>> shift) & 15) + 1;
-          if (next > 7) {
-            overflow = true;
-            break;
-          }
-          packed += 1 << shift;
-        }
+        if (oi >= 0) drawnMask |= 1 << oi;
       }
-      if (!overflow) {
-        packedQueueCounts[i] = packed;
-      } else {
-        flatQueueCounts = new Uint16Array(count * 7);
-        for (let prev = 0; prev < i; prev += 1) {
-          const p = packedQueueCounts[prev];
-          const base = prev * 7;
-          for (let oi = 0; oi < 7; oi += 1) flatQueueCounts[base + oi] = (p >>> (oi << 2)) & 15;
+      baseSavedMasks[i] = bagMask & ~drawnMask;
+
+      if (!flatQueueCounts) {
+        let packed = 0;
+        let overflow = false;
+        for (let k = 0; k < len; k += 1) {
+          const code = queue.charCodeAt(k);
+          const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
+          if (oi >= 0) {
+            const shift = oi << 2;
+            const next = ((packed >>> shift) & 15) + 1;
+            if (next > 7) {
+              overflow = true;
+              break;
+            }
+            packed += 1 << shift;
+          }
         }
+        if (!overflow) {
+          packedQueueCounts[i] = packed;
+        } else {
+          flatQueueCounts = new Uint16Array(count * 7);
+          for (let prev = 0; prev < i; prev += 1) {
+            const p = packedQueueCounts[prev];
+            const base = prev * 7;
+            for (let oi = 0; oi < 7; oi += 1) flatQueueCounts[base + oi] = (p >>> (oi << 2)) & 15;
+          }
+          const base = i * 7;
+          for (let k = 0; k < len; k += 1) {
+            const code = queue.charCodeAt(k);
+            const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
+            if (oi >= 0) flatQueueCounts[base + oi] += 1;
+          }
+        }
+      } else {
         const base = i * 7;
         for (let k = 0; k < len; k += 1) {
           const code = queue.charCodeAt(k);
           const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
           if (oi >= 0) flatQueueCounts[base + oi] += 1;
         }
-      }
-    } else {
-      const base = i * 7;
-      for (let k = 0; k < len; k += 1) {
-        const code = queue.charCodeAt(k);
-        const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-        if (oi >= 0) flatQueueCounts[base + oi] += 1;
       }
     }
   }
@@ -139,7 +146,27 @@ function prepareFlatSaveCases(cases) {
     baseSavedMasks,
     packedQueueCounts: flatQueueCounts ? null : packedQueueCounts,
     flatQueueCounts,
+    allSameLen,
+    commonLen,
   };
+}
+
+function materializeSaveCases(expanded) {
+  const cases = new Array(expanded.total);
+  let cursor = 0;
+  for (const branch of expanded.branches) {
+    for (let i = 0; i < branch.queues.length; i += 1) {
+      cases[cursor++] = {
+        caseId: `${branch.branchIndex}:${i}`,
+        queue: branch.queues[i],
+        branchIndex: branch.branchIndex,
+        branchPattern: branch.branchPattern,
+        lastBag: branch.lastBag,
+        observedBag: branch.observedBag,
+      };
+    }
+  }
+  return cases;
 }
 
 function unusedBitFallback(flatQueueCounts, caseIndex, usage) {
@@ -236,8 +263,16 @@ export function calculateSaves({
 }) {
   const { board } = decodeAndValidate(sourceFumen, clear);
   const pathPattern = queuesForFinder(pattern);
-  const cases = expandPatternCasesInternal(pattern);
-  const { queues, baseSavedMasks, packedQueueCounts, flatQueueCounts } = prepareFlatSaveCases(cases);
+  const expanded = expandPatternSaveInputs(pattern);
+  const {
+    queues,
+    baseSavedMasks,
+    packedQueueCounts,
+    flatQueueCounts,
+    allSameLen,
+    commonLen,
+  } = prepareFlatSaveInputs(expanded);
+  const total = queues.length;
 
   const requested = Array.isArray(wantedSave)
     ? wantedSave.map((value) => String(value).trim()).filter(Boolean)
@@ -251,13 +286,21 @@ export function calculateSaves({
   // matching save_outcomes_pattern_packed; search normalizes rows separately.
   const required = singleSaveMask ? (clear * 10 - popcount(board)) / 4 : 0;
   const masks = singleSaveMask && required > 0 && Number.isInteger(required)
-    && cases.every((entry) => entry.queue.length === required + 1) ? new Uint8Array(cases.length) : null;
-  const evaluators = masks ? null : saveSpecs.map((spec) => compileSaveOutcomeExpression(spec.expression));
+    && (total === 0 || (allSameLen && commonLen === required + 1)) ? new Uint8Array(total) : null;
+  const useCodePredicates = !masks && !allMode && !outcomeCache;
+  const evaluators = masks || useCodePredicates
+    ? null
+    : saveSpecs.map((spec) => compileSaveOutcomeExpression(spec.expression));
+  const codePredicates = useCodePredicates
+    ? saveSpecs.map((spec) => compileSaveOutcomeCodePredicate(spec.expression))
+    : null;
   const maskFactories = masks ? saveSpecs.map((spec) => compileSaveOutcomeMaskExpression(spec.expression)) : null;
-  const outcomeCodes = masks ? null : Array.from({ length: cases.length }, () => new Set());
 
   const packed = solver.saveOutcomesPattern?.(board, queues, useHold);
+  let outcomeLists = null;
+  let outcomeCodes = null;
   if (packed != null) {
+    if (!masks) outcomeLists = Array.from({ length: total }, () => []);
     const usage = new Uint8Array(7);
     for (let offset = 0; offset < packed.length;) {
       const counts = packed[offset++];
@@ -289,16 +332,18 @@ export function calculateSaves({
       } else if (canSwar) {
         for (; offset < end; offset += 1) {
           const ci = packed[offset];
-          outcomeCodes[ci].add(savedCodePacked(packedQueueCounts[ci], baseSavedMasks[ci], uPacked));
+          outcomeLists[ci].push(savedCodePacked(packedQueueCounts[ci], baseSavedMasks[ci], uPacked));
         }
       } else {
         for (; offset < end; offset += 1) {
           const ci = packed[offset];
-          outcomeCodes[ci].add(savedCodeFallback(flatQueueCounts, baseSavedMasks[ci], ci, usage));
+          outcomeLists[ci].push(savedCodeFallback(flatQueueCounts, baseSavedMasks[ci], ci, usage));
         }
       }
     }
   } else {
+    if (!masks) outcomeCodes = Array.from({ length: total }, () => new Set());
+    const cases = materializeSaveCases(expanded);
     const usageByKey = new Map();
     visitCaseSolutions({
       board,
@@ -335,7 +380,6 @@ export function calculateSaves({
     });
   }
 
-  const total = cases.length;
   const baseResult = { pathPattern, analysisPattern: pattern, total };
   const saveStrings = new Map();
   const cachedSaveString = (code) => {
@@ -389,6 +433,19 @@ export function calculateSaves({
             const save = saves[bit];
             counts.set(save, (counts.get(save) ?? 0) + n);
           }
+        }
+      }
+    } else if (outcomeLists) {
+      for (let i = 0; i < total; i += 1) {
+        const codes = outcomeLists[i];
+        if (codes.length) {
+          success += 1;
+          for (let j = 0; j < codes.length; j += 1) {
+            const save = cachedSaveString(codes[j]);
+            counts.set(save, (counts.get(save) ?? 0) + 1);
+          }
+        } else {
+          failedQueues.push(queues[i]);
         }
       }
     } else {
@@ -445,11 +502,21 @@ export function calculateSaves({
         else stats[e].failedQueues.push(queues[i]);
       }
     }
+  } else if (codePredicates) {
+    const predCount = codePredicates.length;
+    for (let i = 0; i < total; i += 1) {
+      const codes = outcomeLists ? outcomeLists[i] : [...outcomeCodes[i]];
+      for (let e = 0; e < predCount; e += 1) {
+        if (codePredicates[e](codes, cachedSaveString)) stats[e].success += 1;
+        else stats[e].failedQueues.push(queues[i]);
+      }
+    }
   } else {
     const cache = outcomeCache ? createSaveOutcomeCache(evaluators) : null;
     for (let i = 0; i < total; i += 1) {
       const allSaves = new Set();
-      for (const code of outcomeCodes[i]) allSaves.add(cachedSaveString(code));
+      const codes = outcomeLists ? outcomeLists[i] : outcomeCodes[i];
+      for (const code of codes) allSaves.add(cachedSaveString(code));
       const matches = cache?.match(allSaves);
       for (let e = 0; e < evaluators.length; e += 1) {
         if (matches ? matches[e] : evaluators[e](allSaves).size > 0) stats[e].success += 1;

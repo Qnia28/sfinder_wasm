@@ -24,7 +24,7 @@ fn wide_threshold_group_remains_reachable_across_u16_boundary() {
         state.remove(&data, id);
     }
     assert_eq!((state.good, state.dead_bad), (0, 0));
-    assert_eq!(state.available_count[0], n);
+    assert_eq!(state.counts[0].avail as usize, n);
 }
 
 // Independent enumeration: minimum cardinality, original-row quality vector,

@@ -74,6 +74,89 @@ pub fn cleared_floor(board: u64, height: u8) -> u8 {
 
 #[inline]
 pub fn normalize_after_placement(board: u64, height: u8) -> u64 {
+    if height == 4 {
+        let b = board & ((1u64 << 40) - 1);
+        let r0 = b & FULL_ROW;
+        let r1 = (b >> 10) & FULL_ROW;
+        let r2 = (b >> 20) & FULL_ROW;
+        let r3 = (b >> 30) & FULL_ROW;
+        if r0 != FULL_ROW && r1 != FULL_ROW && r2 != FULL_ROW && r3 != FULL_ROW {
+            return b;
+        }
+        let mut out = 0u64;
+        let mut complete = 0u32;
+        let mut shift = 0u32;
+        for r in [r0, r1, r2, r3] {
+            if r == FULL_ROW {
+                complete += 1;
+            } else {
+                out |= r << shift;
+                shift += 10;
+            }
+        }
+        let floor = (1u64 << (complete * 10)) - 1;
+        return floor | (out << (complete * 10));
+    }
+    if height == 5 {
+        let b = board & ((1u64 << 50) - 1);
+        let r0 = b & FULL_ROW;
+        let r1 = (b >> 10) & FULL_ROW;
+        let r2 = (b >> 20) & FULL_ROW;
+        let r3 = (b >> 30) & FULL_ROW;
+        let r4 = (b >> 40) & FULL_ROW;
+        if r0 != FULL_ROW
+            && r1 != FULL_ROW
+            && r2 != FULL_ROW
+            && r3 != FULL_ROW
+            && r4 != FULL_ROW
+        {
+            return b;
+        }
+        let mut out = 0u64;
+        let mut complete = 0u32;
+        let mut shift = 0u32;
+        for r in [r0, r1, r2, r3, r4] {
+            if r == FULL_ROW {
+                complete += 1;
+            } else {
+                out |= r << shift;
+                shift += 10;
+            }
+        }
+        let floor = (1u64 << (complete * 10)) - 1;
+        return floor | (out << (complete * 10));
+    }
+    if height == 6 {
+        let b = board & ((1u64 << 60) - 1);
+        let r0 = b & FULL_ROW;
+        let r1 = (b >> 10) & FULL_ROW;
+        let r2 = (b >> 20) & FULL_ROW;
+        let r3 = (b >> 30) & FULL_ROW;
+        let r4 = (b >> 40) & FULL_ROW;
+        let r5 = (b >> 50) & FULL_ROW;
+        if r0 != FULL_ROW
+            && r1 != FULL_ROW
+            && r2 != FULL_ROW
+            && r3 != FULL_ROW
+            && r4 != FULL_ROW
+            && r5 != FULL_ROW
+        {
+            return b;
+        }
+        let mut out = 0u64;
+        let mut complete = 0u32;
+        let mut shift = 0u32;
+        for r in [r0, r1, r2, r3, r4, r5] {
+            if r == FULL_ROW {
+                complete += 1;
+            } else {
+                out |= r << shift;
+                shift += 10;
+            }
+        }
+        let floor = (1u64 << (complete * 10)) - 1;
+        return floor | (out << (complete * 10));
+    }
     let mut incomplete = [0u64; MAX_HEIGHT as usize];
     let mut n = 0usize;
     let mut complete = 0u8;

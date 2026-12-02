@@ -54,28 +54,59 @@ impl PackedBoards {
 }
 
 fn delta_value_count(payload: &[u8]) -> usize {
-    payload.iter().filter(|&&b| b & 0x80 == 0).count()
+    let mut count = 0usize;
+    let chunks = payload.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        count += (!word & 0x8080_8080_8080_8080u64).count_ones() as usize;
+    }
+    for &b in rem {
+        count += (b & 0x80 == 0) as usize;
+    }
+    count
+}
+
+#[inline]
+fn decode_varint_slow(payload: &[u8], pos: &mut usize, b0: u8, b1: u8) -> Option<u64> {
+    let mut delta = ((b0 & 0x7f) as u64) | (((b1 & 0x7f) as u64) << 7);
+    let mut shift = 14u32;
+    let len = payload.len();
+    loop {
+        if *pos >= len || shift >= 64 {
+            return None;
+        }
+        let byte = payload[*pos];
+        *pos += 1;
+        delta |= ((byte & 0x7f) as u64) << shift;
+        if byte < 0x80 {
+            return Some(delta);
+        }
+        shift += 7;
+    }
 }
 
 fn decode_delta_each(payload: &[u8], mut visit: impl FnMut(u64) -> Option<()>) -> Option<usize> {
     let mut pos = 0usize;
+    let len = payload.len();
     let mut prev = 0u64;
     let mut count = 0usize;
-    while pos < payload.len() {
-        let mut shift = 0u32;
-        let mut delta = 0u64;
-        loop {
-            if pos >= payload.len() || shift >= 64 {
-                return None;
-            }
-            let byte = payload[pos];
+    while pos < len {
+        let b0 = payload[pos];
+        pos += 1;
+        let delta = if b0 < 0x80 {
+            b0 as u64
+        } else if pos < len {
+            let b1 = payload[pos];
             pos += 1;
-            delta |= ((byte & 0x7f) as u64) << shift;
-            if byte & 0x80 == 0 {
-                break;
+            if b1 < 0x80 {
+                ((b0 & 0x7f) as u64) | ((b1 as u64) << 7)
+            } else {
+                decode_varint_slow(payload, &mut pos, b0, b1)?
             }
-            shift += 7;
-        }
+        } else {
+            return None;
+        };
         let value = prev.checked_add(delta)?;
         if value >> 40 != 0 || (count != 0 && value <= prev) {
             return None;
@@ -99,35 +130,71 @@ struct Prefix16Boards24 {
     len: usize,
 }
 impl Prefix16Boards24 {
-    fn from_delta(payload: &[u8]) -> Option<Self> {
-        let value_count = delta_value_count(payload);
+    fn from_delta(payload: &[u8], value_count: usize) -> Option<Self> {
         if value_count == 0 {
             return Some(Self::default());
         }
-        let mut counts = vec![0u32; 1 << 16];
-        let mut suffixes = Vec::with_capacity(value_count * 3 + 1);
-        let decoded = decode_delta_each(payload, |board| {
-            let prefix = (board >> 24) as usize;
-            counts[prefix] = counts[prefix].checked_add(1)?;
-            let bytes = (board as u32).to_le_bytes();
-            suffixes.extend_from_slice(&bytes[..3]);
-            Some(())
-        })?;
-        if decoded != value_count {
+        if value_count > u32::MAX as usize {
             return None;
         }
-        suffixes.push(0);
-        let mut offsets = Vec::with_capacity((1 << 16) + 1);
-        offsets.push(0);
-        let mut sum = 0u32;
-        for count in counts {
-            sum = sum.checked_add(count)?;
-            offsets.push(sum);
+        let mut offsets = vec![0u32; (1 << 16) + 1];
+        let mut suffixes = Vec::<u8>::with_capacity(value_count * 3 + 1);
+        let src = payload.as_ptr();
+        let len = payload.len();
+        let dst = suffixes.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut prev = 0u64;
+        let mut count = 0usize;
+        let mut last_prefix = 0usize;
+        while pos < len {
+            // SAFETY: pos < len is checked by the loop condition (and before reading b1).
+            let b0 = unsafe { *src.add(pos) };
+            pos += 1;
+            let value = if b0 < 0x80 {
+                prev + b0 as u64
+            } else if pos < len {
+                let b1 = unsafe { *src.add(pos) };
+                pos += 1;
+                if b1 < 0x80 {
+                    prev + (((b0 & 0x7f) as u64) | ((b1 as u64) << 7))
+                } else {
+                    let delta = decode_varint_slow(payload, &mut pos, b0, b1)?;
+                    prev.checked_add(delta)?
+                }
+            } else {
+                return None;
+            };
+            if value >> 40 != 0 || (count != 0 && value <= prev) || count >= value_count {
+                return None;
+            }
+            let prefix = (value >> 24) as usize;
+            if prefix != last_prefix {
+                let c = count as u32;
+                while last_prefix < prefix {
+                    last_prefix += 1;
+                    offsets[last_prefix] = c;
+                }
+            }
+            // SAFETY: count < value_count, so count * 3 + 4 <= value_count * 3 + 1 = capacity.
+            // Each subsequent write at (count + 1) * 3 overwrites the 4th byte; final byte is zeroed below.
+            unsafe {
+                (dst.add(count * 3) as *mut u32).write_unaligned((value as u32).to_le());
+            }
+            prev = value;
+            count += 1;
         }
+        if count != value_count {
+            return None;
+        }
+        unsafe {
+            *dst.add(value_count * 3) = 0;
+            suffixes.set_len(value_count * 3 + 1);
+        }
+        offsets[last_prefix + 1..].fill(count as u32);
         Some(Self {
             offsets,
             suffixes,
-            len: decoded,
+            len: count,
         })
     }
     #[inline]
@@ -165,12 +232,84 @@ impl Prefix16Boards24 {
     }
 }
 
+// Stage 8 has ~24.7K boards. A 12-bit prefix table (4,097 u32 offsets, ~16 KiB)
+// plus aligned u32 28-bit suffixes (~99 KiB) uses less memory than 5-byte
+// PackedBoards (~124 KiB) and narrows binary search to ~6 entries per bucket.
+#[derive(Default)]
+struct Prefix12Boards28 {
+    offsets: Vec<u32>,
+    suffixes: Vec<u32>,
+    len: usize,
+}
+impl Prefix12Boards28 {
+    fn from_delta(payload: &[u8], value_count: usize) -> Option<Self> {
+        if value_count == 0 {
+            return Some(Self::default());
+        }
+        let mut offsets = vec![0u32; (1 << 12) + 1];
+        let mut suffixes = Vec::with_capacity(value_count);
+        let mut last_prefix = 0usize;
+        let decoded = decode_delta_each(payload, |board| {
+            let prefix = (board >> 28) as usize;
+            let idx = suffixes.len() as u32;
+            while last_prefix < prefix {
+                last_prefix += 1;
+                offsets[last_prefix] = idx;
+            }
+            suffixes.push((board & 0x0fff_ffff) as u32);
+            Some(())
+        })?;
+        if decoded != value_count {
+            return None;
+        }
+        let total = decoded as u32;
+        for slot in &mut offsets[last_prefix + 1..] {
+            *slot = total;
+        }
+        Some(Self {
+            offsets,
+            suffixes,
+            len: decoded,
+        })
+    }
+    #[inline]
+    fn find(&self, board: u64) -> Option<usize> {
+        if board >> 40 != 0 || self.offsets.is_empty() {
+            return None;
+        }
+        let prefix = (board >> 28) as usize;
+        let suffix = (board & 0x0fff_ffff) as u32;
+        let start = self.offsets[prefix] as usize;
+        let end = self.offsets[prefix + 1] as usize;
+        let mut lo = start;
+        let mut hi = end;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            if self.suffixes[mid] < suffix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo < end && self.suffixes[lo] == suffix).then_some(lo)
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+    #[inline]
+    fn memory_bytes(&self) -> usize {
+        (self.offsets.capacity() + self.suffixes.capacity()) * size_of::<u32>()
+    }
+}
+
 #[derive(Default)]
 enum LegalStage {
     #[default]
     Empty,
     Packed(PackedBoards),
     Prefix16_24(Prefix16Boards24),
+    Prefix12_28(Prefix12Boards28),
 }
 impl LegalStage {
     fn from_delta(stage: usize, payload: &[u8]) -> Option<Self> {
@@ -179,7 +318,16 @@ impl LegalStage {
             return Some(Self::Empty);
         }
         if stage == 7 {
-            return Some(Self::Prefix16_24(Prefix16Boards24::from_delta(payload)?));
+            return Some(Self::Prefix16_24(Prefix16Boards24::from_delta(
+                payload,
+                value_count,
+            )?));
+        }
+        if stage == 8 && value_count >= 4096 {
+            return Some(Self::Prefix12_28(Prefix12Boards28::from_delta(
+                payload,
+                value_count,
+            )?));
         }
         let mut packed = PackedBoards {
             data: Vec::with_capacity(value_count * 5 + 3),
@@ -201,6 +349,7 @@ impl LegalStage {
             Self::Empty => 0,
             Self::Packed(x) => x.len(),
             Self::Prefix16_24(x) => x.len(),
+            Self::Prefix12_28(x) => x.len(),
         }
     }
     #[inline]
@@ -209,6 +358,7 @@ impl LegalStage {
             Self::Empty => None,
             Self::Packed(x) => x.find(board),
             Self::Prefix16_24(x) => x.find(board),
+            Self::Prefix12_28(x) => x.find(board),
         }
     }
     #[inline]
@@ -221,6 +371,7 @@ impl LegalStage {
             Self::Empty => 0,
             Self::Packed(x) => x.memory_bytes(),
             Self::Prefix16_24(x) => x.memory_bytes(),
+            Self::Prefix12_28(x) => x.memory_bytes(),
         }
     }
 }
@@ -382,12 +533,27 @@ impl LegalTables {
         }))
     }
     #[inline]
-    pub(crate) fn stage8_pair_mask(&self, board: u64, first: Piece) -> Option<u8> {
+    pub(crate) fn stage9_can_finish(&self, board: u64, piece: Piece) -> Option<bool> {
+        if self.stage9_finish.is_empty() {
+            return None;
+        }
+        Some(
+            self.stages[9]
+                .find(board)
+                .is_some_and(|index| self.stage9_finish[index * 7 + piece as usize] != u16::MAX),
+        )
+    }
+    #[inline]
+    pub(crate) fn stage8_pair_masks_for(&self, board: u64) -> Option<&[u8; 7]> {
+        static ZERO: [u8; 7] = [0; 7];
         if self.stage8_pair_masks.is_empty() {
             return None;
         }
-        let index = self.stages[8].find(board)?;
-        Some(self.stage8_pair_masks[index * 7 + first as usize])
+        let Some(index) = self.stages[8].find(board) else {
+            return Some(&ZERO);
+        };
+        let start = index * 7;
+        Some(self.stage8_pair_masks[start..start + 7].try_into().unwrap())
     }
     #[inline]
     pub fn version(&self) -> u8 {

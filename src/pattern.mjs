@@ -202,12 +202,10 @@ function readonlyBag(info){
   Object.freeze(pieces);
   return Object.freeze({pieces,drawCount:info.drawCount});
 }
-export function expandPatternCases(pattern,options){return expandCases(pattern,options,Infinity)}
-export function expandPatternCasesInternal(pattern,options){return expandCases(pattern,options,1)}
-export function expandWorkerPatternCases(pattern,options){return expandCases(pattern,options,64)}
-function expandCases(pattern,{maxCases=MAX_PATTERN_CASES}={},shareFrom){
+function expandPatternBranches(pattern,{maxCases=MAX_PATTERN_CASES}={}){
   if(!Number.isInteger(maxCases)||maxCases<1)throw new RangeError(`invalid pattern expansion limit ${maxCases}`);
-  const parsed=parsePattern(pattern),cases=[];
+  const parsed=parsePattern(pattern);
+  const expanded=[];
   let totalCases=0;
   for(const branch of parsed.branches){
     const optionGroups=branch.elements.map(optionsForElement);
@@ -226,25 +224,58 @@ function expandCases(pattern,{maxCases=MAX_PATTERN_CASES}={},shareFrom){
       for(const prefix of queues)for(const option of opts)next[write++]=prefix+option;
       queues=next;
     }
-    const shared=branchCases>=shareFrom;
+    expanded.push({branch,queues});
+  }
+  return{branches:expanded,totalCases};
+}
+
+export function expandPatternCases(pattern,options){return expandCases(pattern,options,Infinity)}
+export function expandPatternCasesInternal(pattern,options){return expandCases(pattern,options,1)}
+export function expandWorkerPatternCases(pattern,options){return expandCases(pattern,options,64)}
+export function expandPatternSaveInputs(pattern,options){
+  const{branches,totalCases}=expandPatternBranches(pattern,options);
+  return{
+    total:totalCases,
+    branches:branches.map(({branch,queues})=>({
+      branchIndex:branch.index,
+      branchPattern:branch.source,
+      lastBag:branch.lastBag,
+      observedBag:branch.observedBag,
+      queues,
+    })),
+  };
+}
+function expandCases(pattern,options,shareFrom){
+  const{branches,totalCases}=expandPatternBranches(pattern,options);
+  const cases=new Array(totalCases);
+  let cursor=0;
+  for(const{branch,queues}of branches){
+    const shared=queues.length>=shareFrom;
     const lastBag=shared?readonlyBag(branch.lastBag):null;
     const observedBag=shared?readonlyBag(branch.observedBag):null;
     for(let i=0;i<queues.length;i++){
-      cases.push({
+      cases[cursor++]={
         caseId:`${branch.index}:${i}`,
         queue:queues[i],
         branchIndex:branch.index,
         branchPattern:branch.source,
         lastBag:shared?lastBag:branch.lastBag?{pieces:new Set(branch.lastBag.pieces),drawCount:branch.lastBag.drawCount}:null,
         observedBag:shared?observedBag:branch.observedBag?{pieces:new Set(branch.observedBag.pieces),drawCount:branch.observedBag.drawCount}:null,
-      });
+      };
     }
   }
   return cases;
 }
 
 export function expandPattern(pattern,options){
-  return expandPatternCasesInternal(pattern,options).map(x=>x.queue);
+  const{branches,totalCases}=expandPatternBranches(pattern,options);
+  if(branches.length===1)return branches[0].queues;
+  const out=new Array(totalCases);
+  let write=0;
+  for(const{queues}of branches){
+    for(let i=0;i<queues.length;i++)out[write++]=queues[i];
+  }
+  return out;
 }
 
 export function lastBagInfo(pattern){

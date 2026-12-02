@@ -28,8 +28,10 @@ const loadWasmExports = retryableLoader(async () => {
 });
 
 export const loadWasmAssets = retryableLoader(async () => {
-  const exports = await loadWasmExports();
-  const legal = await bytesFor(new URL("../wasm/legal_boards_4.lgb", import.meta.url));
+  const [exports, legal] = await Promise.all([
+    loadWasmExports(),
+    bytesFor(new URL("../wasm/legal_boards_4.lgb", import.meta.url)),
+  ]);
   return { exports, legal };
 });
 

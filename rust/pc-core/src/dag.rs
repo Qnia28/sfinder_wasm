@@ -1,21 +1,87 @@
 use crate::board::{FULL_ROW, MAX_HEIGHT, board_mask, row};
 use crate::{CELLS, FastMap, FastSet, Piece};
 
-// The edge stores the placement in the normalized current-board coordinate
-// system.  Original-row colouring is intentionally not part of the DAG: it is
-// reconstructed per successful path because different histories can reach the
-// same future state after line clears.
+#[inline]
+pub(crate) fn full_row_mask(raw_board: u64, height: u8) -> u8 {
+    let mut mask = 0u8;
+    if height == 4 {
+        if (raw_board & FULL_ROW) == FULL_ROW {
+            mask |= 1;
+        }
+        if ((raw_board >> 10) & FULL_ROW) == FULL_ROW {
+            mask |= 2;
+        }
+        if ((raw_board >> 20) & FULL_ROW) == FULL_ROW {
+            mask |= 4;
+        }
+        if ((raw_board >> 30) & FULL_ROW) == FULL_ROW {
+            mask |= 8;
+        }
+    } else {
+        for ny in 0..height {
+            if row(raw_board, ny) == FULL_ROW {
+                mask |= 1 << ny;
+            }
+        }
+    }
+    mask
+}
+
+// Compact 8-byte geometry DAG edge (down from 24 bytes).
+// `packed` encodes piece(3), orientation(2), x(4), y(3), saved(3), raw_full_rows(6).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DagEdge {
-    pub(crate) raw_board: u64,
     pub(crate) next: u32,
-    pub(crate) piece: Piece,
-    pub(crate) orientation: u8,
-    pub(crate) x: i8,
-    pub(crate) y: i8,
-    // 0..6 only on terminal edges when the supplied concrete queue has
-    // exactly one unplaced piece left; 7 means not applicable.
-    pub(crate) saved: u8,
+    packed: u32,
+}
+
+impl DagEdge {
+    #[inline]
+    pub(crate) fn new(
+        next: u32,
+        piece: Piece,
+        orientation: u8,
+        x: i8,
+        y: i8,
+        saved: u8,
+        raw_board: u64,
+        height: u8,
+    ) -> Self {
+        debug_assert!((0..10).contains(&x) && (0..6).contains(&y) && orientation < 4 && saved <= 7);
+        let full_rows = full_row_mask(raw_board, height) as u32;
+        let packed = (piece as u32)
+            | ((orientation as u32) << 3)
+            | ((x as u32) << 5)
+            | ((y as u32) << 9)
+            | ((saved as u32) << 12)
+            | (full_rows << 15);
+        Self { next, packed }
+    }
+
+    #[inline]
+    pub(crate) fn piece(self) -> Piece {
+        Piece::ALL[(self.packed & 7) as usize]
+    }
+    #[inline]
+    pub(crate) fn orientation(self) -> u8 {
+        ((self.packed >> 3) & 3) as u8
+    }
+    #[inline]
+    pub(crate) fn x(self) -> i8 {
+        ((self.packed >> 5) & 15) as i8
+    }
+    #[inline]
+    pub(crate) fn y(self) -> i8 {
+        ((self.packed >> 9) & 7) as i8
+    }
+    #[inline]
+    pub(crate) fn saved(self) -> u8 {
+        ((self.packed >> 12) & 7) as u8
+    }
+    #[inline]
+    pub(crate) fn raw_full_rows(self) -> u8 {
+        ((self.packed >> 15) & 63) as u8
+    }
 }
 
 // Structural search and pattern-level compatibility search share one flat
@@ -39,6 +105,138 @@ impl FlatDag {
         let meta = self.nodes[node as usize];
         let start = meta.edge_start as usize;
         &self.edges[start..start + meta.edge_len as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExistEdge {
+    pub(crate) next: u32,
+    pub(crate) piece: Piece,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ExistDag {
+    pub(crate) nodes: Vec<FlatDagNode>,
+    pub(crate) edges: Vec<ExistEdge>,
+    pub(crate) productive: Vec<u8>,
+}
+
+pub(crate) const EXIST_STATIC_NODE_COUNT: u32 = 77;
+const SYM_PAIR_ROW: [u32; 6] = [0, 6, 11, 15, 18, 20];
+
+#[inline]
+pub(crate) fn exist_leaf_single(piece: usize) -> u32 {
+    piece as u32
+}
+
+#[inline]
+pub(crate) fn exist_leaf_pair_ordered(first: usize, second: usize) -> u32 {
+    7 + (first * 7 + second) as u32
+}
+
+#[inline]
+pub(crate) fn exist_leaf_pair_both(a: usize, b: usize) -> u32 {
+    debug_assert!(a < b && b < 7);
+    56 + SYM_PAIR_ROW[a] + (b - a - 1) as u32
+}
+
+impl ExistDag {
+    // Pre-populate 77 shared terminal nodes:
+    //   0..7:   single remaining piece -> TERMINAL_NODE
+    //   7..56:  ordered pair (a, b) -> LEAF_1[b]
+    //   56..77: unordered pair {a, b} (a < b) allowing both (a, b) and (b, a)
+    pub(crate) fn init_static_nodes() -> (Vec<FlatDagNode>, Vec<ExistEdge>) {
+        let mut nodes = Vec::with_capacity(EXIST_STATIC_NODE_COUNT as usize + 256);
+        let mut edges = Vec::with_capacity(98 + 512);
+        for p in Piece::ALL {
+            let start = edges.len() as u32;
+            edges.push(ExistEdge {
+                next: TERMINAL_NODE,
+                piece: p,
+            });
+            nodes.push(FlatDagNode {
+                edge_start: start,
+                edge_len: 1,
+            });
+        }
+        for a in Piece::ALL {
+            for b in Piece::ALL {
+                let start = edges.len() as u32;
+                edges.push(ExistEdge {
+                    next: exist_leaf_single(b as usize),
+                    piece: a,
+                });
+                nodes.push(FlatDagNode {
+                    edge_start: start,
+                    edge_len: 1,
+                });
+            }
+        }
+        for a in 0..7usize {
+            for b in (a + 1)..7usize {
+                let start = edges.len() as u32;
+                edges.push(ExistEdge {
+                    next: exist_leaf_single(b),
+                    piece: Piece::ALL[a],
+                });
+                edges.push(ExistEdge {
+                    next: exist_leaf_single(a),
+                    piece: Piece::ALL[b],
+                });
+                nodes.push(FlatDagNode {
+                    edge_start: start,
+                    edge_len: 2,
+                });
+            }
+        }
+        debug_assert_eq!(nodes.len(), EXIST_STATIC_NODE_COUNT as usize);
+        (nodes, edges)
+    }
+
+    #[inline]
+    pub(crate) fn edges(&self, node: u32) -> &[ExistEdge] {
+        let meta = self.nodes[node as usize];
+        let start = meta.edge_start as usize;
+        &self.edges[start..start + meta.edge_len as usize]
+    }
+}
+
+pub(crate) fn exist_dag_productive(dag: &mut ExistDag, node: u32) -> bool {
+    match dag.productive[node as usize] {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let meta = dag.nodes[node as usize];
+    let start = meta.edge_start as usize;
+    let end = start + meta.edge_len as usize;
+    let mut productive = false;
+    for index in start..end {
+        let next = dag.edges[index].next;
+        let edge_productive = next == TERMINAL_NODE || exist_dag_productive(dag, next);
+        productive |= edge_productive;
+    }
+    dag.productive[node as usize] = if productive { 2 } else { 1 };
+    productive
+}
+
+pub(crate) fn collect_exist_dag_orders(
+    dag: &ExistDag,
+    node: u32,
+    depth: u8,
+    order_bits: u64,
+    out: &mut FastSet<u64>,
+) {
+    for edge in dag.edges(node) {
+        if edge.next != TERMINAL_NODE && dag.productive[edge.next as usize] != 2 {
+            continue;
+        }
+        let next_order = order_bits | ((edge.piece as u64 + 1) << (depth as u32 * 3));
+        if edge.next == TERMINAL_NODE {
+            out.insert(next_order);
+        } else {
+            collect_exist_dag_orders(dag, edge.next, depth + 1, next_order, out);
+        }
     }
 }
 
@@ -119,26 +317,17 @@ pub(crate) fn map_placement_to_original(
     orientation: u8,
     x: i8,
     y: i8,
-    raw_board: u64,
+    raw_full_rows: u8,
 ) -> Option<(u8, u64)> {
-    let cells = &CELLS[piece as usize][orientation as usize];
     if cleared_rows == 0 {
-        let mut original_mask = 0u64;
-        for &(dx, dy) in cells {
-            let ny = y + dy;
-            if ny < 0 || ny >= height as i8 {
-                return None;
-            }
-            original_mask |= 1u64 << (ny as u32 * 10 + (x + dx) as u32);
+        if y < 0 || y + crate::movement::MAX_Y[piece as usize][orientation as usize] >= height as i8
+        {
+            return None;
         }
-        let mut next_cleared = 0u8;
-        for ny in 0..height {
-            if row(raw_board, ny) == FULL_ROW {
-                next_cleared |= 1 << ny;
-            }
-        }
-        return Some((next_cleared, original_mask));
+        let original_mask = crate::movement::place_bits(piece, orientation, x, y);
+        return Some((raw_full_rows, original_mask));
     }
+    let cells = &CELLS[piece as usize][orientation as usize];
     let c = cleared_rows.count_ones() as i8;
     let an = (height as i8 - c) as usize;
     let available = &AVAILABLE_LUT[(cleared_rows & 63) as usize];
@@ -157,12 +346,12 @@ pub(crate) fn map_placement_to_original(
         original_mask |= 1u64 << (orig as u32 * 10 + nx as u32);
     }
     let mut next_cleared = cleared_rows;
-    for ny in c..height as i8 {
-        if row(raw_board, ny as u8) == FULL_ROW {
-            let ai = (ny - c) as usize;
-            if ai < an {
-                next_cleared |= 1 << available[ai];
-            }
+    let mut new_full = raw_full_rows >> (c as u8);
+    while new_full != 0 {
+        let ai = new_full.trailing_zeros() as usize;
+        new_full &= new_full - 1;
+        if ai < an {
+            next_cleared |= 1 << available[ai];
         }
     }
     Some((next_cleared, original_mask))
@@ -200,9 +389,20 @@ pub(crate) fn collect_flat_dag_paths(
     dag: &FlatDag,
     node: u32,
     path: DagPathState,
-    out: &mut FastMap<CompactSolution, FastSet<u64>>,
+    out: &mut FastMap<CompactSolution, Vec<u64>>,
 ) -> ReconstructionMemo {
     let enabled = crate::order_language::OrderLanguage::path_count(dag, &[node]) >= 100_000;
+    collect_flat_dag_paths_with_memo(height, dag, node, path, enabled, out)
+}
+
+pub(crate) fn collect_flat_dag_paths_with_memo(
+    height: u8,
+    dag: &FlatDag,
+    node: u32,
+    path: DagPathState,
+    enabled: bool,
+    out: &mut FastMap<CompactSolution, Vec<u64>>,
+) -> ReconstructionMemo {
     let mut memo = ReconstructionMemo {
         visits: 0,
         skipped: 0,
@@ -220,7 +420,7 @@ fn walk_flat_dag_paths(
     dag: &FlatDag,
     node: u32,
     path: DagPathState,
-    out: &mut FastMap<CompactSolution, FastSet<u64>>,
+    out: &mut FastMap<CompactSolution, Vec<u64>>,
     memo: &mut ReconstructionMemo,
 ) {
     memo.visits += 1;
@@ -238,21 +438,25 @@ fn walk_flat_dag_paths(
         if edge.next != TERMINAL_NODE && dag.productive[edge.next as usize] != 2 {
             continue;
         }
+        let piece = edge.piece();
         let Some((next_cleared, original_mask)) = map_placement_to_original(
             height,
             path.cleared_rows,
-            edge.piece,
-            edge.orientation,
-            edge.x,
-            edge.y,
-            edge.raw_board,
+            piece,
+            edge.orientation(),
+            edge.x(),
+            edge.y(),
+            edge.raw_full_rows(),
         ) else {
             continue;
         };
-        let next_compact = path.compact.with_piece_mask(edge.piece, original_mask);
-        let next_order = path.order_bits | ((edge.piece as u64 + 1) << (path.depth as u32 * 3));
+        let next_compact = path.compact.with_piece_mask(piece, original_mask);
+        let next_order = path.order_bits | ((piece as u64 + 1) << (path.depth as u32 * 3));
         if edge.next == TERMINAL_NODE {
-            out.entry(next_compact).or_default().insert(next_order);
+            let entry = out.entry(next_compact).or_default();
+            if entry.last() != Some(&next_order) {
+                entry.push(next_order);
+            }
         } else {
             walk_flat_dag_paths(
                 height,
@@ -267,26 +471,6 @@ fn walk_flat_dag_paths(
                 out,
                 memo,
             );
-        }
-    }
-}
-
-pub(crate) fn collect_flat_dag_orders(
-    dag: &FlatDag,
-    node: u32,
-    depth: u8,
-    order_bits: u64,
-    out: &mut FastSet<u64>,
-) {
-    for edge in dag.edges(node) {
-        if edge.next != TERMINAL_NODE && dag.productive[edge.next as usize] != 2 {
-            continue;
-        }
-        let next_order = order_bits | ((edge.piece as u64 + 1) << (depth as u32 * 3));
-        if edge.next == TERMINAL_NODE {
-            out.insert(next_order);
-        } else {
-            collect_flat_dag_orders(dag, edge.next, depth + 1, next_order, out);
         }
     }
 }

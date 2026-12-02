@@ -1,7 +1,7 @@
 use crate::{raw_input_slice, state::WasmSolver};
 use pc_core::min_cover::{
     BoundedQualityResult, exact_minimum_cardinality_cover, exact_minimum_cover,
-    exact_primary_cardinality_kernel, exact_quality_cover_at_count_bounded,
+    exact_primary_cardinality_kernel_csr, exact_quality_cover_at_count_bounded,
     exact_quality_cover_at_count_progress_bounded,
     exact_quality_cover_at_count_integrated_bounded,
     exact_quality_cover_at_count_integrated_dominance_bounded,
@@ -74,11 +74,9 @@ pub unsafe extern "C" fn solver_primary_kernelize(
     else {
         return u32::MAX;
     };
-    let cases: Vec<_> = offsets
-        .windows(2)
-        .map(|row| ids[row[0] as usize..row[1] as usize].to_vec())
-        .collect();
-    let Some(kernel) = exact_primary_cardinality_kernel(&cases, solution_count as usize) else {
+    let Some(kernel) =
+        exact_primary_cardinality_kernel_csr(offsets, ids, solution_count as usize)
+    else {
         return u32::MAX;
     };
     let solver = unsafe { &mut *ptr };

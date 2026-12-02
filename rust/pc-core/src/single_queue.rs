@@ -63,7 +63,7 @@ impl CompletionKey for CompatCompletionKey {
 
 impl PcSolver {
     #[inline]
-    pub(crate) fn valid_packed_queue(qbits: u64, qlen: u8) -> bool {
+    pub fn valid_packed_queue(qbits: u64, qlen: u8) -> bool {
         if qlen > 21 {
             return false;
         }
@@ -216,6 +216,47 @@ impl PcSolver {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn dfs_try_piece<K: CompletionKey, const BOUNDED: bool>(
+        &mut self,
+        b: u64,
+        piece: Piece,
+        next_qbits: u64,
+        next_qlen: u8,
+        next_hold: u8,
+        remaining: u8,
+        use_hold: bool,
+        dead: &mut FastSet<K::Key>,
+    ) -> bool {
+        if remaining == 1
+            && let Some(ok) = self.stage9_can_finish_exact(b, piece)
+        {
+            return ok;
+        }
+        if remaining == 2 {
+            let next_mask = Self::next_piece_mask_packed(next_qbits, next_qlen, next_hold, use_hold);
+            if let Some(ok) = self.stage8_pair_exact(b, piece, next_mask) {
+                return ok;
+            }
+        }
+        let set = self.placement_set_for_remaining(b, piece, remaining);
+        for placement in set.placements.iter() {
+            if self.dfs_packed::<K, BOUNDED>(
+                placement.board,
+                next_qbits,
+                next_qlen,
+                next_hold,
+                remaining - 1,
+                use_hold,
+                dead,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dfs_packed<K: CompletionKey, const BOUNDED: bool>(
         &mut self,
         b: u64,
@@ -246,21 +287,44 @@ impl PcSolver {
             let cur = Self::packed_piece(qbits, 0).unwrap();
             let after_cur_bits = qbits >> 3;
             let after_cur_len = qlen - 1;
-            if self.stage8_pair_allows(
+            if self.dfs_try_piece::<K, BOUNDED>(
                 b,
                 cur,
-                Self::next_piece_mask_packed(after_cur_bits, after_cur_len, hold, use_hold),
+                after_cur_bits,
+                after_cur_len,
+                hold,
                 remaining,
+                use_hold,
+                dead,
             ) {
-                let set = self.placement_set_for_remaining(b, cur, remaining);
-                for placement in set.placements.iter() {
-                    let nb = placement.board;
-                    if self.dfs_packed::<K, BOUNDED>(
-                        nb,
+                return true;
+            }
+            if use_hold {
+                if hold == 7 {
+                    if qlen > 1 {
+                        let nxt = Self::packed_piece(qbits, 1).unwrap();
+                        if self.dfs_try_piece::<K, BOUNDED>(
+                            b,
+                            nxt,
+                            qbits >> 6,
+                            qlen - 2,
+                            cur as u8,
+                            remaining,
+                            use_hold,
+                            dead,
+                        ) {
+                            return true;
+                        }
+                    }
+                } else {
+                    let hp = Piece::from_u8(hold).unwrap();
+                    if self.dfs_try_piece::<K, BOUNDED>(
+                        b,
+                        hp,
                         after_cur_bits,
                         after_cur_len,
-                        hold,
-                        remaining - 1,
+                        cur as u8,
+                        remaining,
                         use_hold,
                         dead,
                     ) {
@@ -268,81 +332,10 @@ impl PcSolver {
                     }
                 }
             }
-            if use_hold {
-                if hold == 7 {
-                    if qlen > 1 {
-                        let nxt = Self::packed_piece(qbits, 1).unwrap();
-                        let after_two_bits = qbits >> 6;
-                        let after_two_len = qlen - 2;
-                        if self.stage8_pair_allows(
-                            b,
-                            nxt,
-                            Self::next_piece_mask_packed(
-                                after_two_bits,
-                                after_two_len,
-                                cur as u8,
-                                use_hold,
-                            ),
-                            remaining,
-                        ) {
-                            let set = self.placement_set_for_remaining(b, nxt, remaining);
-                            for placement in set.placements.iter() {
-                                let nb = placement.board;
-                                if self.dfs_packed::<K, BOUNDED>(
-                                    nb,
-                                    after_two_bits,
-                                    after_two_len,
-                                    cur as u8,
-                                    remaining - 1,
-                                    use_hold,
-                                    dead,
-                                ) {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let hp = Piece::from_u8(hold).unwrap();
-                    if self.stage8_pair_allows(
-                        b,
-                        hp,
-                        Self::next_piece_mask_packed(
-                            after_cur_bits,
-                            after_cur_len,
-                            cur as u8,
-                            use_hold,
-                        ),
-                        remaining,
-                    ) {
-                        let set = self.placement_set_for_remaining(b, hp, remaining);
-                        for placement in set.placements.iter() {
-                            let nb = placement.board;
-                            if self.dfs_packed::<K, BOUNDED>(
-                                nb,
-                                after_cur_bits,
-                                after_cur_len,
-                                cur as u8,
-                                remaining - 1,
-                                use_hold,
-                                dead,
-                            ) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        } else if use_hold && hold != 7 {
+        } else if use_hold && hold != 7 && remaining == 1 {
             let hp = Piece::from_u8(hold).unwrap();
-            if self.stage8_pair_allows(b, hp, 0, remaining) {
-                let set = self.placement_set_for_remaining(b, hp, remaining);
-                for placement in set.placements.iter() {
-                    let nb = placement.board;
-                    if self.dfs_packed::<K, BOUNDED>(nb, 0, 0, 7, remaining - 1, use_hold, dead) {
-                        return true;
-                    }
-                }
+            if self.dfs_try_piece::<K, BOUNDED>(b, hp, 0, 0, 7, remaining, use_hold, dead) {
+                return true;
             }
         }
         dead.insert(key);
@@ -401,15 +394,16 @@ impl PcSolver {
         let next_placed = st.placed + 1;
         if pl.board == full_board(self.height) {
             if next_placed == req {
-                edges.push(DagEdge {
-                    raw_board: pl.raw_board,
-                    next: TERMINAL_NODE,
+                edges.push(DagEdge::new(
+                    TERMINAL_NODE,
                     piece,
-                    orientation: pl.orientation,
-                    x: pl.x,
-                    y: pl.y,
-                    saved: Self::terminal_saved_piece(queue, next_idx, next_hold),
-                });
+                    pl.orientation,
+                    pl.x,
+                    pl.y,
+                    Self::terminal_saved_piece(queue, next_idx, next_hold),
+                    pl.raw_board,
+                    self.height,
+                ));
             }
             return;
         }
@@ -431,15 +425,16 @@ impl PcSolver {
             states,
             nodes,
         );
-        edges.push(DagEdge {
-            raw_board: pl.raw_board,
-            next: child,
+        edges.push(DagEdge::new(
+            child,
             piece,
-            orientation: pl.orientation,
-            x: pl.x,
-            y: pl.y,
-            saved: 7,
-        });
+            pl.orientation,
+            pl.x,
+            pl.y,
+            7,
+            pl.raw_board,
+            self.height,
+        ));
     }
 
     // Concrete-queue search and pattern search use the same flat DAG storage.
@@ -630,13 +625,13 @@ impl PcSolver {
         initial: u64,
         queue: &[Piece],
         use_hold: bool,
-    ) -> FastMap<CompactSolution, FastSet<u64>> {
+    ) -> FastMap<CompactSolution, Vec<u64>> {
         let Some((dag, root, _req, initial_cleared)) =
             self.build_structural_dag(initial, queue, use_hold)
         else {
             return FastMap::default();
         };
-        let mut solutions = FastMap::default();
+        let mut solutions: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
         let reconstruction = collect_flat_dag_paths(
             self.height,
             &dag,
@@ -649,6 +644,12 @@ impl PcSolver {
             },
             &mut solutions,
         );
+        for orders in solutions.values_mut() {
+            if orders.len() > 1 {
+                orders.sort_unstable();
+                orders.dedup();
+            }
+        }
         self.reconstruction_visits += reconstruction.visits;
         self.reconstruction_skipped += reconstruction.skipped;
         solutions
@@ -683,7 +684,7 @@ impl PcSolver {
             }
             self.best_language_fallback = true;
         }
-        let mut solutions = FastMap::default();
+        let mut solutions: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
         let stats = collect_flat_dag_paths(
             self.height,
             &dag,
@@ -700,7 +701,13 @@ impl PcSolver {
         self.reconstruction_skipped += stats.skipped;
         solutions
             .into_iter()
-            .map(|(color, orders)| (color, orders.len().min(u32::MAX as usize) as u32))
+            .map(|(color, mut orders)| {
+                if orders.len() > 1 {
+                    orders.sort_unstable();
+                    orders.dedup();
+                }
+                (color, orders.len().min(u32::MAX as usize) as u32)
+            })
             .collect()
     }
 
@@ -847,8 +854,9 @@ impl PcSolver {
         let mut mask = 0u8;
         for edge in dag.edges(node) {
             if edge.next == TERMINAL_NODE {
-                if edge.saved < 7 {
-                    mask |= 1 << edge.saved;
+                let saved = edge.saved();
+                if saved < 7 {
+                    mask |= 1 << saved;
                 }
             } else {
                 mask |= Self::reachable_save_mask(dag, edge.next, memo);
@@ -883,21 +891,23 @@ impl PcSolver {
         out: &mut [Vec<CompactSolution>; 7],
     ) -> bool {
         for edge in dag.edges(node) {
+            let piece = edge.piece();
             let Some((next_cleared, original_mask)) = map_placement_to_original(
                 height,
                 cleared_rows,
-                edge.piece,
-                edge.orientation,
-                edge.x,
-                edge.y,
-                edge.raw_board,
+                piece,
+                edge.orientation(),
+                edge.x(),
+                edge.y(),
+                edge.raw_full_rows(),
             ) else {
                 continue;
             };
-            let next_compact = compact.with_piece_mask(edge.piece, original_mask);
+            let next_compact = compact.with_piece_mask(piece, original_mask);
             if edge.next == TERMINAL_NODE {
-                if edge.saved < 7 {
-                    let index = edge.saved as usize;
+                let saved = edge.saved();
+                if saved < 7 {
+                    let index = saved as usize;
                     if out[index].len() < limit && seen[index].insert(next_compact) {
                         out[index].push(next_compact);
                     }
@@ -940,23 +950,24 @@ impl PcSolver {
         orders: &mut FastSet<u64>,
     ) {
         for edge in dag.edges(node) {
+            let piece = edge.piece();
             let Some((next_cleared, original_mask)) = map_placement_to_original(
                 height,
                 cleared_rows,
-                edge.piece,
-                edge.orientation,
-                edge.x,
-                edge.y,
-                edge.raw_board,
+                piece,
+                edge.orientation(),
+                edge.x(),
+                edge.y(),
+                edge.raw_full_rows(),
             ) else {
                 continue;
             };
-            let allowed = target_masks[edge.piece as usize];
+            let allowed = target_masks[piece as usize];
             if original_mask & !allowed != 0 {
                 continue;
             }
-            let next_compact = compact.with_piece_mask(edge.piece, original_mask);
-            let next_order = order_bits | ((edge.piece as u64 + 1) << (depth as u32 * 3));
+            let next_compact = compact.with_piece_mask(piece, original_mask);
+            let next_order = order_bits | ((piece as u64 + 1) << (depth as u32 * 3));
             if edge.next == TERMINAL_NODE {
                 if next_compact == target {
                     orders.insert(next_order);

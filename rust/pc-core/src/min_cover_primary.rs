@@ -17,6 +17,45 @@ fn set_bit(words: &mut [u64], index: usize) {
     words[index >> 6] |= 1u64 << (index & 63);
 }
 
+pub fn exact_primary_cardinality_kernel_csr(
+    offsets: &[u32],
+    ids: &[u32],
+    solution_count: usize,
+) -> Option<PrimaryKernelResult> {
+    if offsets.is_empty() || offsets[0] != 0 || offsets[offsets.len() - 1] as usize != ids.len() {
+        return None;
+    }
+    let row_count = offsets.len() - 1;
+    if row_count == 0 {
+        return Some(PrimaryKernelResult {
+            cases: Vec::new(),
+            solution_ids: (0..solution_count as u32).collect(),
+            forced: Vec::new(),
+        });
+    }
+    if solution_count == 0 {
+        return None;
+    }
+    let mut active_cases: Vec<(usize, Vec<u32>)> = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let start = offsets[r] as usize;
+        let end = offsets[r + 1] as usize;
+        if start > end || end > ids.len() {
+            return None;
+        }
+        let mut row = ids[start..end].to_vec();
+        if row.len() > 1 && row.windows(2).any(|w| w[0] >= w[1]) {
+            row.sort_unstable();
+            row.dedup();
+        }
+        if row.is_empty() || row.iter().any(|&id| id as usize >= solution_count) {
+            return None;
+        }
+        active_cases.push((r, row));
+    }
+    exact_primary_cardinality_kernel_prepared(active_cases, solution_count)
+}
+
 /// Exact primary-cardinality kernelization. Secondary quality is intentionally
 /// ignored, so callers must restore the original candidate universe before any
 /// human-quality optimization.
@@ -38,13 +77,22 @@ pub fn exact_primary_cardinality_kernel(
     let mut active_cases: Vec<(usize, Vec<u32>)> = Vec::with_capacity(raw_cases.len());
     for (original, row) in raw_cases.iter().enumerate() {
         let mut ids = row.clone();
-        ids.sort_unstable();
-        ids.dedup();
+        if ids.len() > 1 && ids.windows(2).any(|w| w[0] >= w[1]) {
+            ids.sort_unstable();
+            ids.dedup();
+        }
         if ids.is_empty() || ids.iter().any(|&id| id as usize >= solution_count) {
             return None;
         }
         active_cases.push((original, ids));
     }
+    exact_primary_cardinality_kernel_prepared(active_cases, solution_count)
+}
+
+fn exact_primary_cardinality_kernel_prepared(
+    mut active_cases: Vec<(usize, Vec<u32>)>,
+    solution_count: usize,
+) -> Option<PrimaryKernelResult> {
     let mut active_solutions = vec![true; solution_count];
     let mut forced = Vec::<u32>::new();
     let mut forced_flag = vec![false; solution_count];
@@ -102,18 +150,27 @@ pub fn exact_primary_cardinality_kernel(
 
         // Exact duplicate row elimination first so dominance runs only on unique rows.
         let before_dedup = active_cases.len();
-        let mut seen_rows: FastSet<Vec<u32>> = FastSet::default();
-        seen_rows.reserve(before_dedup);
-        let mut unique_cases = Vec::with_capacity(before_dedup);
-        for (orig, row) in active_cases {
-            if seen_rows.insert(row.clone()) {
-                unique_cases.push((orig, row));
+        let mut keep_unique = vec![false; before_dedup];
+        let mut unique_count = 0usize;
+        {
+            let mut seen_rows: FastSet<&[u32]> = FastSet::default();
+            seen_rows.reserve(before_dedup);
+            for (idx, (_, row)) in active_cases.iter().enumerate() {
+                if seen_rows.insert(row.as_slice()) {
+                    keep_unique[idx] = true;
+                    unique_count += 1;
+                }
             }
         }
-        if unique_cases.len() < before_dedup {
+        if unique_count < before_dedup {
             changed = true;
+            let mut idx = 0usize;
+            active_cases.retain(|_| {
+                let k = keep_unique[idx];
+                idx += 1;
+                k
+            });
         }
-        active_cases = unique_cases;
 
         // Case dominance via rarest-candidate inverted index + O(1) stamp check:
         // a kept subset `prior` of `case` must have its representative candidate

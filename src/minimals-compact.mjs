@@ -1,15 +1,96 @@
 import { compareStableKeys } from './stable-key.mjs';
-import { prepareSaveCase, compileMinimalsSaveFilter, savedMultiplicityCodePrepared } from './saves.mjs';
+import { prepareSaveCase, compileMinimalsFastSaveFilter, savedMultiplicityCodePrepared } from './saves.mjs';
 import { createNumericCoverageFromCsr } from './numeric-cover-data.mjs';
 import { compactGeometry } from './compact-geometry.mjs';
 import { requirePositiveQuality } from './quality-contract.mjs';
+import { TETRIS_DISPLAY_ORDER } from './piece-order.mjs';
+
+const DISPLAY_CHAR_INDEX = new Int8Array(128).fill(-1);
+for (let i = 0; i < TETRIS_DISPLAY_ORDER.length; i += 1) {
+  DISPLAY_CHAR_INDEX[TETRIS_DISPLAY_ORDER.charCodeAt(i)] = i;
+}
+const BASE_MASK_TO_NIBBLES = new Uint32Array(128);
+for (let mask = 0; mask < 128; mask += 1) {
+  let nibbles = 0;
+  for (let i = 0; i < 7; i += 1) {
+    if (mask & (1 << i)) nibbles |= 1 << (i * 4);
+  }
+  BASE_MASK_TO_NIBBLES[mask] = nibbles;
+}
+
+function prepareCompactSaveArrays(cases) {
+  const count = cases.length;
+  const baseSavedMasks = new Uint8Array(count);
+  const packedQueueCounts = new Uint32Array(count);
+  const bagMaskCache = new Map();
+  let overflowAny = false;
+  for (let ci = 0; ci < count; ci += 1) {
+    const entry = cases[ci];
+    const lastBag = entry.lastBag;
+    if (!lastBag?.pieces) return null;
+    let bagMask = bagMaskCache.get(lastBag);
+    if (bagMask === undefined) {
+      bagMask = 0;
+      for (const piece of lastBag.pieces) {
+        const code = piece.charCodeAt(0);
+        const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
+        if (oi >= 0) bagMask |= 1 << oi;
+      }
+      bagMaskCache.set(lastBag, bagMask);
+    }
+    const queue = entry.queue;
+    if (typeof queue !== 'string') return null;
+    const len = queue.length;
+    const drawCount = lastBag.drawCount;
+    const start = drawCount === 0 ? 0 : (len > drawCount ? len - drawCount : 0);
+    let drawnMask = 0;
+    for (let k = start; k < len; k += 1) {
+      const code = queue.charCodeAt(k);
+      const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
+      if (oi >= 0) drawnMask |= 1 << oi;
+    }
+    baseSavedMasks[ci] = bagMask & ~drawnMask;
+    let packed = 0;
+    let overflow = false;
+    for (let k = 0; k < len; k += 1) {
+      const code = queue.charCodeAt(k);
+      const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
+      if (oi >= 0) {
+        const shift = oi << 2;
+        if (((packed >>> shift) & 15) >= 7) { overflow = true; break; }
+        packed += 1 << shift;
+      }
+    }
+    if (overflow) {
+      overflowAny = true;
+      packedQueueCounts[ci] = 0x80000000;
+    } else {
+      packedQueueCounts[ci] = packed;
+    }
+  }
+  return { baseSavedMasks, packedQueueCounts, overflowAny };
+}
+
+function savedCodeSwar(qPacked, baseSavedMask, uPacked) {
+  if ((((qPacked | 0x08888888) - uPacked) & 0x08888888) !== 0x08888888) return null;
+  const totalNibbles = (qPacked - uPacked) + BASE_MASK_TO_NIBBLES[baseSavedMask];
+  if ((totalNibbles & 0x08888888) !== 0) return null;
+  return (totalNibbles & 7)
+    | (((totalNibbles >>> 4) & 7) << 3)
+    | (((totalNibbles >>> 8) & 7) << 6)
+    | (((totalNibbles >>> 12) & 7) << 9)
+    | (((totalNibbles >>> 16) & 7) << 12)
+    | (((totalNibbles >>> 20) & 7) << 15)
+    | (((totalNibbles >>> 24) & 7) << 18);
+}
 
 export function collectCompactMinimals(compact, cases, wantedSave) {
   const { count, offsets, caseIds, qualities } = compact;
   const geometry = compactGeometry(compact);
   const allKeys = geometry.keys;
-  const matches = compileMinimalsSaveFilter(wantedSave);
-  const saveCases = matches && cases.map(entry => prepareSaveCase(entry.queue, entry.lastBag));
+  const matches = compileMinimalsFastSaveFilter(wantedSave);
+  const swarSave = matches ? prepareCompactSaveArrays(cases) : null;
+  let saveCases = matches && !swarSave ? cases.map(entry => prepareSaveCase(entry.queue, entry.lastBag)) : null;
   const caseTotal = cases.length;
 
   const rowOfCase = new Int32Array(caseTotal).fill(-1);
@@ -28,13 +109,27 @@ export function collectCompactMinimals(compact, cases, wantedSave) {
     const start = offsets[si];
     const end = offsets[si + 1];
     if (start === end) continue;
-    const usage = matches ? geometry.usage(si) : null;
+    const uPacked = matches && swarSave ? geometry.usagePacked(si) : 0;
+    const usageHigh = (uPacked & 0x08888888) !== 0;
+    let usage = matches && (!swarSave || usageHigh) ? geometry.usage(si) : null;
     let solActive = 0;
     for (let ei = start; ei < end; ei += 1) {
       const ci = caseIds[ei];
       if (!cases[ci]) throw new Error(`invalid compact case ${ci}`);
       if (matches) {
-        if (!matches(savedMultiplicityCodePrepared(saveCases[ci], usage))) continue;
+        let code = null;
+        if (swarSave && !usageHigh) {
+          const qPacked = swarSave.packedQueueCounts[ci];
+          if ((qPacked & 0x80000000) === 0) {
+            code = savedCodeSwar(qPacked, swarSave.baseSavedMasks[ci], uPacked);
+          }
+        }
+        if (code === null) {
+          if (!saveCases) saveCases = cases.map(entry => prepareSaveCase(entry.queue, entry.lastBag));
+          if (!usage) usage = geometry.usage(si);
+          code = savedMultiplicityCodePrepared(saveCases[ci], usage);
+        }
+        if (!matches(code)) continue;
         keepBits[ei >>> 3] |= 1 << (ei & 7);
       }
       const q = qualities[ei];

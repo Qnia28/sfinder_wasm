@@ -20,23 +20,22 @@ pub use board::{
     has_isolated_cell, normalize_after_placement, row,
 };
 use dag::{
-    CompactSolution, DagEdge, DagPathState, FlatDag, FlatDagNode, TERMINAL_NODE,
-    collect_flat_dag_orders, collect_flat_dag_paths, flat_dag_productive,
-    map_placement_to_original,
+    CompactSolution, DagEdge, DagPathState, EXIST_STATIC_NODE_COUNT, ExistDag, ExistEdge, FlatDag,
+    FlatDagNode, TERMINAL_NODE, collect_exist_dag_orders, collect_flat_dag_paths,
+    collect_flat_dag_paths_with_memo, exist_dag_productive, exist_leaf_pair_both,
+    exist_leaf_pair_ordered, exist_leaf_single, flat_dag_productive, map_placement_to_original,
 };
 pub use hashing::{FastBuildHasher, FastHasher, FastMap, FastSet};
 pub use legal::LegalTables;
 #[cfg(test)]
 use legal::PackedBoards;
 #[cfg(test)]
-use movement::raw_kicks;
-#[cfg(test)]
-use movement::reachable_placements_bfs;
+use movement::{raw_kicks, reachable_placements_bfs, valid_anchor_masks};
 pub use movement::{
     CELLS, Placement, reachable_exact_locked, reachable_placements,
     reachable_placements_with_physics, tspin_kind_exact,
 };
-use movement::{MAX_X, MAX_Y, add_rotation_frontier, place_bits, valid_anchor_masks};
+use movement::{MAX_X, MAX_Y, place_bits, reachable_placements_into_filtered};
 pub use piece::{Physics, Piece};
 use queue_trie::{LanguageCoverageScratch, QueueTrie, QueueTrieScratch};
 use std::hash::Hash;
@@ -158,12 +157,12 @@ fn trim_placement_cache<K: Copy + Eq + Hash>(
 fn evict_older_epochs<K: Copy + Eq + Hash>(
     cache: &mut FastMap<K, PlacementCacheEntry>,
     bytes: &mut usize,
-    current_epoch: u64,
+    min_keep_epoch: u64,
 ) -> usize {
     let before = cache.len();
     let mut retained = 0usize;
     cache.retain(|_, entry| {
-        if entry.epoch == current_epoch {
+        if entry.epoch >= min_keep_epoch {
             retained += entry.bytes;
             true
         } else {
@@ -205,6 +204,7 @@ pub struct PcSolver {
     placement_cache_oldest_epoch: u64,
     compat_placement_cache_oldest_epoch: u64,
     empty_placements: Rc<[Placement]>,
+    placement_scratch: Vec<Placement>,
     cache_epoch: u64,
     cache_budget: usize,
     pub placement_cache_evictions: u64,
@@ -230,6 +230,7 @@ impl PcSolver {
             placement_cache_oldest_epoch: 0,
             compat_placement_cache_oldest_epoch: 0,
             empty_placements: Rc::from(Vec::<Placement>::new()),
+            placement_scratch: Vec::with_capacity(64),
             cache_epoch: 0,
             cache_budget: PLACEMENT_CACHE_BUDGET_BYTES,
             placement_cache_evictions: 0,
@@ -351,6 +352,128 @@ impl PcSolver {
     fn cache_key(board: u64, p: Piece) -> u64 {
         board | ((p as u64) << 40)
     }
+    #[inline]
+    fn layer_cache_key(board: u64, p: Piece) -> u64 {
+        debug_assert_eq!(board >> 60, 0);
+        board | ((p as u64) << 60)
+    }
+
+    fn compute_placement_set(&mut self, board: u64, p: Piece) -> PlacementSet {
+        self.placement_cache_misses += 1;
+        let height = self.height;
+        let prune = self.prune;
+        let full = full_board(height);
+        let mut legal_rejects = 0u64;
+        let mut scratch = std::mem::take(&mut self.placement_scratch);
+        {
+            let legal = self.legal.as_ref();
+            reachable_placements_into_filtered(
+                board,
+                p,
+                height,
+                Physics::Jstris,
+                &mut scratch,
+                |next| {
+                    // These two topology prunes are deliberately kept on the established
+                    // four-line fast path only. Compatibility mode filters impossible
+                    // disconnected column runs once per cached board instead of per multiset.
+                    if prune {
+                        if height == 4 {
+                            if has_isolated_cell(next) || has_imbalanced_split(next) {
+                                return false;
+                            }
+                        } else if height > 4 && next != full && column_run_reject(next, height) {
+                            return false;
+                        }
+                    }
+                    if let Some(t) = legal
+                        && !t.accepts(next, height)
+                    {
+                        legal_rejects += 1;
+                        return false;
+                    }
+                    true
+                },
+            );
+        }
+        self.legal_rejects += legal_rejects;
+        let placements = if scratch.is_empty() {
+            Rc::clone(&self.empty_placements)
+        } else {
+            Rc::from(scratch.as_slice())
+        };
+        scratch.clear();
+        self.placement_scratch = scratch;
+        PlacementSet { placements }
+    }
+
+    fn compute_and_cache_placement_set(&mut self, board: u64, p: Piece) -> (PlacementSet, bool) {
+        let set = self.compute_placement_set(board, p);
+        let bytes = set.placements.len() * std::mem::size_of::<Placement>() + 96;
+        // Enforce cache_budget in-flight while retaining the immediately prior
+        // request epoch so consecutive warm requests do not wipe out hot entries
+        // on their first deep miss.
+        let min_keep_epoch = self.cache_epoch.saturating_sub(1);
+        let inserted = if self.height <= 4 {
+            if self.placement_cache_bytes + bytes > self.cache_budget
+                && self.placement_cache_oldest_epoch < min_keep_epoch
+            {
+                self.placement_cache_evictions += evict_older_epochs(
+                    &mut self.placement_cache,
+                    &mut self.placement_cache_bytes,
+                    min_keep_epoch,
+                ) as u64;
+                self.placement_cache_oldest_epoch = min_keep_epoch;
+            }
+            if self.placement_cache_bytes + bytes <= self.cache_budget {
+                if self.placement_cache.is_empty() {
+                    self.placement_cache_oldest_epoch = self.cache_epoch;
+                }
+                self.placement_cache_bytes += bytes;
+                self.placement_cache.insert(
+                    Self::cache_key(board, p),
+                    PlacementCacheEntry {
+                        set: set.clone(),
+                        epoch: self.cache_epoch,
+                        bytes,
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            if self.compat_placement_cache_bytes + bytes > self.cache_budget
+                && self.compat_placement_cache_oldest_epoch < min_keep_epoch
+            {
+                self.placement_cache_evictions += evict_older_epochs(
+                    &mut self.compat_placement_cache,
+                    &mut self.compat_placement_cache_bytes,
+                    min_keep_epoch,
+                ) as u64;
+                self.compat_placement_cache_oldest_epoch = min_keep_epoch;
+            }
+            if self.compat_placement_cache_bytes + bytes <= self.cache_budget {
+                if self.compat_placement_cache.is_empty() {
+                    self.compat_placement_cache_oldest_epoch = self.cache_epoch;
+                }
+                self.compat_placement_cache_bytes += bytes;
+                self.compat_placement_cache.insert(
+                    CompatPlacementCacheKey { board, piece: p },
+                    PlacementCacheEntry {
+                        set: set.clone(),
+                        epoch: self.cache_epoch,
+                        bytes,
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        };
+        (set, inserted)
+    }
+
     fn placement_set(&mut self, board: u64, p: Piece) -> PlacementSet {
         if self.height <= 4 {
             let k = Self::cache_key(board, p);
@@ -367,81 +490,7 @@ impl PcSolver {
                 return v.set.clone();
             }
         }
-        self.placement_cache_misses += 1;
-        let mut ps = reachable_placements(board, p, self.height);
-        // These two topology prunes are deliberately kept on the established
-        // four-line fast path only. Compatibility mode filters impossible
-        // disconnected column runs once per cached board instead of per multiset.
-        if self.prune {
-            if self.height == 4 {
-                ps.retain(|x| !has_isolated_cell(x.board) && !has_imbalanced_split(x.board));
-            } else if self.height > 4 {
-                let full = full_board(self.height);
-                ps.retain(|x| x.board == full || !column_run_reject(x.board, self.height));
-            }
-        }
-        if self.legal.is_some() {
-            ps.retain(|x| self.legal_accept(x.board));
-        }
-        let set = PlacementSet {
-            placements: Rc::from(ps),
-        };
-        let bytes = set.placements.len() * std::mem::size_of::<Placement>() + 96;
-        // Enforce cache_budget in-flight so wide 5..=6-line BFS sweeps keep
-        // high-reuse shallow boards without bloating WASM memory with deep
-        // single-use leaf boards or stalling the next request with O(N log N) eviction.
-        if self.height <= 4 {
-            if self.placement_cache_bytes + bytes > self.cache_budget
-                && self.placement_cache_oldest_epoch < self.cache_epoch
-            {
-                self.placement_cache_evictions += evict_older_epochs(
-                    &mut self.placement_cache,
-                    &mut self.placement_cache_bytes,
-                    self.cache_epoch,
-                ) as u64;
-                self.placement_cache_oldest_epoch = self.cache_epoch;
-            }
-            if self.placement_cache_bytes + bytes <= self.cache_budget {
-                if self.placement_cache.is_empty() {
-                    self.placement_cache_oldest_epoch = self.cache_epoch;
-                }
-                self.placement_cache_bytes += bytes;
-                self.placement_cache.insert(
-                    Self::cache_key(board, p),
-                    PlacementCacheEntry {
-                        set: set.clone(),
-                        epoch: self.cache_epoch,
-                        bytes,
-                    },
-                );
-            }
-        } else {
-            if self.compat_placement_cache_bytes + bytes > self.cache_budget
-                && self.compat_placement_cache_oldest_epoch < self.cache_epoch
-            {
-                self.placement_cache_evictions += evict_older_epochs(
-                    &mut self.compat_placement_cache,
-                    &mut self.compat_placement_cache_bytes,
-                    self.cache_epoch,
-                ) as u64;
-                self.compat_placement_cache_oldest_epoch = self.cache_epoch;
-            }
-            if self.compat_placement_cache_bytes + bytes <= self.cache_budget {
-                if self.compat_placement_cache.is_empty() {
-                    self.compat_placement_cache_oldest_epoch = self.cache_epoch;
-                }
-                self.compat_placement_cache_bytes += bytes;
-                self.compat_placement_cache.insert(
-                    CompatPlacementCacheKey { board, piece: p },
-                    PlacementCacheEntry {
-                        set: set.clone(),
-                        epoch: self.cache_epoch,
-                        bytes,
-                    },
-                );
-            }
-        }
-        set
+        self.compute_and_cache_placement_set(board, p).0
     }
     // Lookup with an optional per-layer fallback cache used by wide BFS sweeps
     // when persistent cache_budget is already saturated. Preserves 100%
@@ -450,7 +499,7 @@ impl PcSolver {
         &mut self,
         board: u64,
         p: Piece,
-        layer_cache: &mut FastMap<(u64, Piece), PlacementSet>,
+        layer_cache: &mut FastMap<u64, PlacementSet>,
     ) -> PlacementSet {
         if self.height <= 4 {
             let k = Self::cache_key(board, p);
@@ -467,85 +516,111 @@ impl PcSolver {
                 return v.set.clone();
             }
         }
-        if let Some(v) = layer_cache.get(&(board, p)) {
+        let lk = Self::layer_cache_key(board, p);
+        if let Some(v) = layer_cache.get(&lk) {
             self.placement_cache_hits += 1;
             return v.clone();
         }
-        let before_len = if self.height <= 4 {
-            self.placement_cache.len()
-        } else {
-            self.compat_placement_cache.len()
-        };
-        let set = self.placement_set(board, p);
-        let after_len = if self.height <= 4 {
-            self.placement_cache.len()
-        } else {
-            self.compat_placement_cache.len()
-        };
-        if after_len <= before_len {
-            layer_cache.insert((board, p), set.clone());
+        let (set, inserted) = self.compute_and_cache_placement_set(board, p);
+        if !inserted {
+            layer_cache.insert(lk, set.clone());
         }
         set
     }
 
-    // Generic 5..=6-line final-piece fast path. Reuse the same forward
-    // frontier reachability as reachable_placements(), but search only for the
-    // unique four-cell PC target and stop at the first matching lock.
+    // Compute placements using only the transient layer cache (never evicting
+    // or polluting the persistent placement cache for deep one-shot states).
+    fn placement_set_layer_only(
+        &mut self,
+        board: u64,
+        p: Piece,
+        layer_cache: &mut FastMap<u64, PlacementSet>,
+    ) -> PlacementSet {
+        if self.height <= 4 {
+            let k = Self::cache_key(board, p);
+            if let Some(v) = self.placement_cache.get_mut(&k) {
+                self.placement_cache_hits += 1;
+                v.epoch = self.cache_epoch;
+                return v.set.clone();
+            }
+        } else {
+            let k = CompatPlacementCacheKey { board, piece: p };
+            if let Some(v) = self.compat_placement_cache.get_mut(&k) {
+                self.placement_cache_hits += 1;
+                v.epoch = self.cache_epoch;
+                return v.set.clone();
+            }
+        }
+        let lk = Self::layer_cache_key(board, p);
+        if let Some(v) = layer_cache.get(&lk) {
+            self.placement_cache_hits += 1;
+            return v.clone();
+        }
+        let set = self.compute_placement_set(board, p);
+        layer_cache.insert(lk, set.clone());
+        set
+    }
+
+    // Generic final-piece fast path for any height 2..=6. Checks exact 4-cell
+    // shape match + unobstructed hard-drop in O(1) before falling back to
+    // stride-10 movement reachability only when overhangs sit above `target`.
     fn generic_finish_placement(&self, board: u64, p: Piece) -> Option<Placement> {
-        let target = board_mask(self.height) & !board;
-        if target.count_ones() != 4 || !piece_fits_last_4(board, p, self.height) {
+        let full = board_mask(self.height);
+        let target = full & !board;
+        if target.count_ones() != 4 {
             return None;
         }
-        let (valid, inside) = valid_anchor_masks(board, p, self.height);
-        if (0..4).all(|o| valid[o] & inside[o] == 0) {
-            return None;
-        }
-        let mut reach = [0u128; 4];
-        let spawn_rows = (0xffffu128 << (self.height as u32 * 16))
-            | (0xffffu128 << ((self.height as u32 + 1) * 16));
-        for o in 0..4 {
-            reach[o] = valid[o] & spawn_rows;
-        }
-        let mut frontier = reach;
-        while frontier.iter().any(|&x| x != 0) {
-            let mut next = [0u128; 4];
-            for o in 0..4 {
-                next[o] |= ((frontier[o] << 1) | (frontier[o] >> 1) | (frontier[o] >> 16))
-                    & valid[o]
-                    & !reach[o];
+        let mut t = target;
+        let mut min_x = 10i8;
+        let mut min_y = self.height as i8;
+        while t != 0 {
+            let bit = t.trailing_zeros() as usize;
+            t &= t - 1;
+            let x = (bit % 10) as i8;
+            let y = (bit / 10) as i8;
+            if x < min_x {
+                min_x = x;
             }
-            let rotated = add_rotation_frontier(p, &frontier, &reach, &valid, Physics::Jstris);
-            for o in 0..4 {
-                next[o] |= rotated[o] & !reach[o];
-                reach[o] |= next[o];
-            }
-            frontier = next;
-        }
-        for o in 0..4usize {
-            let downable = valid[o] << 16;
-            let mut locks = reach[o] & inside[o] & !downable;
-            while locks != 0 {
-                let bit = locks.trailing_zeros();
-                locks &= locks - 1;
-                let y = (bit / 16) as i8;
-                let x = (bit % 16) as i8;
-                let cells = place_bits(p, o as u8, x, y);
-                if cells != target {
-                    continue;
-                }
-                let raw_board = board | cells;
-                return Some(Placement {
-                    piece: p,
-                    orientation: o as u8,
-                    x,
-                    y,
-                    board: normalize_after_placement(raw_board, self.height),
-                    raw_board,
-                    cells,
-                });
+            if y < min_y {
+                min_y = y;
             }
         }
-        None
+        let mut match_o = None;
+        for o in 0..4u8 {
+            if min_x <= MAX_X[p as usize][o as usize]
+                && min_y + MAX_Y[p as usize][o as usize] < self.height as i8
+                && place_bits(p, o, min_x, min_y) == target
+            {
+                match_o = Some(o);
+                break;
+            }
+        }
+        let o = match_o?;
+        let mut above = (target << 10) & full;
+        above |= (above << 10) & full;
+        above |= (above << 20) & full;
+        above |= (above << 10) & full;
+        if (board & above) == 0 {
+            return Some(Placement {
+                piece: p,
+                orientation: o,
+                x: min_x,
+                y: min_y,
+                board: full,
+                raw_board: full,
+                cells: target,
+            });
+        }
+        let mut scratch = Vec::with_capacity(4);
+        reachable_placements_into_filtered(
+            board,
+            p,
+            self.height,
+            Physics::Jstris,
+            &mut scratch,
+            |next| next == full,
+        );
+        scratch.into_iter().find(|pl| pl.cells == target)
     }
 
     // Remove only h-4 complete bottom rows. Walls, spawn-relative height,
@@ -589,10 +664,7 @@ impl PcSolver {
         if let Some(result) = self.tail_finish_placement(board, p) {
             return Some(result);
         }
-        if self.height > 4 {
-            return Some(self.generic_finish_placement(board, p));
-        }
-        None
+        Some(self.generic_finish_placement(board, p))
     }
 
     // When exactly one tetromino remains, LGB2 contains the exact finishing
@@ -663,6 +735,40 @@ impl PcSolver {
         mask
     }
 
+    #[inline]
+    pub(crate) fn stage8_pair_masks_exact(&self, board: u64) -> Option<&[u8; 7]> {
+        let (reduced, _) = self.tail_board4(board)?;
+        self.legal.as_ref()?.stage8_pair_masks_for(reduced)
+    }
+
+    #[inline]
+    pub(crate) fn stage8_pair_exact(
+        &self,
+        board: u64,
+        first: Piece,
+        next_piece_mask: u8,
+    ) -> Option<bool> {
+        let masks = self.stage8_pair_masks_exact(board)?;
+        Some((masks[first as usize] & next_piece_mask) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn stage8_allows_counts(&self, board: u64, remaining_counts: u32) -> bool {
+        let Some(masks) = self.stage8_pair_masks_exact(board) else {
+            return true;
+        };
+        let a = (remaining_counts.trailing_zeros() >> 2) as usize;
+        let rest = remaining_counts - (1u32 << (a * 4));
+        let b = (rest.trailing_zeros() >> 2) as usize;
+        (masks[a] & (1u8 << b)) != 0 || (a != b && (masks[b] & (1u8 << a)) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn stage9_can_finish_exact(&self, board: u64, piece: Piece) -> Option<bool> {
+        let (reduced, _) = self.tail_board4(board)?;
+        self.legal.as_ref()?.stage9_can_finish(reduced, piece)
+    }
+
     // Stage 8 has two tetrominoes left.  The oracle says which second piece
     // can follow a chosen first piece.  It is only a rejection test: when the
     // masks intersect we still enumerate exact first placements, preserving
@@ -678,14 +784,8 @@ impl PcSolver {
         if remaining != 2 {
             return true;
         }
-        let Some(pair_mask) = self.tail_board4(board).and_then(|(reduced, _)| {
-            self.legal
-                .as_ref()
-                .and_then(|t| t.stage8_pair_mask(reduced, first))
-        }) else {
-            return true;
-        };
-        pair_mask & next_piece_mask != 0
+        self.stage8_pair_exact(board, first, next_piece_mask)
+            .unwrap_or(true)
     }
     #[inline]
     fn trim_cache_between_requests(&mut self) {

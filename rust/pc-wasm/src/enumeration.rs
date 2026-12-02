@@ -182,7 +182,7 @@ pub unsafe extern "C" fn solver_can_pc_pattern_many(
         return 0;
     };
     for i in 0..count as usize {
-        if decode_queue_array(qbits[i], qlens[i]).is_none() {
+        if !PcSolver::valid_packed_queue(qbits[i], qlens[i]) {
             return 0;
         }
     }
@@ -256,7 +256,7 @@ pub unsafe extern "C" fn solver_enumerate_pc_path(
     if qbits
         .iter()
         .zip(qlens)
-        .any(|(&bits, &len)| decode_queue_array(bits, len).is_none())
+        .any(|(&bits, &len)| !PcSolver::valid_packed_queue(bits, len))
     {
         return u32::MAX;
     }
@@ -331,7 +331,7 @@ pub unsafe extern "C" fn solver_enumerate_pc_pattern(
         return u32::MAX;
     };
     for i in 0..count as usize {
-        if decode_queue_array(qbits[i], qlens[i]).is_none() {
+        if !PcSolver::valid_packed_queue(qbits[i], qlens[i]) {
             return u32::MAX;
         }
     }

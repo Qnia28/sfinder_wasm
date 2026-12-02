@@ -1,6 +1,6 @@
 # JavaScript API reference
 
-This is the public/runtime contract for Release 3.3.0.
+This is the public/runtime contract for Release 3.3.1.
 
 ## Recommended entry points
 

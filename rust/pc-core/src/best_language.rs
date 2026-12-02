@@ -35,27 +35,28 @@ pub(crate) fn collect(
                 if edge.next != TERMINAL_NODE && self.dag.productive[edge.next as usize] != 2 {
                     continue;
                 }
+                let piece = edge.piece();
                 let Some((next_cleared, mask)) = map_placement_to_original(
                     self.height,
                     cleared,
-                    edge.piece,
-                    edge.orientation,
-                    edge.x,
-                    edge.y,
-                    edge.raw_board,
+                    piece,
+                    edge.orientation(),
+                    edge.x(),
+                    edge.y(),
+                    edge.raw_full_rows(),
                 ) else {
                     continue;
                 };
                 if edge.next == TERMINAL_NODE {
-                    let color = CompactSolution::default().with_piece_mask(edge.piece, mask);
-                    let word = self.language.prepend(edge.piece as usize, 1)?;
+                    let color = CompactSolution::default().with_piece_mask(piece, mask);
+                    let word = self.language.prepend(piece as usize, 1)?;
                     let old = rows.get(&color).copied().unwrap_or(0);
                     rows.insert(color, self.language.union(old, word)?);
                 } else {
                     let suffix = self.visit(edge.next, next_cleared)?;
                     for (&color, &language) in suffix.iter() {
-                        let color = color.with_piece_mask(edge.piece, mask);
-                        let word = self.language.prepend(edge.piece as usize, language)?;
+                        let color = color.with_piece_mask(piece, mask);
+                        let word = self.language.prepend(piece as usize, language)?;
                         let old = rows.get(&color).copied().unwrap_or(0);
                         rows.insert(color, self.language.union(old, word)?);
                     }
