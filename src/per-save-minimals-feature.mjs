@@ -1,103 +1,40 @@
-import {
-  calculatePerSaveMinimals,
-  calculatePerSaveMinimalsAsync,
-  encodePerSaveMinimals,
-  resolvePerSaveTargetLines,
-} from "./per-save-minimals.mjs";
-import { decodeAndValidate } from "./pc-input.mjs";
-import { DEFAULT_FAST_POLICY } from './fast-budget-policy.mjs';
+import { decoder } from "tetris-fumen";
+import { boardFromFumenPage, popcount } from "./board.mjs";
+import { combineWithIntro, solutionPage } from "./fumen.mjs";
+import { extractCoverOptions } from "./cover-policy.mjs";
+import { expandPatternCasesInternal } from "./pattern.mjs";
+import { decodeAndValidate, validateClearHeight } from "./pc-input.mjs";
+import { calculatePerSaveMinimalsFromBoardAsync } from "./per-save-minimals-core.mjs";
 
-export function calculateLegacyPerSaveMinimalsFeature({
-  sourceFumen,
-  pattern,
-  title = "",
-  targetLines,
-  clear,
-  solver,
-  useHold = true,
-  candidateLimit = 16,
-}) {
-  const resolved = resolvePerSaveTargetLines({ targetLines, clear });
-  const context = decodeAndValidate(sourceFumen, resolved);
-  const calculation = calculatePerSaveMinimals({
-    sourceFumen,
-    pattern,
-    solver,
-    useHold,
-    targetLines: resolved,
-    candidateLimit,
-  }, context);
-  const encoded = encodePerSaveMinimals({ sourceFumen, title, calculation }, context.page);
-  const results = {};
-  for (const [piece, result] of Object.entries(calculation.results)) {
-    results[piece] = {
-      piece: result.piece,
-      success: result.success,
-      pcSuccess: result.pcSuccess,
-      total: result.total,
-      saveRate: result.saveRate,
-      guaranteed: result.guaranteed,
-      minimalCount: result.minimalCount,
-      coverageCounts: result.coverageCounts,
-      playableOrderCount: result.playableOrderCount,
-      label: result.label,
-    };
+export class PerSaveMinimalsInputError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'PerSaveMinimalsInputError';
   }
-  return {
-    targetLines: calculation.targetLines,
-    occupiedCells: calculation.occupiedCells,
-    remainingCells: calculation.remainingCells,
-    piecesNeeded: calculation.piecesNeeded,
-    expectedQueueLength: calculation.expectedQueueLength,
-    total: calculation.total,
-    pcSuccess: calculation.pcSuccess,
-    pcRate: calculation.pcRate,
-    results,
-    pageCounts: encoded.pageCounts,
-    fumen: encoded.fumen,
-  };
 }
 
-export async function calculatePerSaveMinimalsFeature({
-  sourceFumen,
-  pattern,
-  title = "",
-  targetLines,
-  clear,
-  solver,
-  useHold = true,
-  candidateLimit = 16,
-  exactHumanQuality = undefined,
-  primary = undefined, Primary = undefined,
-  useHiGHS = undefined,
-  UseHiGHS = undefined,
-  fastStateBudget = undefined,
-  fastPolicy = DEFAULT_FAST_POLICY, fastPreviewBudget = undefined, fastGraceBudget = undefined, fastDiagnostics = false,
-  secondaryWorkers = 'auto',
-  secondary = 'auto',
-  filterWorkers = 0,
-  signal = null,
-}) {
-  const resolved = resolvePerSaveTargetLines({ targetLines, clear });
-  const context = decodeAndValidate(sourceFumen, resolved);
+export async function calculatePerSaveMinimalsFeature(input) {
+  const {
+    sourceFumen,
+    pattern,
+    title = "",
+    clear = 4,
+    solver,
+    useHold = true,
+    qualityWorkers = 'auto',
+  } = input;
+  const context = decodeAndValidate(sourceFumen, clear);
   const calculation = await calculatePerSaveMinimalsAsync({
+    ...input,
     sourceFumen,
     pattern,
     solver,
     useHold,
-    targetLines: resolved,
-    candidateLimit,
-    exactHumanQuality,
-    primary: primary ?? Primary,
-    useHiGHS: useHiGHS ?? UseHiGHS ?? "auto",
-    fastStateBudget,
-    fastPolicy, fastPreviewBudget, fastGraceBudget, fastDiagnostics,
+    clear,
     includeCoverage: false,
-    secondaryWorkers,
-    secondary,
-    filterWorkers,
-    signal,
+    qualityWorkers,
   }, context);
+  input.emitProgress?.('encode');
   const encoded = encodePerSaveMinimals({ sourceFumen, title, calculation }, context.page);
   const results = {};
   for (const [piece, result] of Object.entries(calculation.results)) {
@@ -112,18 +49,12 @@ export async function calculatePerSaveMinimalsFeature({
       coverageCounts: result.coverageCounts,
       playableOrderCount: result.playableOrderCount,
       label: result.label,
-      humanQualityExact: result.humanQualityExact,
-      minimumCoverBackend: result.minimumCoverBackend,
-      primaryRequested: result.primaryRequested,
-      primaryResolved: result.primaryResolved,
-      cardinalityBackend: result.cardinalityBackend,
-      qualityBackend: result.qualityBackend,
-      fastTelemetry: result.fastTelemetry,
-      fastDecision: result.fastDecision,
+      qualityProven: result.qualityProven,
+      diagnostics: result.diagnostics,
     };
   }
   return {
-    targetLines: calculation.targetLines,
+    clear: calculation.clear,
     occupiedCells: calculation.occupiedCells,
     remainingCells: calculation.remainingCells,
     piecesNeeded: calculation.piecesNeeded,
@@ -137,5 +68,79 @@ export async function calculatePerSaveMinimalsFeature({
   };
 }
 
-export const calculatePerSaveMinimalsFeatureAsync = calculatePerSaveMinimalsFeature;
-export const calculatePerSaveMinimalsFeatureSync = calculateLegacyPerSaveMinimalsFeature;
+export async function calculatePerSaveMinimalsAsync(input, context) {
+  const {
+    sourceFumen, pattern, solver, useHold = true, clear = 4,
+    smallExactMaxCandidates = 48, includeCoverage = true, qualityWorkers = 'auto',
+  } = input;
+  const coverOptions = extractCoverOptions(input);
+  if (!context) validateClearHeight(clear);
+  const geometry = perSaveInputGeometry({ sourceFumen, clear }, context);
+  const queues = expandPatternCasesInternal(pattern);
+  if (queues.length === 0) throw new PerSaveMinimalsInputError('pattern expands to no queues');
+  const badQueue = queues.find(entry => entry.queue.length !== geometry.expectedQueueLength);
+  if (badQueue) {
+    throw new PerSaveMinimalsInputError(
+      `queue length is incompatible with this board: expected ${geometry.expectedQueueLength} ` +
+      `(${geometry.piecesNeeded} pieces needed + 1 save), got ${badQueue.queue.length}`,
+    );
+  }
+  return {
+    ...await calculatePerSaveMinimalsFromBoardAsync({
+      board: geometry.board, queues, solver, useHold,
+      ...coverOptions,
+      emitProgress: input.emitProgress && firstPiecePhase(input.emitProgress),
+      smallExactMaxCandidates, includeCoverage, qualityWorkers,
+    }),
+    clear,
+    occupiedCells: geometry.occupiedCells,
+    remainingCells: geometry.remainingCells,
+    piecesNeeded: geometry.piecesNeeded,
+    expectedQueueLength: geometry.expectedQueueLength,
+  };
+}
+
+// Pieces can run different quality routes; report each phase once per request.
+function firstPiecePhase(emit) {
+  const seen = new Set();
+  return phase => {
+    if (seen.has(phase)) return;
+    seen.add(phase);
+    emit(phase);
+  };
+}
+
+export function perSaveInputGeometry({ sourceFumen, clear }, context) {
+  const page = context?.page ?? decoder.decode(sourceFumen)[0];
+  if (!page) throw new PerSaveMinimalsInputError('empty fumen');
+  const board = context?.board ?? boardFromFumenPage(page, clear);
+  const occupiedCells = popcount(board);
+  const remainingCells = clear * 10 - occupiedCells;
+  if (remainingCells <= 0) {
+    throw new PerSaveMinimalsInputError(
+      `per-save minimals requires unfilled target cells: clear=${clear}, occupiedCells=${occupiedCells}`,
+    );
+  }
+  if (remainingCells % 4 !== 0) {
+    throw new PerSaveMinimalsInputError(
+      `occupied cell count is incompatible with a ${clear}-line PC: ` +
+      `remainingCells=${remainingCells} is not divisible by 4`,
+    );
+  }
+  const piecesNeeded = remainingCells / 4;
+  const expectedQueueLength = piecesNeeded + 1;
+  return { page, board, occupiedCells, remainingCells, piecesNeeded, expectedQueueLength };
+}
+
+export function encodePerSaveMinimals({ sourceFumen, title = '', calculation }, sourcePage) {
+  const pages = [];
+  const pageCounts = {};
+  for (const piece of Object.keys(calculation.results)) {
+    const result = calculation.results[piece];
+    pageCounts[piece] = result.solutions.length;
+    for (const solution of result.solutions) {
+      pages.push(solutionPage(calculation.board, solution, result.label, calculation.clear));
+    }
+  }
+  return { fumen: combineWithIntro(sourceFumen, title, pages, sourcePage), pageCounts };
+}

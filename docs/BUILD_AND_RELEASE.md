@@ -1,4 +1,4 @@
-# Building sfinder-wasm 3.3.1
+# Building sfinder-wasm 4.0.0
 
 This guide applies to the source repository. The user distribution ZIP includes
 ready-to-use JavaScript, WASM and data assets; it excludes Rust source, build
@@ -28,10 +28,9 @@ wasm/pc_wasm.wasm
 wasm/batch_wasm.wasm
 ```
 
-The default threshold configuration is `B`, enabling current propagation and
-root-forced handling. Leave `SFINDER_THRESHOLD_MODE` unset for the product
-configuration. The script also accepts `A` and `reference` as alternative source
-configurations; these are not the default 3.3.1 binaries.
+Product tests that use the research-only ABI need the separate binaries in
+`tools/research-wasm/`. Rebuild those with `bash scripts/build-research-wasm.sh`;
+they are not distribution assets.
 
 ## Generate the legal-board data
 
@@ -53,15 +52,17 @@ notices are described in [HiGHS integration](../HIGHS_INTEGRATION_AND_LICENSE.md
 
 ## Distribution ZIP
 
-The committed `.gitattributes` excludes `rust/`, `scripts/`, this guide, and
-`.gitattributes` itself from `git archive`. The source branch retains them.
-After review, create a ZIP from the approved commit:
+The committed `.gitattributes` excludes Rust sources, scripts, tests, tools,
+and development-only documentation from `git archive`. After review,
+package the approved commit using the manifest from testing those exact bytes:
 
 ```sh
-git archive --format=zip --prefix=sfinder-wasm-3.3.1/ --output=sfinder-wasm-3.3.1.zip APPROVED_COMMIT
+python tools/package-release.py --commit APPROVED_COMMIT --version 4.0.0 \
+  --out RELEASE_DIR --tested-runtime tested-runtime.json --notes RELEASE_NOTES.md
 ```
 
-Replace `APPROVED_COMMIT` with the reviewed commit ID. Keep the archive outside
-the tracked source tree. Archive generation does not rebuild binaries: use the
-approved bundled runtime, preserving all license notices and supplied Eigen
-source. Check the archive's file inventory and runtime hashes before publishing.
+Replace `APPROVED_COMMIT` with the reviewed commit ID and `RELEASE_DIR` with
+a new directory outside the tracked source tree. The packager writes
+`sfinder-wasm-4.0.zip` without rebuilding binaries. Preserve the license notices
+and supplied Eigen and HiGHS sources. Check `FILES.json` and `SHA256SUMS.txt`
+before publishing.

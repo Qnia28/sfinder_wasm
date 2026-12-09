@@ -53,6 +53,20 @@ function compileBranch(branch) {
   return { count: count([0, 0, 0]), prefixes };
 }
 
+export function validateMaxBatchPrefixes(maxBatchPrefixes) {
+  if (!Number.isInteger(maxBatchPrefixes) || maxBatchPrefixes < 1 || maxBatchPrefixes > 1000000) {
+    throw new RangeError('maxBatchPrefixes must be an integer in 1..1000000');
+  }
+}
+
+export function bigIntToNumeric(value) {
+  return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
+}
+
+export function bigIntPercent(part, total) {
+  return total ? Number(part * 100000000000000n / total) / 1000000000000 : 0;
+}
+
 export function createPatternPrefixSource(pattern, take) {
   if (!Number.isInteger(take) || take < 0) throw new RangeError('prefix length must be a nonnegative integer');
   const parsed = parsePattern(pattern);

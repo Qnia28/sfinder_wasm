@@ -10,3 +10,5 @@ pc-core = { path = "../pc-core" }
 
 [features]
 diagnostics = []
+# Test-only engine overrides; built by scripts/build-research-wasm.sh.
+research = []

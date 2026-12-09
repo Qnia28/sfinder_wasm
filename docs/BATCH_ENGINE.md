@@ -15,11 +15,7 @@ state where required.
 
 ## Current cover search architecture
 
-For ordinary 2-4 line static targets, cover traversal runs as one Rust/WASM
-search instead of a JavaScript recursive DFS that calls WASM once per placement.
-A target's operations and analysis queues are staged once; Rust performs exact
-locked reachability, line-clear/mode tracking, and queue/Hold coverage internally.
-JavaScript only reconstructs the public variants/orders and case results.
+For 2-6 line targets within the WASM engine limits (`<= 15` operations and `<= 21`-piece queues, including 5-6 line targets and unfolded histories up to 6 rows), cover traversal runs as one Rust/WASM search instead of a JavaScript recursive DFS that calls WASM once per placement. A target's operations and analysis queues are staged once; Rust performs exact locked reachability, line-clear/mode tracking (using 64-bit clear masks when operations exceed 10), and queue/Hold coverage internally. JavaScript only reconstructs the public variants/orders and case results.
 
 A multi-page Fumen can also encode one continuous placement history, as produced
 by solution-finder `spin --split yes`: each page operation is locked, lines are
@@ -30,14 +26,9 @@ clears, the internal exact-reachability roof is expanded only for that target, u
 to 6 rows. The requested clear height and public cover result remain unchanged.
 Static, unrelated Fumen pages continue to be analyzed as separate targets.
 
-For requested 5-6 line compatibility targets, and for unfolded operation-history
-targets whose temporary roof exceeds four rows, the fixed four-row batch engine
-is not used. The generic fallback keeps exact lock/T-spin tests in WASM but builds a structural
-DAG keyed by `(board, clearedRows, remainingOperationMask)`. Histories that reach
-the same future state therefore share all later placement checks. Public traces
-are reconstructed from DAG edges afterwards. Queue/Hold coverage is projected
-with one prefix trie shared by all concrete pattern cases and cached placement
-orders, rather than testing every `(queue, order)` pair independently.
+For queues longer than the packed WASM limit (21 pieces), Cover stages only the prefix needed by the largest accelerated target, plus one piece when Hold is enabled. The result maps back to the original cases, including duplicates.
+
+The generic JavaScript structural DAG fallback (`batch-orders.mjs`) handles targets above the WASM operation limit (`> 15` operations up to 30). It keeps exact lock/T-spin tests in WASM, shares future placement checks via a DAG keyed by `(board, clearedRows, remainingOperationMask)`, reconstructs public traces from DAG edges, and uses a JavaScript prefix trie on the original queues for coverage.
 
 The exact reverse-reachability graph uses compact integer state IDs, a fixed
 visited bitset, a fixed stack, and precomputed SRS-origin cells/bounds rather
@@ -77,7 +68,7 @@ tetris-end
 1l-or-pc / 2l-or-pc / 3l-or-pc / 4l-or-pc
 ```
 
-Cover also supports hold, `mirror=yes/no`, multi-page Fumen targets (both
+Cover also supports hold, boolean `mirror` (default `false`), multi-page Fumen targets (both
 independent pages and continuous operation histories), and semicolon-union queue
 patterns.
 
@@ -105,4 +96,4 @@ history instead, preserving the pre-clear coordinates needed for T-spin and
 order-sensitive cover analysis.
 
 For congruent, colored cells are treated as fill cells. Gray/X cells remain base
-garbage unless `blueGarbage` is enabled.
+garbage unless `blueGarbage` is enabled. Each congruent page comment defaults to `"ZIS"` when `"ZIS"` is a valid build order, otherwise the lexicographically last valid order.

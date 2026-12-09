@@ -1,4 +1,4 @@
-import { TETRIS_DISPLAY_ORDER } from "./piece-order.mjs";
+import { TETRIS_DISPLAY_ORDER } from "./pc-wasm-abi.mjs";
 
 const ALL = TETRIS_DISPLAY_ORDER;
 export const MAX_PATTERN_CASES = 1000000;
@@ -28,7 +28,7 @@ export function complement(set){
   return [...ALL].filter(p=>!excluded.has(p)).join('');
 }
 
-export function queuesForFinder(pattern){
+export function normalizeFinderPattern(pattern){
   // Validate before rewriting so malformed negative sets (for example [^TT])
   // cannot become a different, accidentally valid finder expression.
   parsePattern(pattern);

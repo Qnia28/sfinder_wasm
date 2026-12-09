@@ -75,10 +75,6 @@ impl DagEdge {
         ((self.packed >> 9) & 7) as i8
     }
     #[inline]
-    pub(crate) fn saved(self) -> u8 {
-        ((self.packed >> 12) & 7) as u8
-    }
-    #[inline]
     pub(crate) fn raw_full_rows(self) -> u8 {
         ((self.packed >> 15) & 63) as u8
     }
@@ -241,6 +237,26 @@ pub(crate) fn collect_exist_dag_orders(
 }
 
 pub(crate) const TERMINAL_NODE: u32 = u32::MAX;
+pub(crate) const TERMINAL_LAST_PIECE_BASE: u32 = u32::MAX - 7;
+
+#[inline]
+pub(crate) fn terminal_last_piece_node(piece: Piece) -> u32 {
+    TERMINAL_LAST_PIECE_BASE + piece as u32
+}
+
+#[inline]
+pub(crate) fn is_terminal_node(node: u32) -> bool {
+    node >= TERMINAL_LAST_PIECE_BASE
+}
+
+#[inline]
+pub(crate) fn terminal_last_piece(node: u32) -> Option<Piece> {
+    if (TERMINAL_LAST_PIECE_BASE..TERMINAL_NODE).contains(&node) {
+        Piece::from_u8((node - TERMINAL_LAST_PIECE_BASE) as u8)
+    } else {
+        None
+    }
+}
 
 // Three board-size planes store a 3-bit piece code (piece + 1) for every
 // placed cell. This is 24 bytes instead of carrying seven u64 piece masks
@@ -258,6 +274,11 @@ pub(crate) struct DagPathState {
     pub(crate) order_bits: u64,
 }
 impl CompactSolution {
+    #[inline]
+    pub(crate) fn occupied(self) -> u64 {
+        self.planes[0] | self.planes[1] | self.planes[2]
+    }
+
     #[inline]
     pub(crate) fn with_piece_mask(mut self, piece: Piece, mask: u64) -> Self {
         let code = piece as u8 + 1;
@@ -371,7 +392,7 @@ pub(crate) fn flat_dag_productive(dag: &mut FlatDag, node: u32) -> bool {
     let mut productive = false;
     for index in start..end {
         let next = dag.edges[index].next;
-        let edge_productive = next == TERMINAL_NODE || flat_dag_productive(dag, next);
+        let edge_productive = is_terminal_node(next) || flat_dag_productive(dag, next);
         productive |= edge_productive;
     }
     dag.productive[node as usize] = if productive { 2 } else { 1 };
@@ -386,17 +407,19 @@ pub(crate) struct ReconstructionMemo {
 }
 pub(crate) fn collect_flat_dag_paths(
     height: u8,
+    initial_board: u64,
     dag: &FlatDag,
     node: u32,
     path: DagPathState,
     out: &mut FastMap<CompactSolution, Vec<u64>>,
 ) -> ReconstructionMemo {
     let enabled = crate::order_language::OrderLanguage::path_count(dag, &[node]) >= 100_000;
-    collect_flat_dag_paths_with_memo(height, dag, node, path, enabled, out)
+    collect_flat_dag_paths_with_memo(height, initial_board, dag, node, path, enabled, out)
 }
 
 pub(crate) fn collect_flat_dag_paths_with_memo(
     height: u8,
+    initial_board: u64,
     dag: &FlatDag,
     node: u32,
     path: DagPathState,
@@ -409,14 +432,19 @@ pub(crate) fn collect_flat_dag_paths_with_memo(
         enabled,
         seen: FastSet::default(),
     };
-    walk_flat_dag_paths(height, dag, node, path, out, &mut memo);
+    let full_orig = board_mask(height);
+    let init_masked = initial_board & full_orig;
+    walk_flat_dag_paths(height, init_masked, full_orig, dag, node, path, out, &mut memo);
     // Do not retain request workspaces in the solver.
     memo.seen = FastSet::default();
     memo
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_flat_dag_paths(
     height: u8,
+    initial_board: u64,
+    full_orig: u64,
     dag: &FlatDag,
     node: u32,
     path: DagPathState,
@@ -435,7 +463,7 @@ fn walk_flat_dag_paths(
         }
     }
     for edge in dag.edges(node) {
-        if edge.next != TERMINAL_NODE && dag.productive[edge.next as usize] != 2 {
+        if !is_terminal_node(edge.next) && dag.productive[edge.next as usize] != 2 {
             continue;
         }
         let piece = edge.piece();
@@ -457,9 +485,21 @@ fn walk_flat_dag_paths(
             if entry.last() != Some(&next_order) {
                 entry.push(next_order);
             }
+        } else if let Some(lp) = terminal_last_piece(edge.next) {
+            // The final piece uniquely occupies the remaining 4 empty original cells.
+            let last_mask = full_orig & !(initial_board | next_compact.occupied());
+            debug_assert_eq!(last_mask.count_ones(), 4);
+            let final_compact = next_compact.with_piece_mask(lp, last_mask);
+            let final_order = next_order | ((lp as u64 + 1) << ((path.depth as u32 + 1) * 3));
+            let entry = out.entry(final_compact).or_default();
+            if entry.last() != Some(&final_order) {
+                entry.push(final_order);
+            }
         } else {
             walk_flat_dag_paths(
                 height,
+                initial_board,
+                full_orig,
                 dag,
                 edge.next,
                 DagPathState {

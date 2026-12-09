@@ -22,6 +22,8 @@ impl StructuralKey for FastStructuralKey {
     #[inline]
     fn make(st: StructuralState) -> u64 {
         debug_assert_eq!(st.board >> 40, 0);
+        debug_assert!(st.idx < 16);
+        debug_assert!(st.hold < 8);
         st.board | ((st.idx as u64) << 40) | ((st.hold as u64) << 44) | ((st.placed as u64) << 47)
     }
 }
@@ -48,6 +50,9 @@ impl CompletionKey for FastCompletionKey {
     type Key = u64;
     #[inline]
     fn make(board: u64, qlen: u8, hold: u8) -> u64 {
+        debug_assert_eq!(board >> 40, 0);
+        debug_assert!(qlen < 32);
+        debug_assert!(hold < 8);
         board | ((qlen as u64) << 40) | ((hold as u64) << 45)
     }
 }
@@ -57,6 +62,9 @@ impl CompletionKey for CompatCompletionKey {
     type Key = u128;
     #[inline]
     fn make(board: u64, qlen: u8, hold: u8) -> u128 {
+        debug_assert_eq!(board >> 60, 0);
+        debug_assert!(qlen < 32);
+        debug_assert!(hold < 8);
         (board as u128) | ((qlen as u128) << 60) | ((hold as u128) << 65)
     }
 }
@@ -200,6 +208,7 @@ impl PcSolver {
         use_hold: bool,
         dead: &mut FastSet<K::Key>,
     ) -> bool {
+        let board = board & board_mask(self.height);
         let total = self.height as u32 * 10;
         let empty = total.saturating_sub(board.count_ones());
         if !empty.is_multiple_of(4) {
@@ -460,6 +469,7 @@ impl PcSolver {
         use_hold: bool,
     ) -> Option<(FlatDag, u32, u8, u8)> {
         self.trim_cache_between_requests();
+        let initial = initial & board_mask(self.height);
         let total = self.height as u32 * 10;
         let empty = total.saturating_sub(initial.count_ones());
         if !empty.is_multiple_of(4) {
@@ -488,15 +498,14 @@ impl PcSolver {
         let mut edges = Vec::new();
         let root =
             Self::ensure_structural_state::<K>(start, &mut state_ids, &mut states, &mut nodes);
-        let n = queue.len() as u8;
         let mut cursor = 0usize;
         while cursor < states.len() {
             let st = states[cursor];
             self.nodes += 1;
             let remaining = req - st.placed;
             let edge_start = edges.len();
-            if st.idx < n {
-                let cur = queue[st.idx as usize];
+            let idx = usize::from(st.idx);
+            if let Some(&cur) = queue.get(idx) {
                 if self.stage8_pair_allows(
                     st.board,
                     cur,
@@ -522,8 +531,7 @@ impl PcSolver {
                 }
                 if use_hold {
                     if st.hold == 7 {
-                        if st.idx + 1 < n {
-                            let next_piece = queue[st.idx as usize + 1];
+                        if let Some(&next_piece) = queue.get(idx + 1) {
                             if self.stage8_pair_allows(
                                 st.board,
                                 next_piece,
@@ -634,6 +642,7 @@ impl PcSolver {
         let mut solutions: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
         let reconstruction = collect_flat_dag_paths(
             self.height,
+            initial,
             &dag,
             root,
             DagPathState {
@@ -687,6 +696,7 @@ impl PcSolver {
         let mut solutions: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
         let stats = collect_flat_dag_paths(
             self.height,
+            initial,
             &dag,
             root,
             DagPathState {
@@ -722,7 +732,8 @@ impl PcSolver {
         else {
             return Vec::new();
         };
-        let (geometry, stats) = crate::geometry::collect_geometry(self.height, &dag, root, cleared);
+        let (geometry, stats) =
+            crate::geometry::collect_geometry(self.height, initial, &dag, root, cleared);
         self.reconstruction_visits += stats.visits;
         self.reconstruction_skipped += stats.skipped;
         geometry
@@ -816,19 +827,19 @@ impl PcSolver {
     }
 
     pub fn saved_piece_for_solution(queue: &[Piece], solution: &Solution) -> u8 {
-        let mut remaining = [0i16; 7];
+        let mut remaining = [0isize; 7];
         for &piece in queue {
             remaining[piece as usize] += 1;
         }
         for piece in Piece::ALL {
-            let used = (solution.masks[piece as usize].count_ones() / 4) as i16;
+            let used = (solution.masks[piece as usize].count_ones() / 4) as isize;
             remaining[piece as usize] -= used;
             if remaining[piece as usize] < 0 {
                 return 7;
             }
         }
         let mut saved = 7u8;
-        let mut total = 0i16;
+        let mut total = 0isize;
         for piece in Piece::ALL {
             let count = remaining[piece as usize];
             total += count;
@@ -842,159 +853,11 @@ impl PcSolver {
         if total == 1 { saved } else { 7 }
     }
 
-    // Return the save-piece set reachable from a DAG node.  Because every
-    // edge advances `placed`, the graph is acyclic even when multiple paths
-    // merge into the same structural state.
-    #[allow(dead_code)]
-    fn reachable_save_mask(dag: &FlatDag, node: u32, memo: &mut [u8]) -> u8 {
-        let cached = memo[node as usize];
-        if cached != u8::MAX {
-            return cached;
-        }
-        let mut mask = 0u8;
-        for edge in dag.edges(node) {
-            if edge.next == TERMINAL_NODE {
-                let saved = edge.saved();
-                if saved < 7 {
-                    mask |= 1 << saved;
-                }
-            } else {
-                mask |= Self::reachable_save_mask(dag, edge.next, memo);
-            }
-        }
-        memo[node as usize] = mask;
-        mask
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    fn candidate_quota_full(mask: u8, limit: usize, out: &[Vec<CompactSolution>; 7]) -> bool {
-        Piece::ALL
-            .iter()
-            .all(|&piece| mask & (1 << piece as u8) == 0 || out[piece as usize].len() >= limit)
-    }
-
-    // Traverse the successful DAG only once and retain at most `limit`
-    // distinct geometries for every reachable save piece.  This replaces the
-    // older per-save repeated traversal while preserving bounded Top-K work.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
-    fn collect_save_candidates(
-        height: u8,
-        dag: &FlatDag,
-        node: u32,
-        cleared_rows: u8,
-        compact: CompactSolution,
-        reachable_mask: u8,
-        limit: usize,
-        seen: &mut [FastSet<CompactSolution>; 7],
-        out: &mut [Vec<CompactSolution>; 7],
-    ) -> bool {
-        for edge in dag.edges(node) {
-            let piece = edge.piece();
-            let Some((next_cleared, original_mask)) = map_placement_to_original(
-                height,
-                cleared_rows,
-                piece,
-                edge.orientation(),
-                edge.x(),
-                edge.y(),
-                edge.raw_full_rows(),
-            ) else {
-                continue;
-            };
-            let next_compact = compact.with_piece_mask(piece, original_mask);
-            if edge.next == TERMINAL_NODE {
-                let saved = edge.saved();
-                if saved < 7 {
-                    let index = saved as usize;
-                    if out[index].len() < limit && seen[index].insert(next_compact) {
-                        out[index].push(next_compact);
-                    }
-                }
-            } else if Self::collect_save_candidates(
-                height,
-                dag,
-                edge.next,
-                next_cleared,
-                next_compact,
-                reachable_mask,
-                limit,
-                seen,
-                out,
-            ) {
-                return true;
-            }
-            if Self::candidate_quota_full(reachable_mask, limit, out) {
-                return true;
-            }
-        }
-        false
-    }
-
-    // Count the distinct piece-type placement orders that lead to one selected
-    // geometry.  This second pass only follows edges whose cells belong to the
-    // candidate, so it avoids materializing unrelated PC solutions.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
-    fn collect_candidate_orders(
-        height: u8,
-        dag: &FlatDag,
-        node: u32,
-        depth: u8,
-        cleared_rows: u8,
-        compact: CompactSolution,
-        target: CompactSolution,
-        target_masks: &[u64; 7],
-        order_bits: u64,
-        orders: &mut FastSet<u64>,
-    ) {
-        for edge in dag.edges(node) {
-            let piece = edge.piece();
-            let Some((next_cleared, original_mask)) = map_placement_to_original(
-                height,
-                cleared_rows,
-                piece,
-                edge.orientation(),
-                edge.x(),
-                edge.y(),
-                edge.raw_full_rows(),
-            ) else {
-                continue;
-            };
-            let allowed = target_masks[piece as usize];
-            if original_mask & !allowed != 0 {
-                continue;
-            }
-            let next_compact = compact.with_piece_mask(piece, original_mask);
-            let next_order = order_bits | ((piece as u64 + 1) << (depth as u32 * 3));
-            if edge.next == TERMINAL_NODE {
-                if next_compact == target {
-                    orders.insert(next_order);
-                }
-            } else {
-                Self::collect_candidate_orders(
-                    height,
-                    dag,
-                    edge.next,
-                    depth + 1,
-                    next_cleared,
-                    next_compact,
-                    target,
-                    target_masks,
-                    next_order,
-                    orders,
-                );
-            }
-        }
-    }
-
     pub fn per_save_best(
         &mut self,
         initial: u64,
         queue: &[Piece],
         use_hold: bool,
-        _candidate_limit: usize,
     ) -> Vec<(Piece, Solution)> {
         let compact = self.exact_compact_order_counts(initial, queue, use_hold);
         if compact.is_empty() {
@@ -1003,8 +866,6 @@ impl PcSolver {
 
         // Exact per-save ranking: maximize playable-order count for each saved
         // piece, then apply the same stable solution-key tie as full enumeration.
-        // candidate_limit remains in the ABI for compatibility but no longer
-        // bounds or approximates production results.
         let mut best: [Option<(CompactSolution, u32)>; 7] = [None; 7];
         for (solution, order_count) in compact {
             debug_assert!(order_count > 0);

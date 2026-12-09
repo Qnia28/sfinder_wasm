@@ -97,6 +97,53 @@ fn simple_two_line() {
     let mut s = PcSolver::new(2);
     assert!(s.can_pc(0, &[Piece::O; 5], true))
 }
+
+#[test]
+fn long_slice_queue_keeps_playable_prefix() {
+    let mut solver = PcSolver::new(2);
+    let board = full_board(2) ^ 0xc03;
+    let queue = [Piece::O; 256];
+    assert_eq!(solver.enumerate_pc(board, &queue, false).len(), 1);
+    assert!(solver.best_pc(board, &queue, false).is_some());
+
+    let mut held_queue = [Piece::I; 257];
+    held_queue[1] = Piece::O;
+    assert_eq!(PcSolver::next_piece_mask(&held_queue, 0, 7, true),
+               (1 << Piece::I as u8) | (1 << Piece::O as u8));
+    assert!(solver.best_pc(board, &held_queue, true).is_some());
+    assert!(solver.best_pc(board, &held_queue, false).is_none());
+    assert!(
+        solver
+            .per_save_best(board, &vec![Piece::O; 32768], false)
+            .is_empty()
+    );
+}
+
+#[test]
+fn unused_board_bits_do_not_change_pc_search() {
+    for height in 2..=6 {
+        let mut solver = PcSolver::new(height);
+        let full = full_board(height);
+        let clean = full ^ 0xc03;
+        let dirty = clean | !full;
+        let bits = [Piece::O as u64];
+        assert!(solver.can_pc(dirty, &[Piece::O], false));
+        assert_eq!(solver.best_pc(dirty, &[Piece::O], false).unwrap().masks[Piece::O as usize], 0xc03);
+        let mut result = [0];
+        assert!(solver.can_pc_pattern_many_packed(dirty, &bits, &[1], false, &mut result));
+        assert_eq!(result, [1]);
+        assert!(solver.can_pc_pattern_many_packed(u64::MAX, &bits, &[1], false, &mut result));
+        assert_eq!(result, [1]);
+        let paths = solver.enumerate_pc_path_packed(clean, &bits, &[1], false).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(solver.enumerate_pc_path_packed(dirty, &bits, &[1], false).unwrap(), paths);
+        assert_eq!(solver.enumerate_pc_pattern_packed(dirty, &bits, &[1], false).unwrap().len(), 1);
+        let saves = solver.save_outcomes_pattern_packed(clean, &bits, &[1], false).unwrap();
+        assert!(!saves.is_empty());
+        assert_eq!(solver.save_outcomes_pattern_packed(dirty, &bits, &[1], false).unwrap(), saves);
+    }
+}
+
 #[test]
 fn cover_exact_reachability_preserves_one_side_i_tuck() {
     let s_mask = 0x3006u64;
@@ -152,14 +199,14 @@ fn structural_enumerator_counts_playable_piece_orders() {
     let solutions = solver.enumerate_pc(0, &queue, true);
     assert!(!solutions.is_empty());
     assert!(solutions.iter().all(|s| s.order_count >= 1));
-    let best = solver.per_save_best(0, &queue, true, 16);
+    let best = solver.per_save_best(0, &queue, true);
     assert_eq!(best.len(), 1);
     assert_eq!(best[0].0, Piece::O);
     assert!(best[0].1.order_count >= 1);
 }
 
 #[test]
-fn per_save_best_is_exact_beyond_legacy_candidate_limit() {
+fn per_save_best_matches_full_enumeration_ranking() {
     let board = 0x3c0f03c0fu64;
     let queue = [
         Piece::O,
@@ -190,7 +237,8 @@ fn per_save_best_is_exact_beyond_legacy_candidate_limit() {
             *slot = Some(candidate);
         }
     }
-    let direct = solver.per_save_best(board, &queue, true, 16);
+    let direct = solver.per_save_best(board, &queue, true);
+    assert_eq!(direct.len(), expected.iter().flatten().count());
     for (piece, actual) in direct {
         let expected = expected[piece as usize].expect("expected save result");
         assert_eq!(actual.order_count, expected.order_count);
@@ -594,7 +642,7 @@ fn queue_trie_interval_remap_both_paths() {
 // produces the same results as scalar single-queue can_pc/enumerate_pc for
 // every dimension: hold on/off, exact existence, original case ordering,
 // per-solution exact masks, per-solution case membership, per-case
-// playableOrderCount, and the full min_cover pipeline (selected solution
+// playableOrderCount, and the full cover pipeline (selected solution
 // masks + quality vector).
 fn assert_pattern_parity(
     board: u64,
@@ -708,7 +756,7 @@ fn assert_pattern_parity(
         "{label}: non-deterministic mask order hold={use_hold}"
     );
 
-    // 4. min_cover pipeline: final selected solution masks and quality vector.
+    // 4. cover pipeline: final selected solution masks and quality vector.
     let all_solvable = expected_can_pc.iter().all(|&v| v != 0);
     if all_solvable {
         let n_solutions = enum_rows.len();
@@ -736,14 +784,14 @@ fn assert_pattern_parity(
         }
         let n_scalar_solutions = scalar_masks_ordered.len();
 
-        let result_p2 = min_cover::exact_minimum_cover(&raw_cases_p2, n_solutions);
-        let result_scalar = min_cover::exact_minimum_cover(&raw_cases_scalar, n_scalar_solutions);
+        let result_p2 = cover::solve_cover_optimal(&raw_cases_p2, n_solutions);
+        let result_scalar = cover::solve_cover_optimal(&raw_cases_scalar, n_scalar_solutions);
 
         match (result_p2, result_scalar) {
             (Some(rp), Some(rs)) => {
                 assert_eq!(
                     rp.quality, rs.quality,
-                    "{label}: min_cover quality vector mismatch hold={use_hold}"
+                    "{label}: cover quality vector mismatch hold={use_hold}"
                 );
                 let mut sel_p2: Vec<[u64; 7]> = rp
                     .selected
@@ -759,11 +807,11 @@ fn assert_pattern_parity(
                 sel_scalar.sort_unstable();
                 assert_eq!(
                     sel_p2, sel_scalar,
-                    "{label}: min_cover selected masks mismatch hold={use_hold}"
+                    "{label}: cover selected masks mismatch hold={use_hold}"
                 );
             }
             (None, None) => {}
-            _ => panic!("{label}: min_cover returned Some vs None mismatch hold={use_hold}"),
+            _ => panic!("{label}: cover returned Some vs None mismatch hold={use_hold}"),
         }
     }
 }
@@ -1251,7 +1299,7 @@ fn generic_finish_c2_regression() {
 // Complete differential parity across hold on/off and heights 4/5/6.
 // Covers: original case ordering, duplicate queues, variable queue lengths,
 // exact solution masks, per-solution case membership, every
-// playableOrderCount, final selected IDs (via min_cover), and complete
+// playableOrderCount, final selected IDs (via cover), and complete
 // qualityVector.
 #[test]
 fn queue_trie_interval_parity_matrix() {
@@ -1412,8 +1460,8 @@ fn initial_completed_middle_row_uses_normalized_legal_board_in_all_searches() {
         reference.best_pc(initial, &queue, true)
     );
     assert_eq!(
-        guarded.per_save_best(initial, &queue, true, 16),
-        reference.per_save_best(initial, &queue, true, 16)
+        guarded.per_save_best(initial, &queue, true),
+        reference.per_save_best(initial, &queue, true)
     );
     let path = guarded
         .enumerate_pc_path_packed(initial, &queues, &lengths, true)
@@ -1487,5 +1535,215 @@ fn bitset_dedup_preserves_every_placement_and_its_order() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn best_language_rejects_two_step_terminal_leaves_without_panicking() {
+    let dag = FlatDag {
+        nodes: vec![FlatDagNode {
+            edge_start: 0,
+            edge_len: 1,
+        }],
+        edges: vec![DagEdge::new(
+            terminal_last_piece_node(Piece::O),
+            Piece::I,
+            0,
+            0,
+            0,
+            7,
+            0,
+            4,
+        )],
+        productive: vec![2],
+    };
+    assert!(best_language::collect(4, &dag, 0, 0, 1000).is_none());
+    assert!(best_language::collect(4, &dag, TERMINAL_NODE, 0, 1000).is_none());
+}
+
+#[test]
+fn set_prune_false_disables_column_run_reject_in_tall_pattern_dags() {
+    // 5-line board: col 0 empty (5), col 1 rows 0..2 empty (2), col 2 empty (5),
+    // col 3 rows 0..4 empty (4), cols 4..10 filled -> 16 empty cells (4 pieces).
+    let mut initial_4p = full_board(5);
+    for y in 0..5u32 {
+        initial_4p &= !(1u64 << (y * 10));
+        initial_4p &= !(1u64 << (y * 10 + 2));
+        if y < 2 {
+            initial_4p &= !(1u64 << (y * 10 + 1));
+        }
+        if y < 4 {
+            initial_4p &= !(1u64 << (y * 10 + 3));
+        }
+    }
+    assert!(!column_run_reject(initial_4p, 5));
+    let q4 = [queue_codec::encode_queue_ascii("OILJ").unwrap()];
+    let roots_4p = PcSolver::pattern_multiset_roots(&q4, &[4], 4, false);
+
+    let mut pruned = PcSolver::new(5);
+    let mut unpruned = PcSolver::new(5);
+    unpruned.set_prune(false);
+
+    let (dag_pruned, _, _) = pruned.build_multiset_dag(initial_4p, &roots_4p);
+    let (dag_unpruned, _, _) = unpruned.build_multiset_dag(initial_4p, &roots_4p);
+    assert!(dag_unpruned.nodes.len() > dag_pruned.nodes.len());
+
+    let (exist_pruned_4p, _, _) = pruned.build_existence_dag(initial_4p, &roots_4p);
+    let (exist_unpruned_4p, _, _) = unpruned.build_existence_dag(initial_4p, &roots_4p);
+    assert!(exist_unpruned_4p.nodes.len() > exist_pruned_4p.nodes.len());
+
+    // 3-piece variant (col 3 filled -> 12 empty cells) exercises the remaining==3 ExistDag branch.
+    let mut initial_3p = initial_4p;
+    for y in 0..4u32 {
+        initial_3p |= 1u64 << (y * 10 + 3);
+    }
+    let q3 = [queue_codec::encode_queue_ascii("OIL").unwrap()];
+    let roots_3p = PcSolver::pattern_multiset_roots(&q3, &[3], 3, false);
+    let (exist_pruned_3p, _, _) = pruned.build_existence_dag(initial_3p, &roots_3p);
+    let (exist_unpruned_3p, _, _) = unpruned.build_existence_dag(initial_3p, &roots_3p);
+    assert!(exist_unpruned_3p.nodes.len() > exist_pruned_3p.nodes.len());
+}
+
+#[test]
+fn geometry_budget_at_or_above_default_preserves_leaf_projection() {
+    // 2-line board with cols 0..6 empty (12 cells, 3 pieces): OII and IOI/IIO are all valid
+    // multiset DAG branches, so QueueProjection prunes I-first children while LeafProjection visits them.
+    let initial = full_board(2) ^ (0x3fu64 | (0x3fu64 << 10));
+    let mut solver = PcSolver::new(2);
+    let qbits = [queue_codec::encode_queue_ascii("OII").unwrap()];
+    let qlens = [3u8];
+    let roots_set = PcSolver::pattern_multiset_roots(&qbits, &qlens, 3, false);
+    let (dag, roots, _) = solver.build_multiset_dag(initial, &roots_set);
+    let trie = QueueTrie::new(&qbits, &qlens).unwrap();
+
+    let (rows_default, stats_default) = geometry::collect_path_geometry(
+        2,
+        initial,
+        &dag,
+        &roots,
+        0,
+        &trie,
+        false,
+        3,
+        DEFAULT_GEOMETRY_STATE_BUDGET,
+    )
+    .unwrap();
+    let (rows_higher, stats_higher) = geometry::collect_path_geometry(
+        2,
+        initial,
+        &dag,
+        &roots,
+        0,
+        &trie,
+        false,
+        3,
+        DEFAULT_GEOMETRY_STATE_BUDGET + 1,
+    )
+    .unwrap();
+    let (rows_lower, stats_lower) = geometry::collect_path_geometry(
+        2,
+        initial,
+        &dag,
+        &roots,
+        0,
+        &trie,
+        false,
+        3,
+        DEFAULT_GEOMETRY_STATE_BUDGET - 1,
+    )
+    .unwrap();
+
+    assert_eq!(rows_default, rows_higher);
+    assert_eq!(rows_default, rows_lower);
+    assert_eq!(stats_higher.visits, stats_default.visits);
+    assert!(stats_lower.visits < stats_default.visits);
+    assert!(
+        geometry::collect_path_geometry(2, initial, &dag, &roots, 0, &trie, false, 3, 0).is_none()
+    );
+}
+
+#[test]
+fn placement_cache_key_separates_six_line_boards_and_pieces() {
+    // A 40-bit piece shift would alias board 1 << 40 with piece J on board 0.
+    let boards = [
+        0u64,
+        1 << 40,
+        1 << 41,
+        1 << 42,
+        1 << 59,
+        (1 << 59) | (1 << 40),
+        board_mask(6),
+    ];
+    let mut keys = FastSet::default();
+    for board in boards {
+        for p in Piece::ALL {
+            let key = cache_key(board, p);
+            assert_eq!(key & ((1u64 << 60) - 1), board);
+            assert_eq!(key >> 60, p as u64);
+            assert!(keys.insert(key), "board={board:x} p={p:?}");
+        }
+    }
+}
+
+#[test]
+fn tall_placement_cache_hits_trims_and_resets() {
+    for height in [5u8, 6] {
+        let mut s = PcSolver::new(height);
+        s.set_prune(false);
+        let top = 1u64 << (height as u32 * 10 - 1);
+        for board in [0, top] {
+            for p in Piece::ALL {
+                let miss = s.placement_set(board, p);
+                let hit = s.placement_set(board, p);
+                assert!(Rc::ptr_eq(&miss.placements, &hit.placements));
+                assert!(
+                    miss.placements
+                        .iter()
+                        .all(|pl| pl.raw_board & board == board),
+                    "h={height} board={board:x} p={p:?}"
+                );
+            }
+        }
+        assert_eq!(s.placement_cache_misses, 14, "h={height}");
+        assert_eq!(s.placement_cache_hits, 14, "h={height}");
+        assert_eq!(s.placement_cache_entries(), 14, "h={height}");
+        let full_bytes = s.placement_cache_estimated_bytes();
+
+        s.set_prune(true);
+        assert_eq!(s.placement_cache_entries(), 0);
+        assert_eq!(s.placement_cache_estimated_bytes(), 0);
+        s.set_prune(true);
+        s.set_prune(false);
+        for board in [0, top] {
+            for p in Piece::ALL {
+                s.placement_set(board, p);
+            }
+        }
+        assert_eq!(s.placement_cache_misses, 28, "h={height}");
+        assert_eq!(s.placement_cache_estimated_bytes(), full_bytes);
+
+        // Request-boundary trim keeps at most 3/4 of the new budget.
+        let budget = 2048;
+        assert!(full_bytes > budget);
+        s.set_placement_cache_budget(budget);
+        assert!(s.placement_cache_evictions > 0, "h={height}");
+        assert!(s.placement_cache_entries() < 14, "h={height}");
+        assert!(s.placement_cache_estimated_bytes() <= budget * 3 / 4);
+
+        // Two request boundaries later, an over-budget insert evicts the
+        // entries older than the previous request.
+        s.trim_cache_between_requests();
+        s.trim_cache_between_requests();
+        let evicted = s.placement_cache_evictions;
+        for p in Piece::ALL {
+            s.placement_set(1, p);
+        }
+        assert!(s.placement_cache_evictions > evicted, "h={height}");
+        assert!(s.placement_cache_estimated_bytes() <= budget);
+        assert!(
+            s.placement_cache
+                .values()
+                .all(|entry| entry.epoch + 1 >= s.cache_epoch)
+        );
     }
 }

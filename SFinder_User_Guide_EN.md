@@ -1,212 +1,113 @@
 # sfinder-wasm User Guide
 
-This guide describes sfinder-wasm 3.3.1. It documents the
-browser/JavaScript engine rather than the historical Java/Python CLI wrappers.
+This guide describes the current `sfinder-wasm` browser/JavaScript engine from a user perspective.
 
 ## Choosing a feature
 
-| Goal | Feature |
+| Goal | Feature (`kind`) |
 |---|---|
-| Every distinct PC solution for a pattern, ranked by coverage | Path |
-| PC rate and failed queues for a pattern | Chance |
-| Rate of a requested save condition | Saves |
-| Smallest solution set covering successful cases | Minimals |
-| Independent minimals for Save T/I/L/... | Per-save minimals |
-| One preferred solution for one exact queue | Solve one |
-| Every solution for one exact queue | Solve all |
-| Every P+1 solution grouped by saved piece | Per-save all |
-| Queue coverage of supplied target operations | Cover |
-| Alternative piece decompositions of a fill region | Congruent |
-| Congruent alternatives plus coverage | Congruent cover |
+| Every distinct PC solution for a pattern, ranked by coverage | `path` |
+| PC success rate and failed queues for a pattern | `chance` |
+| Success rate for save conditions | `saves` |
+| Smallest solution set covering successful cases | `minimals` |
+| Independent minimals for each saved piece (T/I/L/J/O/S/Z) | `per-save-minimals` |
+| One preferred solution for one concrete queue | `solve-one` |
+| Every solution for one concrete queue | `solve-all` |
+| Every P+1 solution grouped by saved piece | `per-save-all` |
+| Queue coverage of supplied target placements | `cover` |
+| Cover rate plus PC solve rate per target drawing | `cover-percent` |
+| Alternate piece decompositions of a fill region | `congruent` |
+| Congruent alternatives plus queue coverage | `congruent-cover` |
 
 ## Common inputs
 
-PC analysis supports target heights from **2 through 6 lines**. Blocks above the
-selected height are rejected.
+Both clients accept `client.request(kind, input, { onProgress, signal })`.
+`onProgress({ phase, detail })` reports the stages the request actually uses;
+for example, `ready` includes the prepared PC height in `detail.clear`.
+Request errors have a name and message and may carry a `code` and `details`.
+Cancelling an active job still terminates the worker. See the [v2 envelopes and fixed-K WASM changes](docs/API_REFERENCE.md#worker-protocol-v2) for raw integrations.
 
-SFinder-style patterns include:
+- Set the height with `clear` (**2 through 6**, default `4`). Single-queue commands and `per-save-minimals` also return it as `clear`. Blocks above the selected height are rejected.
+- Pattern syntax supports `*p7`, `[JSZO]!`, `[LJISZ]p4`, `[^TIL]!`, comma-joined stages, and semicolon-separated branches (`TI,[JOS]!,*p2;TO,[IJS]!,*p2`).
+- Semicolon branches remain distinct cases even if they expand to the same queue string.
+- Single-queue commands (`solve-one`, `solve-all`, `per-save-all`) require a concrete queue, not pattern syntax.
 
-```text
-TOILJSZ
-*p7
-[JSZO]!
-[LJISZ]p4
-[^TIL]!
-I[JS]![TO]!,*p2
-TI,[JOS]!,*p2;TO,[IJS]!,*p2
-```
+## Path (`path`)
 
-Semicolon branches stay distinct analysis cases even when they expand to the same
-queue string. Exact single-queue commands do not accept pattern syntax.
+Enumerates every distinct PC solution reachable by at least one case in the pattern and encodes them as Fumen pages:
 
-## Path
+- Ordered by **coverage descending**, then canonical solution key ascending.
+- Each page comment has the form `32.86% (1656/5040)` over all concrete cases.
+- Returns `fumen: null` when no case is solvable.
 
-Path enumerates every distinct PC solution geometry reachable by at least one
-case in the supplied pattern and returns the result as Fumen pages. It uses a
-dedicated high-throughput enumeration path rather than requiring callers to run
-single-queue enumeration repeatedly.
+## Chance (`chance`)
 
-Pages are ordered by **coverage descending**. Equal-coverage pages use the stable
-solution key as a deterministic tie-break. Each page comment shows that
-solution's coverage over all concrete cases:
+Checks whether each queue has at least one PC solution and returns `total`, `success`, `failed`, `failedQueues`, and `percent`. `outputMode: 'count'` omits `failedQueues` and evaluates large patterns via weighted prefixes. Empty valid patterns return zeros.
 
-```text
-32.86% (1656/5040)
-```
+## Saves (`saves`)
 
-The denominator includes every concrete case. If separate semicolon branches
-expand to the same queue string, those branches still count as separate cases.
-`fumen` is null when no PC solution exists for any case.
-
-## Chance
-
-Chance answers only whether at least one PC solution exists for each case. It
-returns total/success/failed counts, failed queues, and percentage.
-If a valid pattern expands to no queues, both queues/count modes return zero
-counts and zero percent; queues mode returns an empty failed-queue list.
-
-## Saves
-
-Saves first collects **all exact save outcomes for one queue**, preserving
-multiplicity, then evaluates the expression against that outcome set.
+Collects **all exact save outcomes for each queue** (preserving duplicate pieces) and evaluates expressions against that outcome set:
 
 ```text
 T       at least one outcome contains T
 TI      one exact outcome contains both T and I
 T||I    T or I is saveable
-T&&I    T is saveable and I is saveable, possibly through different outcomes
+T&&I    T is saveable and I is saveable (possibly via different outcomes)
 ^T      at least one outcome avoids T
 !T      no outcome contains T
 TT      one outcome contains two T pieces
-/TT/    regular expression against exact save strings
+/TT/    regex against exact save strings
 ```
 
-Thus `TI != T&&I` and `^T != !T` in Saves.
+- Thus `TI != T&&I` and `^T != !T` in `saves`.
+- Omitted `wantedSave`, `""`, or `"ALL"` returns all exact outcomes in `saveResults`.
+- A comma-separated string or array evaluates multiple expressions in one shared pass and returns `wantedSaveResults`.
+- `expression#alias` attaches display metadata; characters after `#` up to the next `,` are treated as alias text, so `/` inside an alias (e.g. `T#T/I,I`) is safe.
 
-Omitted/empty `wantedSave` or `ALL` returns every exact outcome in `saveResults`.
-A comma-separated string or JavaScript array evaluates multiple expressions with
-one shared enumeration and returns `wantedSaveResults`.
+## Minimals (`minimals`)
 
-Saves also accepts `expression#alias` as display metadata.
+Finds the exact smallest number `minimalCount` (K) of solutions covering all cases that satisfy the PC/save filter.
 
-## Minimals
+- Omitted `wantedSave`, `""`, and `"ALL"` mean no save filter (fixed queues without a final bag are allowed).
+- Unlike `saves`, `minimals` evaluates **each concrete solution's own exact saved multiset** (`^X == !X`, `XY == X&&Y`), while still preserving multiplicity (`T`, `TT`, `/TT/`).
 
-Minimals finds the exact smallest number K of solutions that covers every case
-that satisfies the PC/save filter.
+### Cover size and placement quality
 
-Omitted/empty `wantedSave` and `ALL` all mean no save filter. A fixed queue such as `O` does not need a final bag in this mode.
+`sizeSolver` chooses how to prove K: `'auto'` (default), `'rust'`, `'highs'` or `'cpsat'`. At that size, `quality: 'bounded'` attempts a quality proof within a budget and refines the cover if needed. Use `'optimal'` when you need a proof, or `'refine'` for local improvement. `qualityProven` tells you whether the cover's placement quality was proved optimal. For example, `{quality: 'optimal', qualitySolver: 'rust'}` requests a Rust-only quality proof without changing how K is found. See the [options and diagnostics](docs/API_REFERENCE.md#minimals).
 
-Unlike Saves, Minimals evaluates one concrete solution's exact saved multiset at
-a time. Therefore for that one outcome, `^X` and `!X` are equivalent, as are
-`XY` and `X&&Y`. Exact multiplicity is still preserved (`T`, `TT`, `TTT` are
-different and `/TT/` can match a double-T outcome).
+## Per-save minimals (`per-save-minimals`)
 
-Primary selects Auto, Rust, HiGHS, or ORTools. Auto chooses ORTools iff
-residual cases ≥ 200, candidates ≥ 112, and entries ≥ 2200; otherwise Rust.
-ORTools requires JSPI, SharedArrayBuffer, and browser COOP/COEP headers.
-When these capabilities are unavailable, Auto uses HiGHS for kernels that meet
-the ORTools threshold. Explicit ORTools still reports an unsupported-environment
-error. Small kernels continue to use Rust, and solved kernels bypass all solvers.
-Legacy UseHiGHS remains a compatibility alias.
-`secondary` controls the quality policy for minimals and per-save minimals:
-
-- `auto` (default): bounded exact attempts, then 2↔2 refinement if needed.
-- `quality`: complete quality proof with automatic Rust/CP-SAT cooperation.
-- `2x2`: direct 2↔2 refinement without exact-quality probes.
-- `nocpsat`: complete quality proof with Rust only.
-- `integrated`: unbounded Rust integrated proof.
-- `threshold`: unbounded Rust sequential-threshold proof.
-- `cpsat`: unbounded CP-SAT quality and stable-ID proof.
-
-Both operations default to `auto`. To retain the former exact per-save behavior,
-set `secondary: 'quality'`. The old `exactHumanQuality` input is rejected for
-these two operations. `fastStateBudget` only adjusts the bounded attempts in
-`auto`; it does not control exact modes or `2x2`.
-
-`minimalCount` is always exact. `humanQualityExact` reports secondary exactness.
-
-## Per-save minimals
-
-If the current field needs P pieces to finish the PC, every queue must contain
-exactly P+1 pieces:
+If the field needs `P` pieces to complete the PC, every expanded queue must have length `P + 1`:
 
 ```text
-remainingCells      = targetLines * 10 - occupiedCells
+remainingCells      = clear * 10 - occupiedCells
 piecesNeeded        = remainingCells / 4
 expectedQueueLength = piecesNeeded + 1
 ```
 
-One concrete queue uses the exact per-save best solver. Pattern matrices share
-enumeration and solve one exact minimum-cover problem per saved piece.
-`candidateLimit` is compatibility-only and no longer truncates production
-results.
+- A single queue can be solved directly in bounded mode or with the automatic or Rust optimal solver when `sizeSolver` is automatic.
+- Pattern inputs share enumeration. For optimal proofs `qualityWorkers` limits workers shared by Rust and CP-SAT: `'auto'` uses half the logical cores (rounded down, 1–4); `1`–`4` adds a cap; `0` processes saves serially with the automatic budget within a save.
+- Each piece's diagnostics live under `results[piece].diagnostics`.
 
 ## Exact single-queue solver
 
-- `solve-one`: exact queue length P; select maximum playable-order count, then
-  stable solution key.
-  Exact optimization compares canonical hex keys in locale-independent code-unit
-  order, matching Rust ASCII order.
-- `solve-all`: exact queue length P; return every distinct solution.
-- `per-save-all`: exact queue length P+1; group every solution by saved piece.
+- `solve-one` (length `P`): picks the solution with maximum `playableOrderCount`, breaking ties by canonical key in locale-independent code-unit order.
+- `solve-all` (length `P`): returns every distinct PC solution.
+- `per-save-all` (length `P + 1`): groups every solution by the one saved piece.
 
-## Fourth / Fifth
+## Cover, Cover-percent, and Congruent
 
-Both are intentionally 4-line compound analyses. They use internal fixed save
-categories rather than the general `wantedSave` API.
-
-## Cover and congruent
-
-Cover checks actual operation-order-sensitive locked reachability. Ordinary
-2–4 line static targets use the dedicated batch WASM engine; 5–6 line
-compatibility targets use a shared structural DAG with exact WASM lock checks.
-Cover uses Jstris 180 physics.
-
-Colored PC outputs retain original row coordinates across line clears. Cover
-supports these separated-row pieces and verifies their actual placement order.
-Colors that cannot be partitioned into pieces are input errors. Static Cover
-and Congruent inputs reject all occupied cells above the requested height.
-
-T-spin modes are `any`/`tsm`, `tss`, `tsd`, and `tst`. `tsm` accepts a
-line-clearing Mini or Regular T-spin. The other three require a Regular T-spin
-clearing at least 1, 2, and 3 lines respectively, matching solution-finder 1.42
-threshold semantics. Consecutive Fumen pages that form a locked-operation / line
-clear / next-field chain (for example `spin --split yes` output) are decoded as
-one placement history rather than unrelated static pages. A 4-line history may
-temporarily expand its internal reachability roof to 5 or 6 rows. Unrelated
-pages remain separate targets.
-
-The bundled Jstris-180 T-spin path has been cross-checked against
-solution-finder 1.42 on 1,280 one-page classifications, generated TSS/TSD
-histories, a continuous six-row TST history whose upper blockers are required
-for the rotation path, mirrored spot checks, and a legacy congruent-cover TSM
-fixture. Operation-history height selection preserves occupied cells from every
-page, not only the operation coordinates.
-
-Coverpercent treats each page as its own drawing, including the page's
-operation. It evaluates PC chances on the bottom `clear` rows of the
-reassembled drawing and displays identical drawings once. A short percent
-queue is an input error; a short cover queue can yield 0% coverage. Repeated
-input queues retain their weights in both output modes.
-
-Congruent treats colored Fumen cells as a fill region and finds alternative
-reachable piece decompositions. Gray/X is base garbage unless `blueGarbage` is
-enabled. Congruent uses TETRIO 180 physics.
-
-Congruent cover generates alternatives first and then evaluates their queue
-coverage.
+- **`cover` (`Jstris 180`):** verifies operation-order-sensitive locked reachability. At all supported heights, targets with up to 15 operations use `batch_wasm.wasm`; larger targets use a structural DAG with exact WASM lock checks. Colored PC outputs and continuous multi-page placement histories (`spin --split yes`) are supported. T-spin modes (`any`/`tsm`, `tss`, `tsd`, `tst`) follow `solution-finder 1.42` minimum-line thresholds.
+- **`cover-percent`:** evaluates each page as a drawing, ranks by PC solve rate on the bottom `clear` rows, and deduplicates identical drawings. Both `queues` and `count` modes support valid queues longer than 21 pieces and preserve repeated queue weights.
+- **`congruent` (`TETRIO 180`):** treats colored cells as the fill region (`blueGarbage: true` includes gray/X cells) and enumerates reachable decompositions up to `maxSolutions` total emitted rows across pages.
+- **`congruent-cover`:** generates congruent alternatives and then runs Jstris-180 queue coverage (`outputMode`: `'variants'`, `'coverage'`, `'count'`).
 
 ## Further reference
 
-- `README.md`
-- `docs/API_REFERENCE.md`
-- `docs/SAVE_EXPRESSIONS.md`
-- `docs/PER_SAVE_MINIMALS.md`
-- `docs/SINGLE_QUEUE_SOLVER.md`
-- `docs/BATCH_ENGINE.md`
-- `docs/ARCHITECTURE.md`
-
-## Fast update
-
-`secondary: "auto"` uses U192_OR_D16 by default. Minimum K remains exact;
-secondary quality may be approximate. See [Fast tuning](docs/API_REFERENCE.md#fast-policy-and-expert-tuning).
+- [README.md](README.md)
+- [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
+- [docs/SAVE_EXPRESSIONS.md](docs/SAVE_EXPRESSIONS.md)
+- [docs/PER_SAVE_MINIMALS.md](docs/PER_SAVE_MINIMALS.md)
+- [docs/SINGLE_QUEUE_SOLVER.md](docs/SINGLE_QUEUE_SOLVER.md)
+- [docs/BATCH_ENGINE.md](docs/BATCH_ENGINE.md)
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)

@@ -173,6 +173,9 @@ async function loadFactory(runtimeUrl) {
   return createModule;
 }
 function locateNodeRuntimeFile(fileName) {
+  if (fileName === "cp_sat_runtime_node.wasm") {
+    return fileURLToPath(new URL("../wasm/cp_sat_runtime.wasm", import.meta.url));
+  }
   return fileURLToPath(new URL(`../node-wasm/${fileName}`, import.meta.url));
 }
 function locateWebRuntimeFile(fileName) {

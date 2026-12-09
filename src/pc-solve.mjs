@@ -1,23 +1,16 @@
 import { combineWithIntro, solutionPage } from "./fumen.mjs";
-import { preferredSolution } from "./human-ranking.mjs";
-import { exactQueue, pcGeometry, validateTargetLines } from "./pc-input.mjs";
-import { pieceFromRustCode } from "./piece-order.mjs";
-import { requirePositiveQuality } from "./quality-contract.mjs";
-import { PER_SAVE_DISPLAY_ORDER, unusedPieceForSolution } from "./save-piece.mjs";
-
-function resolvedTargetLines(input) {
-  return validateTargetLines(input.targetLines ?? input.clear ?? 4);
-}
+import { exactQueue, pcGeometry } from "./pc-input.mjs";
+import { pieceFromRustCode, requirePositiveQuality, compareStableKeys } from "./pc-wasm-abi.mjs";
+import { PER_SAVE_DISPLAY_ORDER, unusedPieceForSolution } from "./saves.mjs";
 
 function sortedSolutions(solutions) {
-  return [...solutions].sort((left, right) => left.key.localeCompare(right.key));
+  return [...solutions].sort((left, right) => compareStableKeys(left.key, right.key));
 }
 
-function prepareSingleQueueInput({ sourceFumen, pattern, targetLines, clear }, extraPieces, label) {
-  const height = resolvedTargetLines({ targetLines, clear });
-  const current = pcGeometry(sourceFumen, height);
+function prepareSingleQueueInput({ sourceFumen, pattern, clear }, extraPieces, label) {
+  const current = pcGeometry(sourceFumen, clear);
   const queue = exactQueue(pattern, current.piecesNeeded + extraPieces, label);
-  return { height, current, queue };
+  return { current, queue };
 }
 
 function selectedSavedPiece(queue, solution) {
@@ -28,21 +21,19 @@ function selectedSavedPiece(queue, solution) {
 export function solveOnePc({
   sourceFumen,
   pattern,
-  targetLines,
-  clear,
+  clear = 4,
   title = "",
   solver,
   useHold = true,
+  emitProgress,
 }) {
-  const { height, current, queue } = prepareSingleQueueInput(
-    { sourceFumen, pattern, targetLines, clear }, 0, "solve-one",
+  const { current, queue } = prepareSingleQueueInput(
+    { sourceFumen, pattern, clear }, 0, "solve-one",
   );
-  const solution = typeof solver.bestPc === "function"
-    ? solver.bestPc(current.board, queue, useHold)
-    : preferredSolution(solver.enumeratePc(current.board, queue, useHold));
+  const solution = solver.bestPc(current.board, queue, useHold);
   if (!solution) {
     return {
-      targetLines: height,
+      clear,
       occupiedCells: current.occupiedCells,
       remainingCells: current.remainingCells,
       piecesNeeded: current.piecesNeeded,
@@ -52,9 +43,10 @@ export function solveOnePc({
       fumen: null,
     };
   }
-  const page = solutionPage(current.board, solution, "Solution", height);
+  emitProgress?.('encode');
+  const page = solutionPage(current.board, solution, "Solution", clear);
   return {
-    targetLines: height,
+    clear,
     occupiedCells: current.occupiedCells,
     remainingCells: current.remainingCells,
     piecesNeeded: current.piecesNeeded,
@@ -71,22 +63,23 @@ export function solveOnePc({
 export function solveAllPc({
   sourceFumen,
   pattern,
-  targetLines,
-  clear,
+  clear = 4,
   title = "",
   solver,
   useHold = true,
+  emitProgress,
 }) {
-  const { height, current, queue } = prepareSingleQueueInput(
-    { sourceFumen, pattern, targetLines, clear }, 0, "solve-all",
+  const { current, queue } = prepareSingleQueueInput(
+    { sourceFumen, pattern, clear }, 0, "solve-all",
   );
   const solutions = sortedSolutions(typeof solver.enumeratePcGeometry === 'function'
     ? solver.enumeratePcGeometry(current.board, queue, useHold)
     : solver.enumeratePc(current.board, queue, useHold));
+  emitProgress?.('encode');
   const pages = solutions.map((solution, index) =>
-    solutionPage(current.board, solution, `Solution ${index + 1}`, height));
+    solutionPage(current.board, solution, `Solution ${index + 1}`, clear));
   return {
-    targetLines: height,
+    clear,
     occupiedCells: current.occupiedCells,
     remainingCells: current.remainingCells,
     piecesNeeded: current.piecesNeeded,
@@ -98,14 +91,14 @@ export function solveAllPc({
 export function solvePerSaveAllPc({
   sourceFumen,
   pattern,
-  targetLines,
-  clear,
+  clear = 4,
   title = "",
   solver,
   useHold = true,
+  emitProgress,
 }) {
-  const { height, current, queue } = prepareSingleQueueInput(
-    { sourceFumen, pattern, targetLines, clear }, 1, "per-save-all",
+  const { current, queue } = prepareSingleQueueInput(
+    { sourceFumen, pattern, clear }, 1, "per-save-all",
   );
   const expectedQueueLength = current.piecesNeeded + 1;
   const solutions = sortedSolutions(typeof solver.enumeratePcGeometry === 'function'
@@ -114,17 +107,18 @@ export function solvePerSaveAllPc({
   const grouped = new Map([...PER_SAVE_DISPLAY_ORDER].map((piece) => [piece, []]));
   for (const solution of solutions) grouped.get(selectedSavedPiece(queue, solution)).push(solution);
 
+  emitProgress?.('encode');
   const pageCounts = {};
   const pages = [];
   for (const piece of PER_SAVE_DISPLAY_ORDER) {
     const savedSolutions = grouped.get(piece);
     pageCounts[piece] = savedSolutions.length;
     for (const solution of savedSolutions) {
-      pages.push(solutionPage(current.board, solution, `Save ${piece}`, height));
+      pages.push(solutionPage(current.board, solution, `Save ${piece}`, clear));
     }
   }
   return {
-    targetLines: height,
+    clear,
     occupiedCells: current.occupiedCells,
     remainingCells: current.remainingCells,
     piecesNeeded: current.piecesNeeded,

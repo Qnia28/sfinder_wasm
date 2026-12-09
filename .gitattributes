@@ -1,4 +1,29 @@
+# Keep research inputs, evidence and harness bytes stable across Windows/Linux.
+# Product source files retain the repository's original checkout behavior.
+/tools/secondary-bench/** -text
+/tests/bench/secondary-bench*.mjs -text
+/tests/helpers/secondary-bench-*.mjs -text
+/.github/workflows/secondary-bench-*.yml -text
+/tests/bench/triage-bench.test.mjs -text
+/tests/bench/triage-independent-audit.test.py -text
+/.github/workflows/secondary-triage-*.yml -text
+/.github/secondary-triage/** -text
+/tools/fast-triage/** -text
+/.github/workflows/fast-triage-comparison.yml -text
+/tools/fast-refine/** -text
+/.github/workflows/fast-refine-comparison.yml -text
+/tools/fast-routing/** -text
+/.github/workflows/fast-routing-comparison.yml -text
+/.github/workflows/fast-routing-continuation.yml -text
+
+# Development-only files omitted from the user distribution.
 /.gitattributes export-ignore
+/.github export-ignore
+/AGENTS.md export-ignore
+/Todo.md export-ignore
 /rust export-ignore
 /scripts export-ignore
+/tests export-ignore
+/tools export-ignore
 /docs/BUILD_AND_RELEASE.md export-ignore
+/docs/history export-ignore

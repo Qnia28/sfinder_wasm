@@ -17,7 +17,7 @@ Preserve the relative layout of `src/` and `wasm/`, including Worker modules,
 include assets referenced by module-relative URLs. Serve `.wasm` files as
 `application/wasm`.
 
-For ORTools, use a browser supporting WebAssembly JSPI and SharedArrayBuffer.
+For ORTools, use a browser supporting WebAssembly SIMD128, WebAssembly JSPI and SharedArrayBuffer.
 Serve HTTPS or localhost with these response headers:
 
 ```text
@@ -25,9 +25,9 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-Assets must be same-origin or satisfy that embedder policy. When these
-capabilities are unavailable, `Primary=Auto` can use HiGHS for wide kernels;
-explicit `Primary=ORTools` reports an unsupported-environment error.
+Assets must be same-origin or satisfy that embedder policy. When JSPI,
+SharedArrayBuffer or cross-origin isolation is unavailable, `sizeSolver: 'auto'` falls back to HiGHS for wide kernels;
+explicit `sizeSolver: 'cpsat'` reports an unsupported-environment error.
 See [ORTools setup](../ORTOOLS_INTEGRATION_AND_LICENSE.md).
 
 ## Node applications
@@ -44,7 +44,7 @@ ORTools glue and binaries under `src/vendor/ortools/`.
 
 ## Cancellation and assets
 
-Exact quality requests can run until a complete proof is found. Use the Worker
+Optimal quality requests can run until a complete proof is found. Use the Worker
 client's `AbortSignal` or `cancel()` to stop a request, and `dispose()` when the
 client is no longer needed.
 

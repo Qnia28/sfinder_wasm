@@ -1,7 +1,12 @@
-import { PIECE_CODE } from "./piece-order.mjs";
-
 export const DEFAULT_SOLUTION_WORD_STRIDE = 9;
+export const MAX_WASM_QUEUE_LENGTH = 21;
 export const U32_MAX = 0xffffffff;
+export const MAX_U32_QUALITY = U32_MAX;
+export const RUST_PIECE_ORDER = "IJLOSTZ";
+export const TETRIS_DISPLAY_ORDER = "TILJSZO";
+export const PIECE_CODE = Object.freeze(
+  Object.fromEntries([...RUST_PIECE_ORDER].map((piece, index) => [piece, index])),
+);
 
 const PIECE_CODE_BY_CHAR = new Int8Array(128).fill(-1);
 for (const [piece, code] of Object.entries(PIECE_CODE)) {
@@ -12,8 +17,48 @@ export function wasmU32(value) {
   return Number(value) >>> 0;
 }
 
-export function queueBits(queue) {
-  if (queue.length > 21) throw new Error(`queue length ${queue.length} exceeds 21`);
+export async function bytesFor(url) {
+  if (typeof process !== "undefined" && process.versions?.node) {
+    const moduleName = "node:fs/promises";
+    const { readFile } = await import(/* @vite-ignore */ moduleName);
+    return new Uint8Array(await readFile(url));
+  }
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`fetch ${url}: ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+export function pieceFromRustCode(code) {
+  return Number.isInteger(code) && code >= 0 && code < RUST_PIECE_ORDER.length
+    ? RUST_PIECE_ORDER[code]
+    : null;
+}
+
+// Canonical ASCII ordering shared by optimization tie-breaking and output ordering.
+export const compareStableKeys = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+export function assertQualityProvider(qualityFor) {
+  if (qualityFor !== null && typeof qualityFor !== "function") {
+    throw new TypeError("qualityFor must be a function or null");
+  }
+  return qualityFor;
+}
+
+export function requirePositiveQuality(value, { key = null, caseId = null, label = "quality" } = {}) {
+  const where = key === null && caseId === null ? "" : ` for ${String(caseId)} / ${String(key)}`;
+  if (typeof value !== "number") {
+    throw new TypeError(`${label} must be an integer number in 1..${MAX_U32_QUALITY}${where}; got ${String(value)}`);
+  }
+  if (!Number.isInteger(value) || value < 1 || value > MAX_U32_QUALITY) {
+    throw new RangeError(`${label} must be an integer number in 1..${MAX_U32_QUALITY}${where}; got ${String(value)}`);
+  }
+  return value;
+}
+
+export function queueBits(queue, queueLabel = "queue") {
+  if (queue.length > MAX_WASM_QUEUE_LENGTH) {
+    throw new Error(`${queueLabel} length ${queue.length} exceeds ${MAX_WASM_QUEUE_LENGTH}`);
+  }
   let bits = 0n;
   if (typeof queue === "string") {
     for (let index = 0; index < queue.length; index += 1) {
@@ -36,7 +81,7 @@ export function packQueuesIntoU32(queues, queueU32, lengthU8) {
   for (let qi = 0; qi < queues.length; qi += 1) {
     const queue = queues[qi];
     const len = queue.length;
-    if (len > 21) throw new Error(`queue length ${len} exceeds 21`);
+    if (len > MAX_WASM_QUEUE_LENGTH) throw new Error(`queue length ${len} exceeds ${MAX_WASM_QUEUE_LENGTH}`);
     const base = qi << 1;
     if (typeof queue !== "string") {
       const bits = queueBits(queue);

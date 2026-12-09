@@ -5,34 +5,33 @@ not a release-history document.
 
 ## Purpose
 
-Global `minimals` always keeps minimum cardinality exact. After exact primary
-kernelization, the production solver can prove the remaining cardinality with:
+Minimals always finds the exact minimum number of solutions K. After cover
+kernelization, the production solver can prove the remaining cover size with:
 
-- the Rust/WASM exact cardinality solver; or
+- the Rust/WASM cover-size solver; or
 - optimized OR-Tools 9.15 CP-SAT for wide residual kernels; or
-- HiGHS 1.15.1 MIP selected explicitly or as Auto's ORTools capability fallback.
+- HiGHS 1.15.1 MIP selected explicitly or as Auto's CP-SAT capability fallback.
 
-Primary accepts Auto/Rust/HiGHS/ORTools. Auto chooses Rust or ORTools using
-the exact residual kernel. When a wide Auto kernel needs ORTools but JSPI,
-SharedArrayBuffer or browser cross-origin isolation is unavailable, it uses HiGHS.
-HiGHS also remains an explicit legacy backend.
-Deprecated UseHiGHS True maps to HiGHS; False maps to Rust.
-HiGHS is lazy-loaded. Deploy its assets for Auto's fallback even if most users
-can run ORTools.
+`sizeSolver` (lowercase option key; value is case-insensitive) accepts `'auto'`, `'rust'`, `'highs'`, or `'cpsat'`. `'auto'` chooses Rust or CP-SAT using
+the exact residual kernel. When a wide `'auto'` kernel needs CP-SAT but JSPI,
+`SharedArrayBuffer`, or browser cross-origin isolation is unavailable, it automatically falls back to HiGHS.
+HiGHS is lazy-loaded; deploy its assets for `'auto'`'s fallback even if most users
+can run CP-SAT.
 
-`secondary` is independent of the primary backend. It controls the
-secondary fixed-K quality proof/refinement and does not make K approximate.
+`quality` and `qualitySolver` are independent of `sizeSolver`. They control
+the quality search at size K and never make K approximate.
 
 ## Bundled files
 
 ```text
-src/highs-min-cover.mjs       sfinder-wasm HiGHS adapter
+src/highs-size-solver.mjs     sfinder-wasm HiGHS adapter
 src/vendor/highs.mjs          adapted highs-js 1.15.1 Emscripten wrapper
 wasm/highs.wasm               HiGHS 1.15.1 WebAssembly binary
 third_party/highs-js.LICENSE  highs-js MIT license
 third_party/HiGHS.LICENSE     HiGHS MIT license
 third_party/HiGHS-THIRD_PARTY_NOTICES.md
 third_party/HiGHS-third-party/*
+third_party/source/HiGHS-1.15.1.zip  original HiGHS source archive
 ```
 
 `src/vendor/highs.mjs` is derived from the upstream highs-js runtime so it can be
@@ -62,7 +61,7 @@ The full upstream notice set is retained with the bundled binary.
 
 ## Runtime loading
 
-`src/highs-min-cover.mjs` resolves `src/vendor/highs.mjs` and `wasm/highs.wasm`
+`src/highs-size-solver.mjs` resolves `src/vendor/highs.mjs` and `wasm/highs.wasm`
 only when the selected minimals path actually needs HiGHS. Browser deployments
 must therefore ensure that `highs.wasm` is emitted as an addressable asset and
 served as binary content. The wrapper has an ArrayBuffer fallback if streaming

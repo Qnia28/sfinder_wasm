@@ -49,11 +49,12 @@ license.
 
 ### HiGHS 1.15.1
 
-- Role: exact MIP backend used lazily by hard global `minimals` primary-cardinality proofs.
+- Role: exact MIP backend for `minimals` and `per-save-minimals`, selected explicitly or as the automatic fallback on wide kernels.
 - License: MIT for the main HiGHS codebase.
 - Main notice: `third_party/HiGHS.LICENSE`.
 - Upstream third-party notice: `third_party/HiGHS-THIRD_PARTY_NOTICES.md`.
 - Bundled binary: `wasm/highs.wasm`.
+- Bundled source: `third_party/source/HiGHS-1.15.1.zip` (unmodified upstream archive).
 - Upstream: https://github.com/ERGO-Code/HiGHS
 
 HiGHS itself contains or ships third-party source under additional licenses.
@@ -95,13 +96,13 @@ Project-owned code is Apache-2.0. Bundled components retain the licenses below.
 
 The CP-SAT bridge target defines EIGEN_MPL2_ONLY. The 166 Eigen headers recorded
 in build dependencies contain no GPL/LGPL notices. These exact source files are
-supplied under source/Eigen-3.4.0/ under their original licenses. This source set
+supplied in `third_party/source/Eigen-3.4.0/` under their original licenses. This source set
 conservatively includes build dependencies beyond final LTO-linked CP-SAT code.
 The compiler-definition statement does not apply to every static-library
-translation unit. See ORTools/Eigen/SOURCE.md.
+translation unit. See the [Eigen source notice](third_party/ORTools/Eigen/SOURCE.md).
 
 Distinct original license/copyright headers from recorded build dependencies
-are preserved in ORTools/UPSTREAM_HEADER_NOTICES.txt.
+are preserved in the [upstream header notices](third_party/ORTools/UPSTREAM_HEADER_NOTICES.txt).
 Toolchain notices are retained conservatively even where LTO may remove code.
 
 Sources:
@@ -122,8 +123,8 @@ notices, and the supplied Eigen source in addition to the existing notices below
 - Upstream: https://github.com/eight04/sfinder-strict-minimal
 
 The current production minimum-cover implementation is independently structured
-in the bundled Rust/WASM runtime; `src/min-cover.mjs` is the JavaScript
-fallback/reference implementation. The MIT notice is retained for provenance
+in the bundled Rust/WASM runtime; `tests/oracles/exact-minimum-cover.mjs` is the
+JavaScript reference used by the test suite. The MIT notice is retained for provenance
 and for any historical/adapted portions that may remain relevant.
 
 ### Marfung37/PC-Saves-Get
@@ -154,7 +155,9 @@ oracle during validation.
 When redistributing the complete sfinder-wasm package, keep at minimum:
 
 - `LICENSE`
+- `NOTICE`
 - `THIRD_PARTY_NOTICES.md`
+- the supplied Eigen and HiGHS sources under `third_party/source/`
 - all license files under `third_party/`
 - `third_party/HiGHS-THIRD_PARTY_NOTICES.md`
 - the files under `third_party/HiGHS-third-party/`

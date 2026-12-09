@@ -1,8 +1,13 @@
+import { popcount } from "./board.mjs";
 import { solveQueuesExistence } from "./pc-enumeration-engine.mjs";
 import { MAX_PATTERN_CASES, PatternExpansionError, parsePattern, expandPattern } from "./pattern.mjs";
 import { decodeAndValidate } from "./pc-input.mjs";
-
-import { createPatternPrefixSource } from "./pattern-prefix-source.mjs";
+import {
+  bigIntPercent,
+  bigIntToNumeric,
+  createPatternPrefixSource,
+  validateMaxBatchPrefixes,
+} from "./pattern-prefix-source.mjs";
 
 export function calculateChance(input) {
   const { outputMode = 'queues' } = input;
@@ -10,7 +15,7 @@ export function calculateChance(input) {
   if (outputMode !== 'queues') throw new RangeError(`unsupported chance outputMode '${outputMode}'`);
   const { sourceFumen, pattern, clear = 4, solver, useHold = true } = input;
   const { board } = decodeAndValidate(sourceFumen, clear);
-  const empty = clear * 10 - board.toString(2).replaceAll('0','').length;
+  const empty = clear * 10 - popcount(board);
   const take = Math.max(0, Math.floor(empty / 4)) + (useHold ? 1 : 0);
   // No suffix can be skipped here; retain the cheaper concrete expansion.
   if (parsePattern(pattern).depth <= take) {
@@ -51,22 +56,18 @@ export function calculateChance(input) {
 // Count-only keeps branch multiplicity, and expands at most the prefix that a
 // PC can consume. Suffix permutations contribute exact integer weights.
 export function calculateChanceCount({ sourceFumen, pattern, clear = 4, solver, useHold = true, maxBatchPrefixes = 65536 }) {
-  if (!Number.isInteger(maxBatchPrefixes) || maxBatchPrefixes < 1 || maxBatchPrefixes > 1000000) {
-    throw new RangeError('maxBatchPrefixes must be an integer in 1..1000000');
-  }
+  validateMaxBatchPrefixes(maxBatchPrefixes);
   const { board } = decodeAndValidate(sourceFumen, clear);
   return calculateChanceCountFromBoard({ board, pattern, clear, solver, useHold, maxBatchPrefixes });
 }
 
 export function calculateChanceCountFromBoard({ board, pattern, clear = 4, solver, useHold = true, maxBatchPrefixes = 65536 }) {
-  if (!Number.isInteger(maxBatchPrefixes) || maxBatchPrefixes < 1 || maxBatchPrefixes > 1000000) throw new RangeError('maxBatchPrefixes must be an integer in 1..1000000');
+  validateMaxBatchPrefixes(maxBatchPrefixes);
   const run = () => chanceCountInSession({ board, pattern, clear, solver, useHold, maxBatchPrefixes });
   return solver.withProbabilitySession ? solver.withProbabilitySession(run) : run();
 }
 function chanceCountInSession({ board, pattern, clear, solver, useHold, maxBatchPrefixes }) {
-  let occupied = 0;
-  for (let bits = board; bits; bits &= bits - 1n) occupied += 1;
-  const empty = clear * 10 - occupied;
+  const empty = clear * 10 - popcount(board);
   const take = Math.max(0, Math.floor(empty / 4)) + (useHold ? 1 : 0);
   const source = createPatternPrefixSource(pattern, take);
   // For large suffix spaces, first prove PC with exactly req queue items.
@@ -115,12 +116,11 @@ function chanceCountInSession({ board, pattern, clear, solver, useHold, maxBatch
     flush();
   }
   const total = source.total;
-  const numberOrString = value => value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
   return {
     outputMode: 'count',
-    total: numberOrString(total), success: numberOrString(success), failed: numberOrString(total - success),
+    total: bigIntToNumeric(total), success: bigIntToNumeric(success), failed: bigIntToNumeric(total - success),
     totalExact: total.toString(), successExact: success.toString(), failedExact: (total - success).toString(),
-    percent: total ? Number(success * 100000000000000n / total) / 1000000000000 : 0,
+    percent: bigIntPercent(success, total),
     evaluatedPrefixes,
   };
 }

@@ -1,6 +1,10 @@
 //! Output-specific reconstruction. Queue state and original colouring remain
 //! part of the key; piece-order identity is unnecessary for geometry/coverage.
-use crate::dag::{CompactSolution, FlatDag, TERMINAL_NODE, map_placement_to_original};
+use crate::board::board_mask;
+use crate::dag::{
+    CompactSolution, FlatDag, TERMINAL_NODE, is_terminal_node, map_placement_to_original,
+    terminal_last_piece,
+};
 use crate::{FastMap, FastSet, Piece, QueueTrie, QueueTrieScratch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -173,6 +177,8 @@ impl Projection for LeafProjection<'_> {
 
 struct Walk<'a, P: Projection> {
     height: u8,
+    initial_board: u64,
+    full_orig: u64,
     dag: &'a FlatDag,
     projection: P,
     seen: FastSet<GeometryState>,
@@ -196,7 +202,7 @@ impl<P: Projection> Walk<'_, P> {
         let meta = self.dag.nodes[state.node as usize];
         for index in meta.edge_start..meta.edge_start + meta.edge_len {
             let edge = self.dag.edges[index as usize];
-            if edge.next != TERMINAL_NODE && self.dag.productive[edge.next as usize] != 2 {
+            if !is_terminal_node(edge.next) && self.dag.productive[edge.next as usize] != 2 {
                 continue;
             }
             let piece = edge.piece();
@@ -217,6 +223,13 @@ impl<P: Projection> Walk<'_, P> {
             let colour = state.colour.with_piece_mask(piece, mask);
             if edge.next == TERMINAL_NODE {
                 self.projection.finish(colour, queue, &mut self.out);
+            } else if let Some(lp) = terminal_last_piece(edge.next) {
+                if let Some(final_queue) = self.projection.advance(queue, lp, state.depth + 1)? {
+                    let last_mask = self.full_orig & !(self.initial_board | colour.occupied());
+                    debug_assert_eq!(last_mask.count_ones(), 4);
+                    let final_colour = colour.with_piece_mask(lp, last_mask);
+                    self.projection.finish(final_colour, final_queue, &mut self.out);
+                }
             } else {
                 self.visit(GeometryState {
                     node: edge.next,
@@ -233,13 +246,17 @@ impl<P: Projection> Walk<'_, P> {
 
 pub(crate) fn collect_geometry(
     height: u8,
+    initial_board: u64,
     dag: &FlatDag,
     root: u32,
     cleared: u8,
 ) -> (FastSet<CompactSolution>, GeometryStats) {
     let memo_enabled = crate::order_language::OrderLanguage::path_count(dag, &[root]) >= 100_000;
+    let full_orig = board_mask(height);
     let mut walk = Walk {
         height,
+        initial_board: initial_board & full_orig,
+        full_orig,
         dag,
         projection: GeometryOnly,
         seen: FastSet::default(),
@@ -260,6 +277,7 @@ pub(crate) fn collect_geometry(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_path_geometry(
     height: u8,
+    initial_board: u64,
     dag: &FlatDag,
     roots: &[u32],
     cleared: u8,
@@ -268,11 +286,17 @@ pub(crate) fn collect_path_geometry(
     required: u8,
     state_budget: usize,
 ) -> Option<(GeometryCoverageRows, GeometryStats)> {
+    let full_orig = board_mask(height);
+    let init_masked = initial_board & full_orig;
     let path_count = crate::order_language::OrderLanguage::path_count(dag, roots);
-    if path_count < 100_000 && state_budget == 200_000 {
+    // Budgets below the default intentionally bypass LeafProjection so callers can
+    // bound or exercise QueueProjection fallback; budgets at or above default keep it.
+    if path_count < 100_000 && state_budget >= crate::DEFAULT_GEOMETRY_STATE_BUDGET {
         // At most one cached bitmap per leaf order, bounded by this path budget.
         let mut walk = Walk {
             height,
+            initial_board: init_masked,
+            full_orig,
             dag,
             projection: LeafProjection {
                 trie,
@@ -317,6 +341,8 @@ pub(crate) fn collect_path_geometry(
     let memo_enabled = path_count >= 100_000;
     let mut walk = Walk {
         height,
+        initial_board: init_masked,
+        full_orig,
         dag,
         projection,
         seen: FastSet::default(),

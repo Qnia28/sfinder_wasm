@@ -1,13 +1,14 @@
+import{batchQueuePrefixes}from'./batch-wasm-backend.mjs';
 import{buildVariants,createQueueOrderProjector,mirrorOperations,normalizeCoverMode,variantSatisfiesMode}from'./batch-orders.mjs';
 
 function normalizeCases(queues){
- return queues.map((entry,index)=>typeof entry==='string'?{caseId:`legacy:${index}`,queue:entry}:entry);
+ return queues.map((entry,index)=>typeof entry==='string'?{caseId:`queue:${index}`,queue:entry}:entry);
 }
 
-function evaluateTarget(target,{cases,height,reachability,useHold,mode,projector,isMirror=false,coverageOnly=false}){
+function evaluateTarget(target,{cases,height,reachability,useHold,mode,projector,projectLongQueues,isMirror=false,coverageOnly=false}){
  const{_batchHeight,...publicTarget}=target;
  if(coverageOnly){delete publicTarget.variants;delete publicTarget.orders;}
- const accelerated=reachability?.coverTarget?.({base:target.base,operations:target.operations,cases,mode,useHold,coverageOnly});
+ const accelerated=reachability?.coverTarget?.({base:target.base,operations:target.operations,cases,mode,useHold,coverageOnly,projectLongQueues});
  let variants,coveredCases;
  if(accelerated){variants=accelerated.variants;coveredCases=cases.filter((_,i)=>accelerated.covered[i]);}
  else{
@@ -37,18 +38,30 @@ export function coverTargets(args){
 function coverTargetsInSession({targets,queues,height=4,reachability,reachabilityForHeight=null,useHold=true,mirror=false,mode='normal',coverageOnly=false}){
  mode=normalizeCoverMode(mode);
  const cases=normalizeCases(queues),targetResults=[],coveredUnion=new Set(),projector={coveredIndices(...args){if(!queueProjector)queueProjector=createQueueOrderProjector(cases);return queueProjector.coveredIndices(...args)}};
- let queueProjector;
+ const getReachability=targetHeight=>reachabilityForHeight?reachabilityForHeight(targetHeight):reachability;
+ let queueProjector,queuePrefixes;
+ const projectLongQueues=()=>{
+  if(!queuePrefixes){
+   let operationCount=0;
+   for(const target of targets){
+    const count=target.operations.length;
+    if(count>operationCount&&getReachability(target._batchHeight??height)?.supportsCoverTarget?.(count))operationCount=count;
+   }
+   queuePrefixes=batchQueuePrefixes(cases,operationCount+(useHold?1:0));
+  }
+  return queuePrefixes;
+ };
  for(const target of targets){
   const targetHeight=target._batchHeight??height;
-  const targetReachability=reachabilityForHeight?reachabilityForHeight(targetHeight):reachability;
+  const targetReachability=getReachability(targetHeight);
   if(!targetReachability)throw new Error(`missing batch reachability for height ${targetHeight}`);
-  const original=evaluateTarget(target,{cases,height:targetHeight,reachability:targetReachability,useHold,mode,projector,coverageOnly});
+  const original=evaluateTarget(target,{cases,height:targetHeight,reachability:targetReachability,useHold,mode,projector,projectLongQueues,coverageOnly});
   for(const caseId of original.coveredCaseIds)coveredUnion.add(caseId);
   const {coveredCaseIds:originalIds,...publicOriginal}=original;
   targetResults.push(publicOriginal);
   if(mirror){
    const mt=mirrorOperations(target.base,target.operations,targetHeight);
-   const mirrored=evaluateTarget({...target,base:mt.base,operations:mt.operations},{cases,height:targetHeight,reachability:targetReachability,useHold,mode,projector,isMirror:true,coverageOnly});
+   const mirrored=evaluateTarget({...target,base:mt.base,operations:mt.operations},{cases,height:targetHeight,reachability:targetReachability,useHold,mode,projector,projectLongQueues,isMirror:true,coverageOnly});
    for(const caseId of mirrored.coveredCaseIds)coveredUnion.add(caseId);
    const {coveredCaseIds:mirroredIds,...publicMirrored}=mirrored;
    targetResults.push(publicMirrored);

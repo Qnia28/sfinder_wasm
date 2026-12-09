@@ -336,84 +336,27 @@ pub unsafe extern "C" fn solver_enumerate_pc_pattern(
         }
     }
     let s = unsafe { &mut *ptr };
-    let Some(rows) = s
-        .core
-        .enumerate_pc_pattern_packed(board, qbits, qlens, hold != 0)
-    else {
+    // Release prior pattern buffers before constructing the new DAG/CSR so
+    // previous-request allocations never overlap with the new working set.
+    s.solutions = Vec::new();
+    s.solution_saves = Vec::new();
+    s.pattern_offsets = Vec::new();
+    s.pattern_case_ids = Vec::new();
+    s.pattern_order_counts = Vec::new();
+    if !s.core.enumerate_pc_pattern_csr_into(
+        board,
+        qbits,
+        qlens,
+        hold != 0,
+        &mut s.solutions,
+        &mut s.pattern_offsets,
+        &mut s.pattern_case_ids,
+        &mut s.pattern_order_counts,
+    ) {
         return u32::MAX;
-    };
-    let total_edges: usize = rows.iter().map(|row| row.cases.len()).sum();
-    s.solutions.clear();
-    s.solution_saves.clear();
-    s.pattern_offsets.clear();
-    if s.pattern_case_ids.capacity() > total_edges.saturating_mul(4).max(1 << 20) {
-        s.pattern_case_ids = Vec::with_capacity(total_edges);
-        s.pattern_order_counts = Vec::with_capacity(total_edges);
-    } else {
-        s.pattern_case_ids.clear();
-        s.pattern_order_counts.clear();
-        s.pattern_case_ids.reserve(total_edges);
-        s.pattern_order_counts.reserve(total_edges);
     }
-    s.solutions.reserve(rows.len());
-    s.solution_saves.reserve(rows.len());
-    s.pattern_offsets.reserve(rows.len() + 1);
-    s.pattern_offsets.push(0);
-    for row in rows {
-        s.solutions.push(row.solution);
-        s.solution_saves.push(7);
-        for (case, order_count) in row.cases {
-            s.pattern_case_ids.push(case);
-            s.pattern_order_counts.push(order_count);
-        }
-        s.pattern_offsets.push(s.pattern_case_ids.len() as u32);
-    }
+    s.solution_saves.resize(s.solutions.len(), 7);
     s.solutions.len() as u32
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn solver_pattern_coverage_offset(
-    ptr: *mut WasmSolver,
-    solution_index: u32,
-) -> u32 {
-    if ptr.is_null() {
-        return u32::MAX;
-    }
-    unsafe { &*ptr }
-        .pattern_offsets
-        .get(solution_index as usize)
-        .copied()
-        .unwrap_or(u32::MAX)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn solver_pattern_coverage_case(
-    ptr: *mut WasmSolver,
-    entry_index: u32,
-) -> u32 {
-    if ptr.is_null() {
-        return u32::MAX;
-    }
-    unsafe { &*ptr }
-        .pattern_case_ids
-        .get(entry_index as usize)
-        .copied()
-        .unwrap_or(u32::MAX)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn solver_pattern_coverage_order_count(
-    ptr: *mut WasmSolver,
-    entry_index: u32,
-) -> u32 {
-    if ptr.is_null() {
-        return 0;
-    }
-    unsafe { &*ptr }
-        .pattern_order_counts
-        .get(entry_index as usize)
-        .copied()
-        .unwrap_or(0)
 }
 
 // Single-concrete-queue fast API for qniapc/per-save-minimals.  It returns
@@ -426,7 +369,6 @@ pub unsafe extern "C" fn solver_per_save_best(
     qbits: u64,
     qlen: u32,
     hold: u32,
-    candidate_limit: u32,
 ) -> u32 {
     if ptr.is_null() || qlen > 21 {
         return 0;
@@ -435,9 +377,7 @@ pub unsafe extern "C" fn solver_per_save_best(
         return 0;
     };
     let s = unsafe { &mut *ptr };
-    let best = s
-        .core
-        .per_save_best(board, &q[..qn], hold != 0, candidate_limit.max(1) as usize);
+    let best = s.core.per_save_best(board, &q[..qn], hold != 0);
     s.solutions.clear();
     s.solution_saves.clear();
     s.solutions.reserve(best.len());
@@ -484,42 +424,6 @@ pub unsafe extern "C" fn solver_copy_solution_words(
         out[base + 8] = s.solution_saves.get(index).copied().unwrap_or(7) as u64;
     }
     required as u32
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn solver_solution_mask(ptr: *mut WasmSolver, index: u32, piece: u32) -> u64 {
-    if ptr.is_null() || piece >= 7 {
-        return 0;
-    }
-    unsafe { &*ptr }
-        .solutions
-        .get(index as usize)
-        .map(|x| x.masks[piece as usize])
-        .unwrap_or(0)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn solver_solution_order_count(ptr: *mut WasmSolver, index: u32) -> u32 {
-    if ptr.is_null() {
-        return 0;
-    }
-    unsafe { &*ptr }
-        .solutions
-        .get(index as usize)
-        .map(|x| x.order_count)
-        .unwrap_or(0)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn solver_solution_saved_piece(ptr: *mut WasmSolver, index: u32) -> u32 {
-    if ptr.is_null() {
-        return 7;
-    }
-    unsafe { &*ptr }
-        .solution_saves
-        .get(index as usize)
-        .copied()
-        .unwrap_or(7) as u32
 }
 
 // Borrowed bulk CSR views; JS copies these before any further WASM mutation.
@@ -573,11 +477,16 @@ mod tests {
             assert_eq!(out, [42]);
 
             assert_eq!(solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 1, 0), 1);
+            assert_eq!(solver.pattern_offsets, [0, 1]);
+            assert_eq!(solver.pattern_case_ids.len(), 1);
+            assert_eq!(solver.pattern_order_counts.len(), 1);
+            assert_eq!(solver_pattern_offsets_ptr(ptr), solver.pattern_offsets.as_ptr());
+            assert_eq!(*solver_pattern_cases_ptr(ptr), 0);
+            assert_eq!(*solver_pattern_qualities_ptr(ptr), 1);
             assert_eq!(solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 0, 0), 0);
-            assert_eq!(solver_pattern_coverage_offset(ptr, 0), 0);
-            assert_eq!(solver_pattern_coverage_offset(ptr, 1), u32::MAX);
-            assert_eq!(solver_pattern_coverage_case(ptr, 0), u32::MAX);
-            assert_eq!(solver_pattern_coverage_order_count(ptr, 0), 0);
+            assert_eq!(solver.pattern_offsets, [0]);
+            assert!(solver.pattern_case_ids.is_empty());
+            assert!(solver.pattern_order_counts.is_empty());
 
             assert_eq!(solver_enumerate_pc_path(ptr, board, qbits, qlen, 1, 0), 1);
             assert_eq!(solver_enumerate_pc_path(ptr, board, qbits, qlen, 0, 0), 0);

@@ -1,124 +1,69 @@
 # Per-save minimals
 
-`per-save-minimals` finds independent representative/minimal solution sets for
-every piece that can be left unused by a P+1 queue.
+`per-save-minimals` computes an independent minimum-cover set for each piece (`T`, `I`, `L`, `J`, `O`, `S`, `Z`) that can be left unused by a `P + 1` queue.
 
 ## Input geometry
 
-The feature analyzes the Fumen exactly as supplied. It does not infer a
-historical setup phase or how many pieces were placed before the current state.
-
-`targetLines` must be 2 through 6. `clear` is a compatible alias.
+`clear` must be an integer in `2..6`. The board is analyzed exactly as supplied.
 
 ```text
-remainingCells      = targetLines * 10 - occupiedCells
+remainingCells      = clear * 10 - occupiedCells
 piecesNeeded        = remainingCells / 4
 expectedQueueLength = piecesNeeded + 1
 ```
 
-A request is valid only when:
+A request is valid only when the board fits within `clear` rows, `remainingCells` is a positive multiple of 4, and every expanded queue has length `expectedQueueLength`.
 
-- the board fits within `targetLines`;
-- `remainingCells > 0`;
-- `remainingCells` is divisible by four; and
-- every expanded queue has exactly `expectedQueueLength` pieces.
+## Single queue vs pattern input
 
-Every valid PC solution therefore uses exactly `piecesNeeded` pieces and leaves
-exactly one piece unused.
+- **Single concrete queue:** with `sizeSolver: 'auto'` and bounded quality (or optimal quality with `qualitySolver` set to `'auto'` or `'rust'`), the bundled solver can use `per_save_best` directly (no cover matrix). It maximizes `playableOrderCount` and breaks ties by canonical key.
+- **Pattern input:** solves an independent minimum-cover problem per saved piece using the same size and quality options as `minimals`. Broad patterns share one compact enumeration across all 7 groups.
+- **Diagnostics:** each `results[piece]` includes a uniform `diagnostics` object (`cover-policy.mjs`). Pieces with `success === 0` still preserve the caller's `diagnostics.size.requested` with `diagnostics.size.resolved === null` (or `'direct'` on the single-queue direct path).
 
-## One concrete queue
+## Save rate, guarantee, and PC 0%
 
-The single-queue path is exact and does **not** run a set-cover matrix.
-
-1. Enumerate the complete structural PC result for the queue.
-2. Group solutions by the exact saved piece.
-3. For each save group, maximize the number of distinct playable piece-placement
-   orders.
-4. Resolve exact ties with the stable geometry key.
-
-The historical `candidateLimit` argument remains accepted for API compatibility
-but does not truncate the production result.
-
-## Pattern / multiple-case input
-
-All cases share enumeration work where possible. For each saved piece:
-
-1. identify cases having at least one solution that saves that piece;
-2. build the solution coverage matrix;
-3. solve the exact minimum-cardinality cover;
-4. among equal-cardinality covers, maximize the deterministic sorted per-case
-   playable-order quality vector; then apply stable-key tie-breaking.
-
-Small matrices can use the integrated exact solver path. Broad matrices keep
-numeric solution IDs through the Rust/WASM minimum-cover call.
-
-The `secondary` setting is shared with ordinary minimals: `auto` (default),
-`quality`, `2x2`, `nocpsat`, `integrated`, `threshold`, or `cpsat`.
-Auto uses bounded exact attempts followed by 2↔2 refinement if necessary.
-Choose `quality` for complete quality proof with automatic Rust/CP-SAT
-cooperation, or `nocpsat` for Rust-only secondary proof.
-See [secondary options](API_REFERENCE.md#minimals).
-
-Broad per-save requests consume one compact pattern export for all seven save
-groups. `compact-geometry.mjs` shares key and piece-usage decoding with minimals;
-only selected solutions materialize BigInt masks. Each larger save group passes
-its prepared numeric rows and packed CSR through the shared minimum-cover
-adapters, without converting to string Sets and packing the matrix again.
-Tiny integrated solves use their existing numeric rows directly. The direct
-calculation API still materializes its requested coverage Map; the Worker
-feature skips that unused output. Bounded automatic quality is the default, and save
-grouping still uses the queue multiset minus solution usage.
-
-The same shared PC-enumeration policy applies as other PC features: 4-line small
-workloads retain the legal-board/oracle scalar path, while broad matrices can
-reuse the multiset geometry DAG and Queue/Hold trie. 5–6 line compatibility
-analysis uses the generic structural path.
-
-## Save rate and guarantee
-
-The save rate is conditional on PC success:
+Save rate is conditional on PC success:
 
 ```text
-P      = cases with any PC solution
-S[p]   = cases with a PC solution that saves p
-rate   = |S[p]| / |P|
-star   = |P| > 0 and |S[p]| == |P|
+P       = cases with any PC solution
+S[p]    = cases with a PC solution that saves p
+rate    = |S[p]| / |P|
+guar    = |P| > 0 && |S[p]| == |P|
 ```
 
-Therefore a setup whose overall PC rate is below 100% can still have a
-guaranteed T save among every queue where the PC succeeds.
+PC 0% is a valid result (not an error): `pcSuccess = 0`, `pcRate = 0` (for non-empty cases), every piece has `success = 0`, `saveRate = null`, `guaranteed = false`, `minimalCount = 0`, and `fumen` contains only the intro page.
 
-## PC 0% contract
+For a save group solved with `quality: 'optimal'` and the automatic quality solver, the Rust threshold search may choose any cover with the same minimum K and optimal quality vector. The selected solutions are still presented in descending coverage order, breaking ties by ascending canonical key.
 
-PC 0% is a valid empty analysis, not an exception:
+## Quality workers
 
-- `pcSuccess = 0`;
-- `pcRate = 0` for a non-empty input case set;
-- every piece has `success = 0`;
-- every `saveRate = null`;
-- every `guaranteed = false`;
-- every `minimalCount = 0`;
-- the output Fumen contains only the intro page.
+The caller proves K and runs the exact probes first. The remaining Rust and
+CP-SAT proofs share a worker budget. `qualityWorkers: 'auto'` uses half the
+reported logical cores (rounded down, minimum one, maximum four); `1`–`4`
+applies an additional cap. `0` processes saves serially, using the automatic
+budget within each save. Bounded searches stay serial.
 
-## Output ordering
+Each save uses the [same policy options as Minimals](API_REFERENCE.md#minimals).
+With the automatic optimal solver, Rust-first jobs retain save display order. CP-SAT-first jobs
+and jobs waiting to switch to CP-SAT each prioritize larger matrices by entry
+count. By default, a save goes directly to CP-SAT or hands off after its Rust
+state budget runs out. A spare worker waits if there is no other save to run.
+If CP fails or returns without a complete proof and no Rust search is running,
+Rust retries from the original seed without a state limit.
 
-Within each Save group, selected solutions are emitted in descending coverage
-order. Equal coverage uses solution key ascending. This is presentation order
-only; it does not change exact cover selection.
+If a CP-only proof reports no new model, stage or attempt boundary for
+**480 seconds for direct CP-SAT handoff** or **240 seconds for other handoff tiers**, Rust can start
+alongside it, even when the usual
+combined budget is full. This is a recovery timer, not a CP deadline. It still respects
+the Rust worker limit and caps the combined count at the reported logical
+cores (at least two).
 
-See `API_REFERENCE.md` for the public result shape.
+The timer measures silence since the last accepted heartbeat, not total proof
+duration. A single native solve longer than the threshold can still trigger
+recovery. A heartbeat does not stop a Rust recovery that has already started.
 
-
-## Exact secondary workers
-
-The asynchronous per-save-minimals API accepts `secondaryWorkers`:
-
-- `"auto"` (default): retain the existing bounded integrated exact search locally; distribute expensive threshold exact searches across two request-owned workers. Hard-primary threshold searches are dispatched directly.
-- `0`: serial reference execution.
-- `1` through `4`: dispatch the complete exact secondary after each save's primary finishes, using that many workers.
-
-Primary routing and settings are unchanged: Rust/HiGHS stay on the existing single execution lane, and ORTools retains two workers. Primary jobs remain sequential; a completed primary can enqueue its secondary while the next save proceeds. Tiny automatic cases and single-queue shortcuts retain their existing execution paths except in direct `2x2` mode. `secondary: 'auto'` and `'2x2'` do not dispatch exact-secondary jobs. Custom solver objects retain local execution.
-
-Worker parallelism preserves the exact objective, selected-key ordering, and result metadata. A pool failure rejects pending work. Public client cancellation terminates the request's workers; a new request uses a fresh parent Worker.
-
-Parallelism has initialization and matrix-copy costs. It cannot accelerate pattern expansion or candidate enumeration before the primary/secondary boundary. The default avoids spawning workers for exact searches completed by the existing bounded integrated search. A fixed worker count is primarily useful for measured heavy workloads; four workers are not universally faster.
+Worker scheduling preserves minimum size and optimal quality; equally optimal
+covers may differ. Opt-in `telemetry` reports the probe and proof in
+`results[piece].diagnostics.telemetry`. Canceling via `AbortSignal`
+or `client.cancel()` terminates request-owned workers. See
+[API Reference](API_REFERENCE.md#per-save-minimals) for the output schema.

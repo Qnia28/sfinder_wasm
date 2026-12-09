@@ -1,5 +1,55 @@
 use pc_core::{Physics, Piece, normalize_after_placement, reachable_exact_locked};
 
+use crate::queue_cache::PreparedQueueCache;
+
+pub(crate) const MAX_OPERATIONS: usize = 15;
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchOperation {
+    pub(crate) piece: Piece,
+    pub(crate) mask: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchVariant {
+    pub(crate) ids: u64,
+    pub(crate) clears: u64,
+    pub(crate) tspins: u32,
+    pub(crate) pc_mask: u16,
+}
+
+#[derive(Clone)]
+pub(crate) struct CongruentSolution {
+    pub(crate) operations: Vec<BatchOperation>,
+    pub(crate) orders: Vec<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct BatchWorkspace {
+    pub(crate) operations: Vec<BatchOperation>,
+    pub(crate) queues: Vec<(u64, u8)>,
+    pub(crate) variants: Vec<BatchVariant>,
+    pub(crate) covered: Vec<u8>,
+    pub(crate) congruent: Vec<CongruentSolution>,
+    pub(crate) prepared: PreparedQueueCache,
+    pub(crate) bulk: Vec<u32>,
+    pub(crate) queue_generation: u64,
+    #[cfg(feature = "research")]
+    pub(crate) research: ResearchControls,
+}
+
+// Test-only engine overrides. Product builds always use the automatic engines.
+#[cfg(feature = "research")]
+#[derive(Default)]
+pub(crate) struct ResearchControls {
+    pub(crate) frontier_budget: Option<usize>,
+    pub(crate) frontier_fallback: bool,
+    pub(crate) order_engine: u8,
+    pub(crate) order_budget: Option<usize>,
+    pub(crate) tiling_engine: u8,
+    pub(crate) order_fallback: bool,
+}
+
 pub(crate) fn physics(v: u32) -> Physics {
     if v == 1 {
         Physics::Tetrio

@@ -4,7 +4,7 @@ mod dag;
 mod geometry;
 mod hashing;
 mod legal;
-pub mod min_cover;
+pub mod cover;
 mod movement;
 pub mod order_language;
 mod pattern;
@@ -23,7 +23,7 @@ use dag::{
     CompactSolution, DagEdge, DagPathState, EXIST_STATIC_NODE_COUNT, ExistDag, ExistEdge, FlatDag,
     FlatDagNode, TERMINAL_NODE, collect_exist_dag_orders, collect_flat_dag_paths,
     collect_flat_dag_paths_with_memo, exist_dag_productive, exist_leaf_pair_both,
-    exist_leaf_pair_ordered, exist_leaf_single, flat_dag_productive, map_placement_to_original,
+    exist_leaf_pair_ordered, exist_leaf_single, flat_dag_productive, terminal_last_piece_node,
 };
 pub use hashing::{FastBuildHasher, FastHasher, FastMap, FastSet};
 pub use legal::LegalTables;
@@ -107,15 +107,19 @@ pub struct PatternSolutionCoverage {
     pub cases: Vec<(u32, u32)>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct CompatPlacementCacheKey {
-    board: u64,
-    piece: Piece,
+// Boards use at most 6 * 10 bits, so the 3-bit piece fits above bit 60.
+const _: () = assert!(6 * 10 + 3 <= 64);
+
+#[inline]
+fn cache_key(board: u64, p: Piece) -> u64 {
+    debug_assert!(board < (1u64 << 60));
+    board | ((p as u64) << 60)
 }
 
 // Estimate retained payload plus conservative hash/Rc bookkeeping. This is a
 // retention budget at request boundaries, not a peak-memory bound within DFS.
 const PLACEMENT_CACHE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_GEOMETRY_STATE_BUDGET: usize = 200_000;
 
 struct PlacementCacheEntry {
     set: PlacementSet,
@@ -123,8 +127,8 @@ struct PlacementCacheEntry {
     bytes: usize,
 }
 
-fn trim_placement_cache<K: Copy + Eq + Hash>(
-    cache: &mut FastMap<K, PlacementCacheEntry>,
+fn trim_placement_cache(
+    cache: &mut FastMap<u64, PlacementCacheEntry>,
     bytes: &mut usize,
     budget: usize,
 ) -> usize {
@@ -154,8 +158,8 @@ fn trim_placement_cache<K: Copy + Eq + Hash>(
     before - cache.len()
 }
 
-fn evict_older_epochs<K: Copy + Eq + Hash>(
-    cache: &mut FastMap<K, PlacementCacheEntry>,
+fn evict_older_epochs(
+    cache: &mut FastMap<u64, PlacementCacheEntry>,
     bytes: &mut usize,
     min_keep_epoch: u64,
 ) -> usize {
@@ -193,16 +197,11 @@ pub struct PcSolver {
     pub(crate) probability_dags: FastMap<pattern::ProbabilityKey, pattern::ProbabilityGeometry>,
     height: u8,
     prune: bool,
-    legal: Option<LegalTables>,
-    // Keep the exact 40-bit fast-path key used by the 2..=4-line solver.
+    // Shared between solvers of different heights; see `share_legal_from`.
+    legal: Option<Rc<LegalTables>>,
     placement_cache: FastMap<u64, PlacementCacheEntry>,
-    // 5..=6-line compatibility boards can occupy bits 40..59, so they need
-    // an explicit piece field instead of packing the piece above bit 40.
-    compat_placement_cache: FastMap<CompatPlacementCacheKey, PlacementCacheEntry>,
     placement_cache_bytes: usize,
-    compat_placement_cache_bytes: usize,
     placement_cache_oldest_epoch: u64,
-    compat_placement_cache_oldest_epoch: u64,
     empty_placements: Rc<[Placement]>,
     placement_scratch: Vec<Placement>,
     cache_epoch: u64,
@@ -224,11 +223,8 @@ impl PcSolver {
             prune: true,
             legal: None,
             placement_cache: FastMap::default(),
-            compat_placement_cache: FastMap::default(),
             placement_cache_bytes: 0,
-            compat_placement_cache_bytes: 0,
             placement_cache_oldest_epoch: 0,
-            compat_placement_cache_oldest_epoch: 0,
             empty_placements: Rc::from(Vec::<Placement>::new()),
             placement_scratch: Vec::with_capacity(64),
             cache_epoch: 0,
@@ -246,7 +242,7 @@ impl PcSolver {
             probability_paths: 0,
             probability_language_nodes: 0,
             probability_fallback: false,
-            geometry_state_budget: 200_000,
+            geometry_state_budget: DEFAULT_GEOMETRY_STATE_BUDGET,
             geometry_fallback: false,
             best_engine: 0,
             best_language_budget: 200_000,
@@ -263,26 +259,34 @@ impl PcSolver {
     pub fn set_prune(&mut self, v: bool) {
         if self.prune != v {
             self.prune = v;
-            self.placement_cache.clear();
-            self.compat_placement_cache.clear();
-            self.placement_cache_bytes = 0;
-            self.compat_placement_cache_bytes = 0;
-            self.placement_cache_oldest_epoch = self.cache_epoch;
-            self.compat_placement_cache_oldest_epoch = self.cache_epoch;
+            self.clear_placement_cache();
         }
     }
     pub fn load_legal_pack(&mut self, bytes: &[u8]) -> bool {
         match LegalTables::from_pack(bytes) {
             Some(t) => {
-                self.legal = Some(t);
-                self.placement_cache.clear();
-                self.compat_placement_cache.clear();
-                self.placement_cache_bytes = 0;
-                self.compat_placement_cache_bytes = 0;
+                self.legal = Some(Rc::new(t));
+                self.clear_placement_cache();
                 true
             }
             None => false,
         }
+    }
+    // Reuses the donor's decoded tables without copying. The tables stay alive
+    // after the donor is freed. Stage-7 tables only apply at height 4, so a
+    // tall solver may share a 4-line donor's full pack.
+    pub fn share_legal_from(&mut self, donor: &PcSolver) -> bool {
+        let Some(table) = donor.legal.as_ref() else {
+            return false;
+        };
+        self.legal = Some(Rc::clone(table));
+        self.clear_placement_cache();
+        true
+    }
+    fn clear_placement_cache(&mut self) {
+        self.placement_cache.clear();
+        self.placement_cache_bytes = 0;
+        self.placement_cache_oldest_epoch = self.cache_epoch;
     }
     #[inline]
     fn legal_accept(&mut self, b: u64) -> bool {
@@ -307,27 +311,23 @@ impl PcSolver {
         self.legal.as_ref().map_or(0, |t| t.count(stage))
     }
     pub fn legal_pack_version(&self) -> u8 {
-        self.legal.as_ref().map_or(0, LegalTables::version)
+        self.legal.as_ref().map_or(0, |t| t.version())
     }
     pub fn legal_memory_bytes(&self) -> usize {
-        self.legal.as_ref().map_or(0, LegalTables::memory_bytes)
+        self.legal.as_ref().map_or(0, |t| t.memory_bytes())
     }
     pub fn stage8_oracle_entries(&self) -> usize {
-        self.legal
-            .as_ref()
-            .map_or(0, LegalTables::stage8_oracle_entries)
+        self.legal.as_ref().map_or(0, |t| t.stage8_oracle_entries())
     }
     pub fn stage9_oracle_entries(&self) -> usize {
-        self.legal
-            .as_ref()
-            .map_or(0, LegalTables::stage9_oracle_entries)
+        self.legal.as_ref().map_or(0, |t| t.stage9_oracle_entries())
     }
     pub fn placement_cache_entries(&self) -> usize {
-        self.placement_cache.len() + self.compat_placement_cache.len()
+        self.placement_cache.len()
     }
 
     pub fn placement_cache_estimated_bytes(&self) -> usize {
-        self.placement_cache_bytes + self.compat_placement_cache_bytes
+        self.placement_cache_bytes
     }
 
     pub fn set_placement_cache_budget(&mut self, bytes: usize) {
@@ -348,16 +348,6 @@ impl PcSolver {
         self.placement_cache_evictions = 0;
         self.legal_rejects = 0
     }
-    #[inline]
-    fn cache_key(board: u64, p: Piece) -> u64 {
-        board | ((p as u64) << 40)
-    }
-    #[inline]
-    fn layer_cache_key(board: u64, p: Piece) -> u64 {
-        debug_assert_eq!(board >> 60, 0);
-        board | ((p as u64) << 60)
-    }
-
     fn compute_placement_set(&mut self, board: u64, p: Piece) -> PlacementSet {
         self.placement_cache_misses += 1;
         let height = self.height;
@@ -414,150 +404,71 @@ impl PcSolver {
         // request epoch so consecutive warm requests do not wipe out hot entries
         // on their first deep miss.
         let min_keep_epoch = self.cache_epoch.saturating_sub(1);
-        let inserted = if self.height <= 4 {
-            if self.placement_cache_bytes + bytes > self.cache_budget
-                && self.placement_cache_oldest_epoch < min_keep_epoch
-            {
-                self.placement_cache_evictions += evict_older_epochs(
-                    &mut self.placement_cache,
-                    &mut self.placement_cache_bytes,
-                    min_keep_epoch,
-                ) as u64;
-                self.placement_cache_oldest_epoch = min_keep_epoch;
+        if self.placement_cache_bytes + bytes > self.cache_budget
+            && self.placement_cache_oldest_epoch < min_keep_epoch
+        {
+            self.placement_cache_evictions += evict_older_epochs(
+                &mut self.placement_cache,
+                &mut self.placement_cache_bytes,
+                min_keep_epoch,
+            ) as u64;
+            self.placement_cache_oldest_epoch = min_keep_epoch;
+        }
+        let inserted = self.placement_cache_bytes + bytes <= self.cache_budget;
+        if inserted {
+            if self.placement_cache.is_empty() {
+                self.placement_cache_oldest_epoch = self.cache_epoch;
             }
-            if self.placement_cache_bytes + bytes <= self.cache_budget {
-                if self.placement_cache.is_empty() {
-                    self.placement_cache_oldest_epoch = self.cache_epoch;
-                }
-                self.placement_cache_bytes += bytes;
-                self.placement_cache.insert(
-                    Self::cache_key(board, p),
-                    PlacementCacheEntry {
-                        set: set.clone(),
-                        epoch: self.cache_epoch,
-                        bytes,
-                    },
-                );
-                true
-            } else {
-                false
-            }
-        } else {
-            if self.compat_placement_cache_bytes + bytes > self.cache_budget
-                && self.compat_placement_cache_oldest_epoch < min_keep_epoch
-            {
-                self.placement_cache_evictions += evict_older_epochs(
-                    &mut self.compat_placement_cache,
-                    &mut self.compat_placement_cache_bytes,
-                    min_keep_epoch,
-                ) as u64;
-                self.compat_placement_cache_oldest_epoch = min_keep_epoch;
-            }
-            if self.compat_placement_cache_bytes + bytes <= self.cache_budget {
-                if self.compat_placement_cache.is_empty() {
-                    self.compat_placement_cache_oldest_epoch = self.cache_epoch;
-                }
-                self.compat_placement_cache_bytes += bytes;
-                self.compat_placement_cache.insert(
-                    CompatPlacementCacheKey { board, piece: p },
-                    PlacementCacheEntry {
-                        set: set.clone(),
-                        epoch: self.cache_epoch,
-                        bytes,
-                    },
-                );
-                true
-            } else {
-                false
-            }
-        };
+            self.placement_cache_bytes += bytes;
+            self.placement_cache.insert(
+                cache_key(board, p),
+                PlacementCacheEntry {
+                    set: set.clone(),
+                    epoch: self.cache_epoch,
+                    bytes,
+                },
+            );
+        }
         (set, inserted)
     }
 
+    fn lookup_persistent_placement_set(&mut self, board: u64, p: Piece) -> Option<PlacementSet> {
+        let v = self.placement_cache.get_mut(&cache_key(board, p))?;
+        self.placement_cache_hits += 1;
+        v.epoch = self.cache_epoch;
+        Some(v.set.clone())
+    }
+
     fn placement_set(&mut self, board: u64, p: Piece) -> PlacementSet {
-        if self.height <= 4 {
-            let k = Self::cache_key(board, p);
-            if let Some(v) = self.placement_cache.get_mut(&k) {
-                self.placement_cache_hits += 1;
-                v.epoch = self.cache_epoch;
-                return v.set.clone();
-            }
-        } else {
-            let k = CompatPlacementCacheKey { board, piece: p };
-            if let Some(v) = self.compat_placement_cache.get_mut(&k) {
-                self.placement_cache_hits += 1;
-                v.epoch = self.cache_epoch;
-                return v.set.clone();
-            }
+        if let Some(hit) = self.lookup_persistent_placement_set(board, p) {
+            return hit;
         }
         self.compute_and_cache_placement_set(board, p).0
     }
-    // Lookup with an optional per-layer fallback cache used by wide BFS sweeps
-    // when persistent cache_budget is already saturated. Preserves 100%
-    // intra-request hit rate without bloating persistent WASM memory.
-    pub(crate) fn placement_set_with_layer(
-        &mut self,
-        board: u64,
-        p: Piece,
-        layer_cache: &mut FastMap<u64, PlacementSet>,
-    ) -> PlacementSet {
-        if self.height <= 4 {
-            let k = Self::cache_key(board, p);
-            if let Some(v) = self.placement_cache.get_mut(&k) {
-                self.placement_cache_hits += 1;
-                v.epoch = self.cache_epoch;
-                return v.set.clone();
-            }
-        } else {
-            let k = CompatPlacementCacheKey { board, piece: p };
-            if let Some(v) = self.compat_placement_cache.get_mut(&k) {
-                self.placement_cache_hits += 1;
-                v.epoch = self.cache_epoch;
-                return v.set.clone();
-            }
-        }
-        let lk = Self::layer_cache_key(board, p);
-        if let Some(v) = layer_cache.get(&lk) {
-            self.placement_cache_hits += 1;
-            return v.clone();
-        }
-        let (set, inserted) = self.compute_and_cache_placement_set(board, p);
-        if !inserted {
-            layer_cache.insert(lk, set.clone());
-        }
-        set
-    }
 
-    // Compute placements using only the transient layer cache (never evicting
-    // or polluting the persistent placement cache for deep one-shot states).
-    fn placement_set_layer_only(
+    // Per-board stack cache for board-sorted BFS layers: preserves 100% of
+    // intra-layer reuse in O(1) with ~112 bytes on the stack instead of a
+    // layer-wide hash map. When `persist` is false, deep one-shot boards read
+    // the persistent cache without evicting or inserting into it.
+    pub(crate) fn placement_set_for_board(
         &mut self,
         board: u64,
         p: Piece,
-        layer_cache: &mut FastMap<u64, PlacementSet>,
+        board_sets: &mut [Option<PlacementSet>; 7],
+        persist: bool,
     ) -> PlacementSet {
-        if self.height <= 4 {
-            let k = Self::cache_key(board, p);
-            if let Some(v) = self.placement_cache.get_mut(&k) {
-                self.placement_cache_hits += 1;
-                v.epoch = self.cache_epoch;
-                return v.set.clone();
-            }
-        } else {
-            let k = CompatPlacementCacheKey { board, piece: p };
-            if let Some(v) = self.compat_placement_cache.get_mut(&k) {
-                self.placement_cache_hits += 1;
-                v.epoch = self.cache_epoch;
-                return v.set.clone();
-            }
-        }
-        let lk = Self::layer_cache_key(board, p);
-        if let Some(v) = layer_cache.get(&lk) {
+        if let Some(cached) = &board_sets[p as usize] {
             self.placement_cache_hits += 1;
-            return v.clone();
+            return cached.clone();
         }
-        let set = self.compute_placement_set(board, p);
-        layer_cache.insert(lk, set.clone());
+        let set = if let Some(hit) = self.lookup_persistent_placement_set(board, p) {
+            hit
+        } else if persist {
+            self.compute_and_cache_placement_set(board, p).0
+        } else {
+            self.compute_placement_set(board, p)
+        };
+        board_sets[p as usize] = Some(set.clone());
         set
     }
 
@@ -694,15 +605,14 @@ impl PcSolver {
 
     #[inline]
     fn next_piece_mask(q: &[Piece], idx: u8, hold: u8, use_hold: bool) -> u8 {
-        let n = q.len() as u8;
+        let idx = usize::from(idx);
         let mut mask = 0u8;
-        if idx < n {
-            let cur = q[idx as usize];
+        if let Some(&cur) = q.get(idx) {
             mask |= 1 << cur as u8;
             if use_hold {
                 if hold == 7 {
-                    if idx + 1 < n {
-                        mask |= 1 << q[idx as usize + 1] as u8;
+                    if let Some(&next) = q.get(idx + 1) {
+                        mask |= 1 << next as u8;
                     }
                 } else {
                     mask |= 1 << hold;
@@ -790,19 +700,11 @@ impl PcSolver {
     #[inline]
     fn trim_cache_between_requests(&mut self) {
         self.cache_epoch = self.cache_epoch.saturating_add(1);
-        if self.height <= 4 {
-            self.placement_cache_evictions += trim_placement_cache(
-                &mut self.placement_cache,
-                &mut self.placement_cache_bytes,
-                self.cache_budget,
-            ) as u64;
-        } else {
-            self.placement_cache_evictions += trim_placement_cache(
-                &mut self.compat_placement_cache,
-                &mut self.compat_placement_cache_bytes,
-                self.cache_budget,
-            ) as u64;
-        }
+        self.placement_cache_evictions += trim_placement_cache(
+            &mut self.placement_cache,
+            &mut self.placement_cache_bytes,
+            self.cache_budget,
+        ) as u64;
     }
 
     // Existence-only pattern batch for 5..=6-line compatibility mode. It

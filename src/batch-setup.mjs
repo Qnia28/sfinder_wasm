@@ -1,7 +1,43 @@
-import { CongruentLimitError, validateCongruentLimit } from './batch-limits.mjs';
-import { shouldUseRustCongruent } from "./batch-routing-policy.mjs";
-import { PIECES, allGeometricPlacements, aggregateMasks, tilingKey } from "./batch-geometry.mjs";
-import { buildVariants, createQueueOrderProjector } from "./batch-orders.mjs";
+import { decoder } from "tetris-fumen";
+import { BatchReachability, batchQueuePrefixes, loadBatchWasm, validateCongruentLimit } from "./batch-wasm-backend.mjs";
+import { aggregateMasks, tilingKey } from "./batch-geometry.mjs";
+import { buildVariants } from "./batch-orders.mjs";
+import { decodedCoverTargets } from "./batch-targets.mjs";
+import { PIECE_CODE, RUST_PIECE_ORDER, solutionKey } from "./pc-wasm-abi.mjs";
+import { createWasmSolver } from "./pc-wasm-backend.mjs";
+
+export function validateMirror(value = false) {
+  if (typeof value !== 'boolean') throw new RangeError("option 'mirror' must be a boolean in 4.0 (use true/false instead of 'yes'/'no')");
+  return value;
+}
+
+export function solutionFromOps(operations, comment = "") {
+  const masksByPiece = aggregateMasks(operations);
+  const masks = [...RUST_PIECE_ORDER].map((piece) => masksByPiece[piece] ?? 0n);
+  return { masks, key: solutionKey(masks), comment };
+}
+
+export function decodedTargets(sourceFumen, height) {
+  return decodedCoverTargets(decoder.decode(sourceFumen), height);
+}
+
+export async function batchReachability(height, physics) {
+  const exports = await loadBatchWasm();
+  return new BatchReachability(exports, height, physics);
+}
+
+export async function loadReachabilityByHeight(targets, defaultHeight, physics = "jstris") {
+  const byHeight = new Map();
+  for (const height of new Set(targets.map((target) => target._batchHeight ?? defaultHeight))) {
+    byHeight.set(height, await batchReachability(height, physics));
+  }
+  const defaultReachability = byHeight.get(defaultHeight) ?? byHeight.values().next().value;
+  return { reachability: defaultReachability, reachabilityByHeight: byHeight };
+}
+
+export async function pcSolver(height) {
+  return createWasmSolver(height);
+}
 
 function popcountBigInt(value) {
   let count = 0;
@@ -9,91 +45,34 @@ function popcountBigInt(value) {
   return count;
 }
 
-export function maxPieceCounts(queues) {
-  const max = Object.fromEntries(PIECES.map((piece) => [piece, 0]));
+function packedMaxPieceCounts(queues) {
+  const counts = new Uint32Array(RUST_PIECE_ORDER.length);
+  const maxima = new Uint32Array(counts.length);
   for (const queue of queues) {
-    const counts = Object.fromEntries(PIECES.map((piece) => [piece, 0]));
-    for (const piece of queue) counts[piece] += 1;
-    for (const piece of PIECES) max[piece] = Math.max(max[piece], counts[piece]);
+    counts.fill(0);
+    for (const piece of queue) counts[PIECE_CODE[piece]]++;
+    for (let i = 0; i < counts.length; i++) maxima[i] = Math.max(maxima[i], counts[i]);
   }
-  return max;
+  let packed = 0;
+  for (let i = 0; i < maxima.length; i++) packed |= Math.min(maxima[i], 15) << (i * 4);
+  return packed;
 }
 
-function* iterateTilings({
-  fill,
-  height = 4,
-  maxCounts = Object.fromEntries(PIECES.map((piece) => [piece, 10])),
-}) {
-  if (fill === 0n) { yield []; return; }
-
-  const byCell = new Map();
-  for (const piece of PIECES) {
-    for (const mask of allGeometricPlacements(piece, height)) {
-      if ((mask & fill) !== mask) continue;
-      for (let index = 0; index < height * 10; index += 1) {
-        const bit = 1n << BigInt(index);
-        if (!(mask & bit)) continue;
-        const placements = byCell.get(index) ?? [];
-        placements.push({ piece, mask });
-        byCell.set(index, placements);
-      }
+export function createCongruentQueuePrefixes(queues) {
+  const byLength = new Map();
+  let packedMaxCounts;
+  return length => {
+    let entry = byLength.get(length);
+    if (!entry) {
+      packedMaxCounts ??= packedMaxPieceCounts(queues);
+      entry = { prefixes: [...new Set(batchQueuePrefixes(queues, length))], packedMaxCounts };
+      byLength.set(length, entry);
     }
-  }
-
-  const keys = new Set();
-  const counts = Object.fromEntries(PIECES.map((piece) => [piece, 0]));
-
-  function* visit(remaining, operations) {
-    if (remaining === 0n) {
-      const key = tilingKey(operations);
-      if (!keys.has(key)) {
-        keys.add(key);
-        yield [...operations];
-      }
-      return;
-    }
-
-    // MRV: branch on the remaining cell with the fewest currently legal placements.
-    let bestCandidates = null;
-    for (let index = 0; index < height * 10; index += 1) {
-      const bit = 1n << BigInt(index);
-      if (!(remaining & bit)) continue;
-      const candidates = [];
-      for (const operation of byCell.get(index) ?? []) {
-        if (counts[operation.piece] >= maxCounts[operation.piece]) continue;
-        if ((operation.mask & remaining) !== operation.mask) continue;
-        candidates.push(operation);
-      }
-      if (!candidates.length) return;
-      if (bestCandidates === null || candidates.length < bestCandidates.length) {
-        bestCandidates = candidates;
-        if (candidates.length === 1) break;
-      }
-    }
-
-    for (const operation of bestCandidates) {
-      counts[operation.piece] += 1;
-      operations.push(operation);
-      yield* visit(remaining ^ operation.mask, operations);
-      operations.pop();
-      counts[operation.piece] -= 1;
-    }
-  }
-
-  yield* visit(fill, []);
+    return entry;
+  };
 }
 
-// Standalone geometry enumeration has its own explicit geometry-only cap.
-export function enumerateTilings({maxSolutions=20000,...input}) {
-  validateCongruentLimit(maxSolutions);
-  const output=[];
-  for(const tiling of iterateTilings(input)) {
-    if(output.length===maxSolutions)throw new CongruentLimitError(maxSolutions,'geometric-tilings');
-    output.push(tiling);
-  }
-  return output;
-}
-
+// Batch fills have at most 6 rows (15 pieces), which the Rust engine always handles.
 export function findCongruentSolutions({
   base,
   fill,
@@ -102,47 +81,36 @@ export function findCongruentSolutions({
   reachability,
   useHold = true,
   maxSolutions = 20000,
+  keepVariants = true,
+  getQueuePrefixes,
 }) {
   validateCongruentLimit(maxSolutions);
   const pieceCount = popcountBigInt(fill) / 4;
-  const accelerated = shouldUseRustCongruent({ pieceCount, reachability })
-    ? reachability.congruent({ base, fill, queues, useHold, maxSolutions })
-    : null;
-
-  if (accelerated !== null && accelerated !== undefined) {
-    return accelerated.map(({ operations, orders }) => {
-      const preferred = orders.includes("ZIS") ? "ZIS" : [...orders].sort().at(-1);
-      return {
-        operations,
-        masks: aggregateMasks(operations),
-        orders,
-        comment: preferred,
-        key: tilingKey(operations),
-      };
-    });
-  }
-
-  const maxCounts = maxPieceCounts(queues);
-  const tilings = iterateTilings({ fill, height, maxCounts });
-  const output = [];
-  const projector = createQueueOrderProjector(queues);
-
-  for (const operations of tilings) {
-    const variants = buildVariants({ base, operations, height, reachability });
-    const orders = [...new Set(variants.map((variant) => variant.order))];
-    const valid = projector.validOrders(orders, useHold);
-    if (!valid.length) continue;
-    const validSet = new Set(valid);
-    const preferred = valid.includes("ZIS") ? "ZIS" : [...valid].sort().at(-1);
-    if(output.length===maxSolutions)throw new CongruentLimitError(maxSolutions);
-    output.push({
+  let projected = false;
+  const solutions = reachability.congruent({
+    base, fill, queues, useHold, maxSolutions,
+    projectLongQueues() {
+      projected = true;
+      const length = Math.floor(pieceCount) + (useHold ? 1 : 0);
+      return (getQueuePrefixes ?? createCongruentQueuePrefixes(queues))(length);
+    },
+  });
+  return solutions.map(({ operations, orders }) => {
+    const preferred = orders.includes("ZIS") ? "ZIS" : [...orders].sort().at(-1);
+    let variants;
+    // Match the reported order list to the requested variants.
+    if (projected && keepVariants) {
+      const valid = new Set(orders);
+      variants = buildVariants({ base, operations, height, reachability }).filter(variant => valid.has(variant.order));
+      orders = [...new Set(variants.map(variant => variant.order))];
+    }
+    return {
       operations,
       masks: aggregateMasks(operations),
-      orders: valid,
-      variants: variants.filter((variant) => validSet.has(variant.order)),
+      orders,
+      ...(keepVariants && variants ? { variants } : {}),
       comment: preferred,
       key: tilingKey(operations),
-    });
-  }
-  return output;
+    };
+  });
 }

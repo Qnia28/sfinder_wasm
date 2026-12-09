@@ -2,7 +2,10 @@
 //! Original row mapping is part of the state; no colored geometry is merged.
 use crate::{
     FastMap,
-    dag::{CompactSolution, FlatDag, TERMINAL_NODE, map_placement_to_original},
+    dag::{
+        CompactSolution, FlatDag, TERMINAL_LAST_PIECE_BASE, TERMINAL_NODE, is_terminal_node,
+        map_placement_to_original,
+    },
     order_language::OrderLanguage,
 };
 use std::rc::Rc;
@@ -32,7 +35,12 @@ pub(crate) fn collect(
             }
             let mut rows = Rows::default();
             for edge in self.dag.edges(node) {
-                if edge.next != TERMINAL_NODE && self.dag.productive[edge.next as usize] != 2 {
+                if edge.next >= TERMINAL_LAST_PIECE_BASE {
+                    // BestLanguage reconstructs bottom-up and requires single-step TERMINAL_NODE leaves.
+                    if edge.next != TERMINAL_NODE {
+                        return None;
+                    }
+                } else if self.dag.productive[edge.next as usize] != 2 {
                     continue;
                 }
                 let piece = edge.piece();
@@ -71,7 +79,7 @@ pub(crate) fn collect(
             Some(rows)
         }
     }
-    if budget == 0 {
+    if budget == 0 || is_terminal_node(root) || (root as usize) >= dag.productive.len() {
         return None;
     }
     let mut builder = Builder {

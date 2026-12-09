@@ -1,7 +1,5 @@
 import {decoder,encoder,Field} from 'tetris-fumen';
-import {MASK_PIECES} from './tiling.mjs';
-
-export function fieldFromSignature(sig){return Field.create(sig.replace(/\n/g,''))}
+import { RUST_PIECE_ORDER } from './pc-wasm-abi.mjs';
 
 export function solutionPage(initialBoard,solution,comment='',height=4){
   const field=Field.create();
@@ -13,7 +11,7 @@ export function solutionPage(initialBoard,solution,comment='',height=4){
     for(let x=0;x<10;x++){
       const bit=1<<x;
       let color=(base&bit)?'X':'_';
-      for(let i=0;i<7;i++)if(rows[i]&bit){color=MASK_PIECES[i];break}
+      for(let i=0;i<7;i++)if(rows[i]&bit){color=RUST_PIECE_ORDER[i];break}
       if(color!=='_')field.set(x,y,color);
     }
   }

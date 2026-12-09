@@ -120,6 +120,7 @@ pub unsafe extern "C" fn solver_cache_entries(ptr: *mut WasmSolver) -> u32 {
     }
 }
 
+#[cfg(feature = "research")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_set_probability_engine(
     ptr: *mut WasmSolver,
@@ -183,6 +184,7 @@ pub unsafe extern "C" fn solver_probability_session(ptr: *mut WasmSolver, begin:
     1
 }
 
+#[cfg(feature = "research")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_set_best_engine(
     ptr: *mut WasmSolver,
@@ -197,6 +199,8 @@ pub unsafe extern "C" fn solver_set_best_engine(
     core.best_language_budget = budget as usize;
     1
 }
+
+#[cfg(feature = "research")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_best_language_stat(ptr: *mut WasmSolver, kind: u32) -> u32 {
     if ptr.is_null() {
@@ -210,6 +214,7 @@ pub unsafe extern "C" fn solver_best_language_stat(ptr: *mut WasmSolver, kind: u
     }
 }
 
+#[cfg(feature = "research")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_set_geometry_budget(ptr: *mut WasmSolver, budget: u32) -> u32 {
     if ptr.is_null() || budget > 200_000 {
@@ -218,6 +223,8 @@ pub unsafe extern "C" fn solver_set_geometry_budget(ptr: *mut WasmSolver, budget
     unsafe { &mut *ptr }.core.geometry_state_budget = budget as usize;
     1
 }
+
+#[cfg(feature = "research")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_geometry_fallback(ptr: *mut WasmSolver) -> u32 {
     if ptr.is_null() {

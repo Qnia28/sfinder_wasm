@@ -1,13 +1,11 @@
 import{lastBagInfo}from'./pattern.mjs';
 import{popcount}from'./board.mjs';
-import{MASK_PIECES}from'./tiling.mjs';
-import { TETRIS_DISPLAY_ORDER } from './piece-order.mjs';
+import { compareStableKeys, PIECE_CODE, TETRIS_DISPLAY_ORDER } from './pc-wasm-abi.mjs';
 
 const ORDER=TETRIS_DISPLAY_ORDER;
+export const PER_SAVE_DISPLAY_ORDER = ORDER;
 const PIECE_BIT=Object.fromEntries([...ORDER].map((p,i)=>[p,1<<i]));
 const ORDER_INDEX=Object.fromEntries([...ORDER].map((p,i)=>[p,i]));
-const SOLUTION_INDEX=Object.fromEntries([...MASK_PIECES].map((p,i)=>[p,i]));
-const expressionTables=new Map();
 const exactExpressionPredicates=new Map();
 const bagInfoCache=new Map();
 const predicateMemos=new WeakMap();
@@ -29,14 +27,12 @@ export function saveCacheSnapshot(predicate){
     return{entries:map.size,keyChars,maxKeyChars};
   };
   return{
-    expressionTables:describe(expressionTables),
     exactExpressionPredicates:describe(exactExpressionPredicates),
     bagInfoCache:describe(bagInfoCache),
     memo:predicateMemos.has(predicate)?describe(predicateMemos.get(predicate)):null,
   };
 }
 
-export const tetrisSort=s=>[...new Set(s)].sort((a,b)=>ORDER.indexOf(a)-ORDER.indexOf(b)).join('');
 export const tetrisSortExact=s=>[...s].sort((a,b)=>ORDER.indexOf(a)-ORDER.indexOf(b)).join('');
 
 function resolveBagInfo(analysis){
@@ -60,7 +56,7 @@ export function prepareQueuePieceCounts(queue){
 export function prepareSolutionPieceCounts(solution){
   const counts=new Uint8Array(7);
   for(let oi=0;oi<7;oi++){
-    const piece=ORDER[oi],si=SOLUTION_INDEX[piece];
+    const piece=ORDER[oi],si=PIECE_CODE[piece];
     counts[oi]=si===undefined?0:popcount(solution.masks[si])/4;
   }
   return counts;
@@ -75,12 +71,6 @@ export function prepareSaveCase(queue,analysis){
   return{queueCounts:prepareQueuePieceCounts(queue),baseSavedMask:bagMask&~drawnMask};
 }
 
-export function savedMaskPrepared(caseMeta,solutionCounts){
-  let saved=caseMeta.baseSavedMask;
-  for(let oi=0;oi<7;oi++)if(caseMeta.queueCounts[oi]>solutionCounts[oi])saved|=1<<oi;
-  return saved&0x7f;
-}
-
 export function unusedPiecePrepared(queueCounts,solutionCounts){
   let saved=null,total=0;
   for(let oi=0;oi<7;oi++){
@@ -92,67 +82,20 @@ export function unusedPiecePrepared(queueCounts,solutionCounts){
   return saved;
 }
 
-export function saveMaskToString(mask){let out='';for(let i=0;i<ORDER.length;i++)if(mask&(1<<i))out+=ORDER[i];return out}
-export function saveStringToMask(save){let mask=0;for(const piece of save){const bit=PIECE_BIT[piece];if(bit)mask|=bit}return mask}
-
-// Return the 7-bit save set directly.  Strings/Sets/Maps are only created at
-// API boundaries now; the hot saves/minimals loops use this compact value.
-export function savedMask(queue,solution,analysis){
-  return savedMaskPrepared(prepareSaveCase(queue,analysis),prepareSolutionPieceCounts(solution));
+export function unusedPieceForSolution(queue, solution) {
+  return unusedPiecePrepared(prepareQueuePieceCounts(queue), prepareSolutionPieceCounts(solution));
 }
 
-export function savedString(queue,solution,analysis){return saveMaskToString(savedMask(queue,solution,analysis))}
+export function saveMaskToString(mask){let out='';for(let i=0;i<ORDER.length;i++)if(mask&(1<<i))out+=ORDER[i];return out}
 
 function containsSubsequence(save,want){let i=0;for(const p of save){if(p===want[i])i++;if(i===want.length)return true}return want.length===0}
-function evaluateSaveExpressionRaw(save,expr){
-  expr=expr.trim();
-  let depth=0,inRegex=false,inClass=false,and=-1;
-  for(let i=0;i<expr.length-1;i++){
-    const c=expr[i];
-    if(inRegex){
-      if(c==='\\')i++;
-      else if(c==='[')inClass=true;
-      else if(c===']')inClass=false;
-      else if(c==='/'&&!inClass)inRegex=false;
-    }else if(c==='/')inRegex=true;
-    else if(c==='(')depth++;
-    else if(c===')')depth--;
-    else if(depth===0&&c==='|'&&expr[i+1]==='|')return evaluateSaveExpressionRaw(save,expr.slice(0,i))||evaluateSaveExpressionRaw(save,expr.slice(i+2));
-    else if(depth===0&&and<0&&c==='&'&&expr[i+1]==='&')and=i;
-  }
-  if(and>=0)return evaluateSaveExpressionRaw(save,expr.slice(0,and))&&evaluateSaveExpressionRaw(save,expr.slice(and+2));
-  if(expr.startsWith('!'))return!evaluateSaveExpressionRaw(save,expr.slice(1));
-  if(expr.startsWith('(')&&expr.endsWith(')'))return evaluateSaveExpressionRaw(save,expr.slice(1,-1));
-  if(expr.startsWith('/')&&expr.endsWith('/'))return new RegExp(expr.slice(1,-1)).test(save);
-  const wanted=tetrisSort(expr.replace(/\^/g,''));
-  const hit=containsSubsequence(save,wanted);
-  return expr.startsWith('^')?!hit:hit;
-}
-
-
-
-// Legacy ezsaves `percent` evaluates an expression against the complete set of
-// save outcomes available to one queue.  This is intentionally separate from
-// compileSaveExpression(), whose scalar 7-bit predicate remains available for
-// distinct-piece internal filters such as fifth; minimals uses exact multiplicity below.
-export function savedCodePrepared(caseMeta,solutionCounts){
-  return savedMultiplicityCodePrepared(caseMeta,solutionCounts);
-}
-
-export function saveCodeToString(code){
-  return saveMultiplicityCodeToString(code);
-}
-
-export function savedStringPrepared(caseMeta,solutionCounts){
-  return saveCodeToString(savedCodePrepared(caseMeta,solutionCounts));
-}
 
 // Minimals filters operate on one concrete solution at a time.  Unlike the
 // historical 7-bit set mask, this code keeps the exact multiplicity of every
 // saved tetromino. Keep the numeric fast path for 0..7 copies per piece;
 // longer queue windows use a canonical string instead of truncating or failing.
 // These opaque keys are shared by saves and minimals and must not be bit-decoded
-// by callers; use saveMultiplicityCodeToString() / saveCodeToString().
+// by callers; use saveMultiplicityCodeToString().
 export function savedMultiplicityCodePrepared(caseMeta,solutionCounts){
   let code=0;
   for(let oi=0;oi<7;oi++){
@@ -184,7 +127,7 @@ export function saveMultiplicityCodeToString(code){
 }
 
 // Queue-level save expressions are parsed independently from the scalar
-// minimals/fifth predicate below.  The syntax tree represents the observable
+// minimals predicate below.  The syntax tree represents the observable
 // ezsaves percent behavior without reusing the historical Python parser's
 // stack representation or control flow.
 function tokenizeSaveOutcomeExpression(source){
@@ -528,19 +471,11 @@ export function compileSaveOutcomeMaskExpression(expr){
   };
 }
 
-export function evaluateSaveOutcomeExpression(allSaves,expr){
-  return compileSaveOutcomeExpression(expr)(allSaves).size>0;
-}
-
-// Compatibility exports retained for callers that adopted the 2.3 WIP names.
-export const compileLegacySaveSetExpression=compileSaveOutcomeExpression;
-export const evaluateLegacySaveSetExpression=evaluateSaveOutcomeExpression;
-
 export function compareExactSaveStrings(a,b){
   const aa=[...a].map(p=>ORDER_INDEX[p]??99),bb=[...b].map(p=>ORDER_INDEX[p]??99);
   const n=Math.min(aa.length,bb.length);
   for(let i=0;i<n;i++)if(aa[i]!==bb[i])return aa[i]-bb[i];
-  return aa.length-bb.length||a.localeCompare(b);
+  return aa.length-bb.length||compareStableKeys(a,b);
 }
 
 // Compile the single-solution predicate used by minimals.  The parser is shared
@@ -567,28 +502,3 @@ export function compileMinimalsSaveFilter(expr){
   retainBounded(exactExpressionPredicates,expression,predicate);
   return predicate;
 }
-
-export function compileExactSaveExpression(expr){
-  return compileMinimalsSaveFilter(expr)??(()=>true);
-}
-
-// Save sets have only 2^7 possible values.  Compile each expression once and
-// evaluate all future solutions with one 7-bit table lookup.
-export function compileSaveExpression(expr){
-  const raw=String(expr??'').trim();
-  if(raw.toUpperCase()==='ALL')return new Uint8Array(128).fill(1);
-  const key=raw.includes('#')?parseSaveExpressionSpec(raw).expression:raw;
-  let table=expressionTables.get(key);
-  if(table)return table;
-  table=new Uint8Array(128);
-  for(let mask=0;mask<128;mask++)table[mask]=evaluateSaveExpressionRaw(saveMaskToString(mask),key)?1:0;
-  retainBounded(expressionTables,key,table);
-  return table;
-}
-
-// Keep the public string evaluator compatible while routing canonical Tetris
-// save strings through the same precompiled truth table used by hot paths.
-export function evaluateSaveExpression(save,expr){return!!compileSaveExpression(expr)[saveStringToMask(tetrisSort(save))]}
-export function evaluateSaveMask(mask,expr){return!!compileSaveExpression(expr)[mask&0x7f]}
-export function filterSolutionsForSave(queue,solutions,analysis,wanted){const table=compileSaveExpression(wanted);return solutions.filter(s=>!!table[savedMask(queue,s,analysis)])}
-export function queueCanSave(queue,solutions,analysis,wanted){const table=compileSaveExpression(wanted);return solutions.some(s=>!!table[savedMask(queue,s,analysis)])}

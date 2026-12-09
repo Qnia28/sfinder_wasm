@@ -1,3 +1,4 @@
+import{deserializeWorkerError}from'./worker-bridge.mjs';
 function namedError(name,message){const e=new Error(message);e.name=name;return e}
 function abortError(message='cancelled'){return namedError('AbortError',message)}
 function invalidStateError(message='worker client is disposed'){return namedError('InvalidStateError',message)}
@@ -7,9 +8,8 @@ function workerEventError(event,fallback){
   e.name=event?.error?.name||'WorkerError';
   return e;
 }
-function responseError(message){const e=new Error(message?.error?.message??'worker error');e.name=message?.error?.name??'Error';return e}
 
-export class SolverWorkerClient{
+export class WorkerClient{
   constructor(factory){
     this.factory=factory;
     this.nextId=1;
@@ -34,11 +34,12 @@ export class SolverWorkerClient{
   terminateCurrent(){const worker=this.worker;this.worker=null;if(worker){worker.onmessage=null;worker.onerror=null;worker.onmessageerror=null;worker.terminate()}}
   request(kind,input,options={}){
     if(this.disposed)return Promise.reject(invalidStateError());
-    const signal=options?.signal;
+    const signal=options?.signal,onProgress=options?.onProgress;
+    if(onProgress!==undefined&&typeof onProgress!=='function')return Promise.reject(new TypeError('onProgress must be a function'));
     if(signal?.aborted)return Promise.reject(abortError('request aborted'));
     const id=this.nextId++;
     return new Promise((resolve,reject)=>{
-      const item={id,kind,input,resolve,reject,signal,onAbort:null};
+      const item={id,kind,input,resolve,reject,signal,onAbort:null,onProgress};
       if(signal){item.onAbort=()=>this.abortItem(item);signal.addEventListener('abort',item.onAbort,{once:true})}
       this.queue.push(item);
       this.pump();
@@ -51,7 +52,10 @@ export class SolverWorkerClient{
     let worker;
     try{worker=this.ensureWorker()}catch(error){this.rejectItem(item,error);queueMicrotask(()=>this.pump());return}
     this.active=item;
-    try{worker.postMessage({id:item.id,kind:item.kind,input:item.input})}
+    try{
+      const {id,kind,input}=item;
+      worker.postMessage(item.onProgress?{id,kind,input,progress:true}:{id,kind,input});
+    }
     catch(error){this.active=null;this.rejectItem(item,error);queueMicrotask(()=>this.pump())}
   }
   handleMessage(worker,event){
@@ -59,9 +63,15 @@ export class SolverWorkerClient{
     const message=event?.data,item=this.active;
     if(!item)return;
     if(!message||message.id!==item.id){this.handleFatal(worker,namedError('WorkerProtocolError',`unexpected worker response id ${message?.id??'<missing>'}`));return}
-    this.active=null;
-    this.cleanup(item);
-    if(message.ok)item.resolve(message.value);else item.reject(responseError(message));
+    switch(message.type){
+      case'progress':
+        // A throwing callback must not stall the request state machine.
+        if(item.onProgress)try{item.onProgress({phase:message.phase,detail:message.detail})}catch{}
+        return;
+      case'result':this.active=null;this.cleanup(item);item.resolve(message.value);break;
+      case'error':this.active=null;this.cleanup(item);item.reject(deserializeWorkerError(message.error));break;
+      default:this.handleFatal(worker,namedError('WorkerProtocolError',`unexpected worker response type ${message.type??'<missing>'}`));return;
+    }
     this.pump();
   }
   handleFatal(worker,error){
@@ -101,5 +111,3 @@ export class SolverWorkerClient{
     for(const item of this.queue.splice(0))this.rejectItem(item,error);
   }
 }
-
-export const viteWorkerFactory=()=>new Worker(new URL('./pc.worker.mjs',import.meta.url),{type:'module'});

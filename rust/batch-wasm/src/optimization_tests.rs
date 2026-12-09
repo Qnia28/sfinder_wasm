@@ -1,16 +1,25 @@
-use super::*;
+use pc_core::{FastSet, Physics, Piece};
+
+use crate::common::{BatchOperation, BatchWorkspace};
+use crate::congruent::valid_orders_for_tiling;
+use crate::cover_dag::run_variant_engine;
+use crate::ffi::{
+    batch_congruent_run, batch_congruent_words_ptr, batch_engine_add_queue,
+    batch_engine_bulk_word_count, batch_engine_reset,
+};
+use crate::mode::Mode;
+use crate::queue_cache::{QueuePrefixCache, order_piece, queue_buildable};
 
 #[test]
 fn congruent_untileable_fill_clears_results_without_reporting_a_limit() {
     batch_engine_reset();
     assert_eq!(batch_engine_add_queue(Piece::O as u64, 1), 1);
     let square = 3 | (3 << 10);
-    assert_eq!(batch_congruent_run(0, square, 2, 0, 0, 1), 1);
-    assert_eq!(batch_congruent_operation_count(0), 1);
+    assert_eq!(batch_congruent_run(0, square, 2, 0, 0, 1, 0), 1);
+    batch_congruent_words_ptr();
+    assert_eq!(batch_engine_bulk_word_count(), 7);
 
-    assert_eq!(batch_congruent_run(0, 1, 2, 0, 0, 1), 0);
-    assert_eq!(batch_congruent_operation_count(0), 0);
-    assert_eq!(batch_congruent_order_count(0), 0);
+    assert_eq!(batch_congruent_run(0, 1, 2, 0, 0, 1, 0), 0);
     batch_congruent_words_ptr();
     assert_eq!(batch_engine_bulk_word_count(), 0);
 
@@ -19,8 +28,8 @@ fn congruent_untileable_fill_clears_results_without_reporting_a_limit() {
     assert_eq!(batch_engine_add_queue(oo | (oo << 3), 2), 1);
     assert_eq!(batch_engine_add_queue(Piece::I as u64, 2), 1);
     let rectangle = 15 | (15 << 10);
-    assert_eq!(batch_congruent_run(0, rectangle, 2, 0, 0, 2), 2);
-    assert_eq!(batch_congruent_run(0, rectangle, 2, 0, 0, 1), u32::MAX);
+    assert_eq!(batch_congruent_run(0, rectangle, 2, 0, 0, 2, 0), 2);
+    assert_eq!(batch_congruent_run(0, rectangle, 2, 0, 0, 1, 0), u32::MAX);
 }
 
 fn words(len: u8) -> Vec<u64> {
@@ -83,7 +92,13 @@ fn congruent_pruning_matches_complete_variant_enumeration() {
                 operations: operations.clone(),
                 ..Default::default()
             };
-            assert!(run_variant_engine(&mut ws, 0, 4, physics, 0));
+            assert!(run_variant_engine(
+                &mut ws,
+                0,
+                4,
+                physics,
+                Mode::from_code(0).unwrap()
+            ));
             for q in words(4) {
                 let mut expected = FastSet::default();
                 for v in &ws.variants {

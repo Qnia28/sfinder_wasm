@@ -1,5 +1,5 @@
 import{advanceCleared,mapOriginalMask,normalizeBase,mirrorMask}from'./batch-geometry.mjs';
-import { PIECE_CODE } from './piece-order.mjs';
+import { PIECE_CODE } from './pc-wasm-abi.mjs';
 const MIRROR_PIECE={J:'L',L:'J',S:'Z',Z:'S',I:'I',O:'O',T:'T'};
 const bits=n=>{let c=0;for(;n;n>>=1)c+=n&1;return c};
 const floorMask=lines=>lines?((1n<<BigInt(lines*10))-1n):0n;
@@ -45,7 +45,6 @@ export function buildVariants({base=0n,operations,height=4,reachability,mode='no
  }
  if(productive[root])collect(root);return out
 }
-export function buildOrders(args){return[...new Set(buildVariants(args).map(v=>v.order))]}
 
 export function normalizeCoverMode(mode='normal'){
  const m=String(mode).trim().toLowerCase().replaceAll('_','-');
@@ -69,27 +68,6 @@ export function variantSatisfiesMode(variant,mode='normal'){
  if(m==='b2b')return variant.trace.every(s=>s.clearLines===0||(s.piece==='I'&&s.clearLines===4)||(s.piece==='T'&&s.tSpinKind>0));
  const mm=m.match(/^([1-4])l(-or-pc)?$/);if(mm){const req=Number(mm[1]),allowsPc=!!mm[2];return variant.trace.every(s=>s.clearLines===0||s.clearLines>=req||(allowsPc&&s.pcAfter))}
  return false
-}
-
-// Scalar Queue/Hold fallback for a single concrete queue.
-export function canQueueBuildOrder(queue,order,useHold=true){
- const n=queue.length,q=new Int8Array(n);for(let i=0;i<n;i++){q[i]=PIECE_CODE[queue[i]]??-1;if(q[i]<0)return false}
- const size=(n+1)*8;let cur=new Uint8Array(size),next=new Uint8Array(size);cur[7]=1;
- for(const wantedChar of order){
-  const wanted=PIECE_CODE[wantedChar]??-1;if(wanted<0)return false;
-  next.fill(0);let nextCount=0;
-  for(let state=0;state<size;state++)if(cur[state]){
-   const idx=state>>3,hold=state&7;
-   const add=(ni,nh)=>{const id=(ni<<3)|nh;if(!next[id]){next[id]=1;nextCount++}};
-   if(idx<n&&q[idx]===wanted)add(idx+1,hold);
-   if(useHold){
-    if(hold===7){if(idx+1<n&&q[idx+1]===wanted)add(idx+2,q[idx])}
-    else if(hold===wanted){if(idx<n)add(idx+1,q[idx]);else if(idx===n)add(idx,7)}
-   }
-  }
-  if(!nextCount)return false;const tmp=cur;cur=next;next=tmp;
- }
- return true
 }
 
 const NO_CHILD=-1;

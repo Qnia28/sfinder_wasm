@@ -8,7 +8,7 @@ consumer application.
 ## Operations
 
 - `solveOnePc()` / Worker `solve-one`: queue length is exactly `piecesNeeded`.
-  Rust selects one exact preferred solution by maximum playable-order count,
+  Rust selects one exact preferred solution by maximum `playableOrderCount`,
   then lexicographic solution key.
 - `solveAllPc()` / Worker `solve-all`: queue length is exactly `piecesNeeded`.
   Every distinct solution is returned as Fumen pages.
@@ -20,9 +20,8 @@ The two all-solution operations use `enumeratePcGeometry()`: the same structural
 DAG is reconstructed into unique piece-coloured geometry without computing
 playable-order counts. Results retain the existing stable page order and save
 groups. This low-level geometry result contains `masks` and `key`; callers that
-need quality must use `enumeratePc()` or `bestPc()`. Older WASM builds fall back
-to full enumeration. `solve-one` and direct per-save best selection continue
-to compute their exact quality.
+need quality must use `enumeratePc()` or `bestPc()`. `solve-one` and direct
+per-save best selection compute their exact quality.
 
 PATH also uses geometry-only scalar enumeration. Its broad-pattern export
 `enumeratePcPath()` unions case coverage bitmaps for identical geometry without
@@ -36,8 +35,8 @@ recomputed exactly after eviction. Output coverage bitmaps remain proportional
 to the number of solutions and cases. Returned coverage counts and Fumen
 ordering keep their previous meaning.
 
-All three accept `targetLines` (or the compatible `clear` alias) from 2 through
-6 and the normal `useHold` option.
+All three accept `clear` from 2 through 6 and the normal `useHold` option.
+The result includes the selected `clear` height.
 
 Keep the bundled `wasm/legal_boards_4.lgb` asset available for 4-line requests.
 See [deployment](DEPLOYMENT.md) for asset placement and runtime requirements.

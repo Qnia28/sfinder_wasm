@@ -23,7 +23,7 @@ export class BoardExceedsClearHeightError extends Error {
   }
 }
 
-export function validateTargetLines(clear = 4) {
+export function validateClearHeight(clear = 4) {
   if (!Number.isInteger(clear) || clear < 2 || clear > 6) {
     throw new UnsupportedClearHeightError(clear);
   }
@@ -31,7 +31,7 @@ export function validateTargetLines(clear = 4) {
 }
 
 export function decodeAndValidate(sourceFumen, clear = 4) {
-  validateTargetLines(clear);
+  validateClearHeight(clear);
   const page = decoder.decode(sourceFumen)[0];
   if (!page) throw new Error("empty fumen");
   const field = page.field;
@@ -41,12 +41,12 @@ export function decodeAndValidate(sourceFumen, clear = 4) {
   return { page, board };
 }
 
-export function pcGeometry(sourceFumen, targetLines = 4) {
-  const { page, board } = decodeAndValidate(sourceFumen, targetLines);
+export function pcGeometry(sourceFumen, clear = 4) {
+  const { page, board } = decodeAndValidate(sourceFumen, clear);
   const occupiedCells = popcount(board);
-  const remainingCells = targetLines * 10 - occupiedCells;
+  const remainingCells = clear * 10 - occupiedCells;
   if (remainingCells <= 0 || remainingCells % 4 !== 0) {
-    throw new Error(`current board cannot complete a ${targetLines}-line PC`);
+    throw new Error(`current board cannot complete a ${clear}-line PC`);
   }
   return {
     page,

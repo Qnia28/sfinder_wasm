@@ -1,50 +1,57 @@
 import { visitCaseSolutions } from "./pc-enumeration-engine.mjs";
-import { expandPatternSaveInputs, queuesForFinder } from "./pattern.mjs";
+import { expandPatternSaveInputs, normalizeFinderPattern } from "./pattern.mjs";
 import { decodeAndValidate } from "./pc-input.mjs";
-import { createSaveOutcomeCache } from "./save-outcome-cache.mjs";
 import { popcount } from "./board.mjs";
-import { RUST_PIECE_ORDER, TETRIS_DISPLAY_ORDER } from "./piece-order.mjs";
+import { RUST_PIECE_ORDER, TETRIS_DISPLAY_ORDER } from "./pc-wasm-abi.mjs";
+import {
+  BASE_MASK_TO_NIBBLES,
+  DISPLAY_CHAR_INDEX,
+  bagMaskOf,
+  drawnMaskOfQueue,
+  packQueueCounts,
+  packUsageArray,
+  savedCodeSwar,
+  singleUnusedPieceIndexSwar,
+} from "./save-swar.mjs";
 import {
   compareExactSaveStrings,
   compileSaveOutcomeCodePredicate,
-  compileSaveOutcomeExpression,
   compileSaveOutcomeMaskExpression,
   parseSaveExpressionSpec,
   prepareSolutionPieceCounts,
-  saveCodeToString,
   saveMaskToString,
+  saveMultiplicityCodeToString,
   tetrisSortExact,
 } from "./saves.mjs";
 
-const DISPLAY_CHAR_INDEX = new Int8Array(128).fill(-1);
-for (let i = 0; i < TETRIS_DISPLAY_ORDER.length; i += 1) {
-  DISPLAY_CHAR_INDEX[TETRIS_DISPLAY_ORDER.charCodeAt(i)] = i;
-}
 const RUST_TO_DISPLAY_SHIFT = Int8Array.from(
   [...TETRIS_DISPLAY_ORDER],
   (piece) => 4 * RUST_PIECE_ORDER.indexOf(piece),
 );
-const BASE_MASK_TO_NIBBLES = new Uint32Array(128);
-for (let mask = 0; mask < 128; mask += 1) {
-  let nibbles = 0;
-  for (let i = 0; i < 7; i += 1) {
-    if (mask & (1 << i)) nibbles |= 1 << (i * 4);
-  }
-  BASE_MASK_TO_NIBBLES[mask] = nibbles;
-}
 
 function splitWantedSaveExpressions(value) {
   const source = String(value ?? "");
   const parts = [];
   let start = 0;
   let inRegex = false;
+  let inAlias = false;
   let escaped = false;
 
   for (let index = 0; index < source.length; index += 1) {
     const char = source[index];
+    if (inAlias) {
+      if (char === ",") {
+        const part = source.slice(start, index).trim();
+        if (part) parts.push(part);
+        start = index + 1;
+        inAlias = false;
+      }
+      continue;
+    }
     if (escaped) { escaped = false; continue; }
     if (char === "\\") { escaped = true; continue; }
     if (char === "/") { inRegex = !inRegex; continue; }
+    if (char === "#" && !inRegex) { inAlias = true; continue; }
     if (char === "," && !inRegex) {
       const part = source.slice(start, index).trim();
       if (part) parts.push(part);
@@ -76,12 +83,7 @@ function prepareFlatSaveInputs(expanded) {
       }
       continue;
     }
-    let bagMask = 0;
-    for (const piece of lastBag.pieces) {
-      const code = piece.charCodeAt(0);
-      const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-      if (oi >= 0) bagMask |= 1 << oi;
-    }
+    const bagMask = bagMaskOf(lastBag.pieces);
     const drawCount = lastBag.drawCount;
     for (let bi = 0; bi < branchQueues.length; bi += 1) {
       const queue = branchQueues[bi];
@@ -90,32 +92,11 @@ function prepareFlatSaveInputs(expanded) {
       const len = queue.length;
       if (commonLen < 0) commonLen = len;
       else if (commonLen !== len) allSameLen = false;
-      const start = drawCount === 0 ? 0 : (len > drawCount ? len - drawCount : 0);
-      let drawnMask = 0;
-      for (let k = start; k < len; k += 1) {
-        const code = queue.charCodeAt(k);
-        const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-        if (oi >= 0) drawnMask |= 1 << oi;
-      }
-      baseSavedMasks[i] = bagMask & ~drawnMask;
+      baseSavedMasks[i] = bagMask & ~drawnMaskOfQueue(queue, drawCount);
 
       if (!flatQueueCounts) {
-        let packed = 0;
-        let overflow = false;
-        for (let k = 0; k < len; k += 1) {
-          const code = queue.charCodeAt(k);
-          const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-          if (oi >= 0) {
-            const shift = oi << 2;
-            const next = ((packed >>> shift) & 15) + 1;
-            if (next > 7) {
-              overflow = true;
-              break;
-            }
-            packed += 1 << shift;
-          }
-        }
-        if (!overflow) {
+        const packed = packQueueCounts(queue);
+        if (packed >= 0) {
           packedQueueCounts[i] = packed;
         } else {
           flatQueueCounts = new Uint16Array(count * 7);
@@ -215,7 +196,9 @@ function savedCodeFallback(flatQueueCounts, baseSavedMask, caseIndex, usage) {
 }
 
 function savedCodePacked(qPacked, baseSavedMask, uPacked) {
-  if ((((qPacked | 0x08888888) - uPacked) & 0x08888888) !== 0x08888888) {
+  const code = savedCodeSwar(qPacked, baseSavedMask, uPacked);
+  if (code >= 0) return code;
+  if (code === -1) {
     for (let oi = 0; oi < 7; oi += 1) {
       const shift = oi << 2;
       if (((qPacked >>> shift) & 15) < ((uPacked >>> shift) & 15)) {
@@ -224,31 +207,12 @@ function savedCodePacked(qPacked, baseSavedMask, uPacked) {
     }
   }
   const totalNibbles = (qPacked - uPacked) + BASE_MASK_TO_NIBBLES[baseSavedMask];
-  if ((totalNibbles & 0x08888888) !== 0) {
-    let exact = "";
-    for (let oi = 0; oi < 7; oi += 1) {
-      const count = (totalNibbles >>> (oi << 2)) & 15;
-      if (count) exact += TETRIS_DISPLAY_ORDER[oi].repeat(count);
-    }
-    return exact;
-  }
-  return (totalNibbles & 7)
-    | (((totalNibbles >>> 4) & 7) << 3)
-    | (((totalNibbles >>> 8) & 7) << 6)
-    | (((totalNibbles >>> 12) & 7) << 9)
-    | (((totalNibbles >>> 16) & 7) << 12)
-    | (((totalNibbles >>> 20) & 7) << 15)
-    | (((totalNibbles >>> 24) & 7) << 18);
-}
-
-function packUsageArray(usage) {
-  let packed = 0;
+  let exact = "";
   for (let oi = 0; oi < 7; oi += 1) {
-    const v = usage[oi];
-    if (v > 7) return -1;
-    packed |= v << (oi << 2);
+    const count = (totalNibbles >>> (oi << 2)) & 15;
+    if (count) exact += TETRIS_DISPLAY_ORDER[oi].repeat(count);
   }
-  return packed;
+  return exact;
 }
 
 export function calculateSaves({
@@ -258,11 +222,9 @@ export function calculateSaves({
   clear = 4,
   solver,
   useHold = true,
-  outcomeCache = false,
-  singleSaveMask = true,
 }) {
   const { board } = decodeAndValidate(sourceFumen, clear);
-  const pathPattern = queuesForFinder(pattern);
+  const normalizedPattern = normalizeFinderPattern(pattern);
   const expanded = expandPatternSaveInputs(pattern);
   const {
     queues,
@@ -284,14 +246,10 @@ export function calculateSaves({
   const saveSpecs = allMode ? [] : requested.map(parseSaveExpressionSpec);
   // Placement count uses the ORIGINAL occupied cells, including complete rows,
   // matching save_outcomes_pattern_packed; search normalizes rows separately.
-  const required = singleSaveMask ? (clear * 10 - popcount(board)) / 4 : 0;
-  const masks = singleSaveMask && required > 0 && Number.isInteger(required)
+  const required = (clear * 10 - popcount(board)) / 4;
+  const masks = required > 0 && Number.isInteger(required)
     && (total === 0 || (allSameLen && commonLen === required + 1)) ? new Uint8Array(total) : null;
-  const useCodePredicates = !masks && !allMode && !outcomeCache;
-  const evaluators = masks || useCodePredicates
-    ? null
-    : saveSpecs.map((spec) => compileSaveOutcomeExpression(spec.expression));
-  const codePredicates = useCodePredicates
+  const codePredicates = !masks && !allMode
     ? saveSpecs.map((spec) => compileSaveOutcomeCodePredicate(spec.expression))
     : null;
   const maskFactories = masks ? saveSpecs.map((spec) => compileSaveOutcomeMaskExpression(spec.expression)) : null;
@@ -318,10 +276,9 @@ export function calculateSaves({
           for (; offset < end; offset += 1) {
             const ci = packed[offset];
             const q = packedQueueCounts[ci];
-            if ((((q | 0x08888888) - uPacked) & 0x08888888) !== 0x08888888) throwPackedUnusedError(q, uPacked);
-            const diff = (q - uPacked) >>> 0;
-            if (diff === 0 || (diff & (diff - 1)) !== 0 || (diff & 0x01111111) === 0) throwPackedUnusedError(q, uPacked);
-            masks[ci] |= 1 << ((31 - Math.clz32(diff)) >>> 2);
+            const oi = singleUnusedPieceIndexSwar(q, uPacked);
+            if (oi < 0) throwPackedUnusedError(q, uPacked);
+            masks[ci] |= 1 << oi;
           }
         } else {
           for (; offset < end; offset += 1) {
@@ -363,11 +320,9 @@ export function calculateSaves({
         if (masks) {
           if (canSwar) {
             const q = packedQueueCounts[caseIndex];
-            const uPacked = info.uPacked;
-            if ((((q | 0x08888888) - uPacked) & 0x08888888) !== 0x08888888) throwPackedUnusedError(q, uPacked);
-            const diff = (q - uPacked) >>> 0;
-            if (diff === 0 || (diff & (diff - 1)) !== 0 || (diff & 0x01111111) === 0) throwPackedUnusedError(q, uPacked);
-            masks[caseIndex] |= 1 << ((31 - Math.clz32(diff)) >>> 2);
+            const oi = singleUnusedPieceIndexSwar(q, info.uPacked);
+            if (oi < 0) throwPackedUnusedError(q, info.uPacked);
+            masks[caseIndex] |= 1 << oi;
           } else {
             masks[caseIndex] |= 1 << unusedBitFallback(flatQueueCounts, caseIndex, info.usage);
           }
@@ -380,12 +335,12 @@ export function calculateSaves({
     });
   }
 
-  const baseResult = { pathPattern, analysisPattern: pattern, total };
+  const baseResult = { normalizedPattern, pattern, total };
   const saveStrings = new Map();
   const cachedSaveString = (code) => {
     let save = saveStrings.get(code);
     if (save === undefined) {
-      save = saveCodeToString(code);
+      save = saveMultiplicityCodeToString(code);
       saveStrings.set(code, save);
     }
     return save;
@@ -502,24 +457,12 @@ export function calculateSaves({
         else stats[e].failedQueues.push(queues[i]);
       }
     }
-  } else if (codePredicates) {
+  } else {
     const predCount = codePredicates.length;
     for (let i = 0; i < total; i += 1) {
       const codes = outcomeLists ? outcomeLists[i] : [...outcomeCodes[i]];
       for (let e = 0; e < predCount; e += 1) {
         if (codePredicates[e](codes, cachedSaveString)) stats[e].success += 1;
-        else stats[e].failedQueues.push(queues[i]);
-      }
-    }
-  } else {
-    const cache = outcomeCache ? createSaveOutcomeCache(evaluators) : null;
-    for (let i = 0; i < total; i += 1) {
-      const allSaves = new Set();
-      const codes = outcomeLists ? outcomeLists[i] : outcomeCodes[i];
-      for (const code of codes) allSaves.add(cachedSaveString(code));
-      const matches = cache?.match(allSaves);
-      for (let e = 0; e < evaluators.length; e += 1) {
-        if (matches ? matches[e] : evaluators[e](allSaves).size > 0) stats[e].success += 1;
         else stats[e].failedQueues.push(queues[i]);
       }
     }

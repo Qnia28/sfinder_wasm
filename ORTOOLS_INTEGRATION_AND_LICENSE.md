@@ -1,12 +1,11 @@
 # ORTools integration and runtime setup
 
-Primary accepts Auto, Rust, HiGHS, ORTools (case-insensitive); lowercase primary
-is also accepted. Auto is default. After exact Rust kernelization, choose ORTools
-iff cases >= 200, candidate solutions >= 112, and incidence entries >= 2200.
-Otherwise choose Rust. A solved residual kernel bypasses all solvers.
-If a wide kernel selects ORTools but required runtime capabilities are unavailable,
-Auto falls back to HiGHS. HiGHS also remains explicitly selectable. The selector does
-not change quality hardness classification, Fast budgets, or the K objective.
+`sizeSolver` (value is case-insensitive) accepts `'auto'`, `'rust'`, `'highs'`, or `'cpsat'`. `'auto'` is the default. After exact Rust kernelization, `'auto'` selects OR-Tools
+iff `cases >= 200`, `candidate solutions >= 112`, and `incidence entries >= 2200`;
+otherwise it selects Rust. A solved residual kernel bypasses all solvers (`diagnostics.size.resolved === 'kernel'`).
+If a wide kernel selects OR-Tools but required runtime capabilities are unavailable,
+`'auto'` falls back to HiGHS. HiGHS also remains explicitly selectable. The selector does
+not change quality hardness classification, bounded search budgets, or the exact K objective.
 
 ## Solver and proof
 
@@ -22,13 +21,14 @@ A failed proof throws instead of returning an approximate minimalCount.
 
 Each solve owns a disposable Worker, lazily loads CP-SAT, terminates its
 Emscripten pthreads, and closes the Worker on success/error. Repeated/concurrent
-calls do not share a CP-SAT instance. The public SolverWorkerClient serializes
+calls do not share a CP-SAT instance. The public WorkerClient serializes
 requests; cancellation terminates its worker tree. Use this client for cancellation.
 
 ## Browser and Node setup
 
-Browsers need WebAssembly JSPI (promising/Suspending), SharedArrayBuffer and
-cross-origin isolation. Serve HTTPS or localhost with:
+For ORTools, browsers need WebAssembly SIMD128, WebAssembly JSPI
+(promising/Suspending), SharedArrayBuffer and cross-origin isolation.
+Serve HTTPS or localhost with:
 
     Cross-Origin-Opener-Policy: same-origin
     Cross-Origin-Embedder-Policy: require-corp
@@ -39,18 +39,22 @@ and browser cross-origin isolation. If any is unavailable (including deployments
 without COOP/COEP), use HiGHS for that kernel. No ORTools Worker or runtime is loaded
 on this fallback path. In Node, cross-origin isolation is not required.
 
-Explicit Primary=ORTools still reports an unsupported-environment error; explicit
-Rust/HiGHS choices are unchanged. This is a capability fallback, not a catch-all
+Node and browser Workers use different runtime JavaScript files but share
+`src/vendor/ortools/wasm/cp_sat_runtime.wasm`. Keep this file when packaging for Node.
+Both JavaScript loaders are patched to preallocate at most two Emscripten
+pthreads. CP-SAT still uses two search workers for size and one for quality.
+
+Explicit `sizeSolver: 'cpsat'` still reports an unsupported-environment error; explicit
+`'rust'`/`'highs'` choices are unchanged. This is a capability fallback, not a catch-all
 retry: missing assets, worker/load errors, failed solves and invalid proofs remain
-errors. Keep both HiGHS and ORTools assets in a deployment that supports Auto.
-Fallback results report primaryRequested='auto', primaryResolved='highs',
-cardinalityBackend='highs', and useHiGHSResolved=true. The K proof and secondary
+errors. Keep both HiGHS and OR-Tools assets in a deployment that supports `'auto'`.
+Fallback results report `diagnostics.size.requested === 'auto'` and `diagnostics.size.resolved === 'highs'`. The K proof and
 quality settings remain unchanged.
 
-Frontend integration: use Primary=Auto when the application must run with or
+Frontend integration: use `sizeSolver: 'auto'` when the application must run with or
 without COOP/COEP. Those headers improve backend availability; they are not a
-requirement for the HiGHS fallback. Do not disable Auto solely because isolation
-is unavailable. Surface explicit ORTools support errors when users force that mode.
+requirement for the HiGHS fallback. Do not disable `'auto'` solely because isolation
+is unavailable. Surface explicit OR-Tools support errors when users force that mode.
 
 For Node 24.13.0, use:
 
@@ -61,19 +65,19 @@ while explicitly supplying experimental V8 flags in Worker options is rejected.
 
 ## Assets and bundling
 
-Keep src/ortools-min-cover.mjs, src/ortools-primary-worker.mjs and
-src/vendor/ortools/ together. Browser and Node use separate glue files. Their
-8,038,746-byte WASM files contain the same CP-SAT runtime.
+Keep src/cpsat-size-solver.mjs, src/cpsat-size.worker.mjs and
+src/vendor/ortools/ together. Browser and Node use separate glue files that
+load the same `src/vendor/ortools/wasm/cp_sat_runtime.wasm` binary.
 
-Use the factory in `src/worker-client.mjs` for browser Worker integration.
+Use the factory in `src/pc-worker-client.mjs` for browser Worker integration.
 The sfinder adapter owns its Worker. Browser deployments use the browser glue;
 Node deployments use the separate Node glue.
 
 ## Quality
 
-K and coverage remain exact. The bounded `secondary: 'auto'` result can change when
-the primary solver supplies a different exact-K witness. Rust remains selectable.
-Use `secondary: 'quality'` for the complete fixed-K quality proof.
+K and coverage remain exact. The bounded `quality: 'bounded'` result can change when
+the size solver supplies a different exact-K witness. Rust remains selectable.
+Use `quality: 'optimal'` for the complete fixed-K quality proof.
 
 ## Licenses and redistribution
 

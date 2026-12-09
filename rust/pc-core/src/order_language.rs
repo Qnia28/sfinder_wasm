@@ -2,7 +2,7 @@
 //! suffix languages share one node. IDs 0/1 mean empty language/empty word.
 use crate::{
     FastMap,
-    dag::{ExistDag, FlatDag, TERMINAL_NODE},
+    dag::{ExistDag, FlatDag, TERMINAL_NODE, is_terminal_node},
 };
 
 pub struct OrderLanguage {
@@ -183,7 +183,7 @@ impl OrderLanguage {
     }
     pub(crate) fn path_counts_for_roots(dag: &FlatDag, roots: &[u32]) -> Vec<u64> {
         fn visit(dag: &FlatDag, node: u32, memo: &mut [u64]) -> u64 {
-            if node == TERMINAL_NODE {
+            if is_terminal_node(node) {
                 return 1;
             }
             if dag.productive[node as usize] != 2 {
