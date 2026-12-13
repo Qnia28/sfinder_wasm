@@ -1,4 +1,4 @@
-use pc_core::{CELLS, FastSet, Physics, Piece, board_mask};
+use pc_core::{CELLS, FULL_ROW, FastSet, Physics, Piece, board_mask, row};
 
 use crate::clear_map::{
     ClearInfo, advance_cleared_fast, clear_info_table, mapped_masks, normalize_base,
@@ -25,9 +25,24 @@ fn max_piece_counts(queues: &[(u64, u8)]) -> [u8; 7] {
     max_counts
 }
 
-fn geometric_placements(piece: Piece, height: u8, fill: u64) -> Vec<BatchOperation> {
-    let mut out = Vec::new();
-    let mut seen = FastSet::default();
+// Only clears strictly between occupied piece rows can change its original mask.
+// The order search proves which of these potential clears actually happened.
+fn interior_clearable_rows(occupied: u64, height: u8) -> u8 {
+    let mut rows = 0;
+    for y in 1..height - 1 {
+        if row(occupied, y) == FULL_ROW {
+            rows |= 1 << y;
+        }
+    }
+    rows
+}
+
+fn placements_on_rows(
+    piece: Piece,
+    height: u8,
+    original_row: impl Fn(i8) -> u8,
+    mut emit: impl FnMut(u64),
+) {
     for cells in &CELLS[piece as usize] {
         let max_x = cells.iter().map(|&(x, _)| x).max().unwrap_or(0);
         let max_y = cells.iter().map(|&(_, y)| y).max().unwrap_or(0);
@@ -35,13 +50,37 @@ fn geometric_placements(piece: Piece, height: u8, fill: u64) -> Vec<BatchOperati
             for x in 0..=9 - max_x {
                 let mut mask = 0u64;
                 for &(dx, dy) in cells {
-                    mask |= 1u64 << ((y + dy) as u32 * 10 + (x + dx) as u32);
+                    mask |= 1u64 << (original_row(y + dy) as u32 * 10 + (x + dx) as u32);
                 }
-                if mask & fill == mask && seen.insert(mask) {
-                    out.push(BatchOperation { piece, mask });
-                }
+                emit(mask);
             }
         }
+    }
+}
+
+fn geometric_placements(piece: Piece, height: u8, fill: u64, clearable: u8) -> Vec<BatchOperation> {
+    let mut out = Vec::new();
+    let mut seen = FastSet::default();
+    let mut emit = |mask| {
+        if mask & fill == mask && seen.insert(mask) {
+            out.push(BatchOperation { piece, mask });
+        }
+    };
+    placements_on_rows(piece, height, |y| y as u8, &mut emit);
+    for cleared in 1..=clearable {
+        if cleared & !clearable != 0 {
+            continue;
+        }
+        // Number the surviving rows from zero, omitting the padded floor.
+        let mut available = [0; 6];
+        let mut len = 0;
+        for y in 0..height {
+            if cleared & (1 << y) == 0 {
+                available[len] = y;
+                len += 1;
+            }
+        }
+        placements_on_rows(piece, len as u8, |y| available[y as usize], &mut emit);
     }
     out
 }
@@ -383,7 +422,29 @@ impl MultisetIndex {
     }
 }
 
-fn components_divisible_by_four(mut remaining: u64) -> bool {
+// Vertical neighbors can span any run of cleared rows. Connect them even
+// when those rows still contain untiled cells: tiling order is not lock order.
+fn row_bridges(clearable: u8, height: u8) -> impl Fn(u64) -> u64 {
+    let mut bridges = Vec::new();
+    for lo in 0..height {
+        for hi in lo + 2..height {
+            if clearable & (1 << (hi - 1)) == 0 {
+                break;
+            }
+            bridges.push((10 * lo, 10 * hi));
+        }
+    }
+    move |component| {
+        let mut neighbors = 0;
+        for &(lo, hi) in &bridges {
+            neighbors |= ((component >> lo) & FULL_ROW) << hi;
+            neighbors |= ((component >> hi) & FULL_ROW) << lo;
+        }
+        neighbors
+    }
+}
+
+fn components_divisible_by_four(mut remaining: u64, extra_neighbors: &impl Fn(u64) -> u64) -> bool {
     const LEFT: u64 = 0x004010040100401;
     const RIGHT: u64 = LEFT << 9;
     while remaining != 0 {
@@ -393,6 +454,7 @@ fn components_divisible_by_four(mut remaining: u64) -> bool {
                 | (remaining
                     & ((component << 10)
                         | (component >> 10)
+                        | extra_neighbors(component)
                         | ((component & !RIGHT) << 1)
                         | ((component & !LEFT) >> 1)));
             if next == component {
@@ -465,6 +527,7 @@ impl CongruentSearch {
         operations: &mut Vec<BatchOperation>,
         counts: &mut [u8; 7],
         packed_counts: u32,
+        extra_neighbors: &impl Fn(u64) -> u64,
     ) -> bool {
         crate::diagnostics::add(0, 1);
         if rem == 0 {
@@ -499,7 +562,7 @@ impl CongruentSearch {
             crate::diagnostics::add(3, 1);
             return false;
         }
-        if !components_divisible_by_four(rem) {
+        if !components_divisible_by_four(rem, extra_neighbors) {
             crate::diagnostics::add(2, 1);
             return false;
         }
@@ -554,6 +617,7 @@ impl CongruentSearch {
                     operations,
                     counts,
                     packed_counts + (1 << (piece * 4)),
+                    extra_neighbors,
                 );
                 operations.pop();
                 self.restore(checkpoint);
@@ -612,6 +676,7 @@ pub(crate) fn run_congruent(
     let tiling_engine = ws.research.tiling_engine;
     #[cfg(not(feature = "research"))]
     let tiling_engine = 0;
+    let clearable = interior_clearable_rows(base | fill, height);
     if tiling_engine == 1 || (tiling_engine == 0 && cells <= 16) {
         return run_congruent_scalar(
             ws,
@@ -622,6 +687,7 @@ pub(crate) fn run_congruent(
             use_hold,
             max_solutions,
             max_counts,
+            clearable,
         );
     }
     let roots: Vec<_> = pc_core::PcSolver::pattern_multiset_roots(
@@ -642,7 +708,7 @@ pub(crate) fn run_congruent(
         if max_counts[piece as usize] == 0 {
             continue;
         }
-        for op in geometric_placements(piece, height, fill) {
+        for op in geometric_placements(piece, height, fill, clearable) {
             let id = placements.len();
             placements.push(op);
             by_piece[piece as usize].push(id);
@@ -677,7 +743,12 @@ pub(crate) fn run_congruent(
         search.queue_cache.order_engine = ws.research.order_engine;
         search.queue_cache.order_budget = ws.research.order_budget.unwrap_or(200_000);
     }
-    search.recurse(fill, &mut Vec::new(), &mut [0u8; 7], 0);
+    if clearable == 0 {
+        search.recurse(fill, &mut Vec::new(), &mut [0u8; 7], 0, &|_| 0);
+    } else {
+        let bridges = row_bridges(clearable, height);
+        search.recurse(fill, &mut Vec::new(), &mut [0u8; 7], 0, &bridges);
+    }
     #[cfg(feature = "research")]
     {
         ws.research.order_fallback = search.queue_cache.order_fallback;
@@ -802,10 +873,11 @@ fn run_congruent_scalar(
     use_hold: bool,
     max_solutions: usize,
     max_counts: [u8; 7],
+    clearable: u8,
 ) -> bool {
     let mut by_cell: [Vec<BatchOperation>; 60] = std::array::from_fn(|_| Vec::new());
     for piece in Piece::ALL {
-        for op in geometric_placements(piece, height, fill) {
+        for op in geometric_placements(piece, height, fill, clearable) {
             for (idx, bucket) in by_cell.iter_mut().enumerate().take(height as usize * 10) {
                 if op.mask & (1u64 << idx) != 0 {
                     bucket.push(op);
@@ -848,4 +920,27 @@ fn run_congruent_scalar(
     }
     ws.congruent = search.out;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_require_every_row_in_each_gap_to_be_clearable() {
+        for (piece, fill, gaps) in [
+            (Piece::L, 1 | (7 << 30), 0b000110),
+            (Piece::I, 1 | (1 << 20) | (1 << 30) | (1 << 50), 0b010010),
+        ] {
+            for rows in 0..64 {
+                let fits = rows & gaps == gaps;
+                let candidates = geometric_placements(piece, 6, fill, rows);
+                assert_eq!(candidates.len(), usize::from(fits));
+                assert_eq!(
+                    components_divisible_by_four(fill, &row_bridges(rows, 6)),
+                    fits
+                );
+            }
+        }
+    }
 }

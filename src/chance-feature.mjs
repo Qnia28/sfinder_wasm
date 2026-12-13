@@ -1,7 +1,7 @@
 import { popcount } from "./board.mjs";
 import { solveQueuesExistence } from "./pc-enumeration-engine.mjs";
 import { MAX_PATTERN_CASES, PatternExpansionError, parsePattern, expandPattern } from "./pattern.mjs";
-import { decodeAndValidate } from "./pc-input.mjs";
+import { decodeAndValidate, withBoardPatternLimitHint } from "./pc-input.mjs";
 import {
   bigIntPercent,
   bigIntToNumeric,
@@ -15,6 +15,11 @@ export function calculateChance(input) {
   if (outputMode !== 'queues') throw new RangeError(`unsupported chance outputMode '${outputMode}'`);
   const { sourceFumen, pattern, clear = 4, solver, useHold = true } = input;
   const { board } = decodeAndValidate(sourceFumen, clear);
+  return withBoardPatternLimitHint(pattern, { board, clear, useHold, allowCountMode: true }, () =>
+    calculateChanceQueues({ board, pattern, clear, solver, useHold }));
+}
+
+function calculateChanceQueues({ board, pattern, clear, solver, useHold }) {
   const empty = clear * 10 - popcount(board);
   const take = Math.max(0, Math.floor(empty / 4)) + (useHold ? 1 : 0);
   // No suffix can be skipped here; retain the cheaper concrete expansion.

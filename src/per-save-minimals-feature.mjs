@@ -1,9 +1,8 @@
-import { decoder } from "tetris-fumen";
 import { boardFromFumenPage, popcount } from "./board.mjs";
 import { combineWithIntro, solutionPage } from "./fumen.mjs";
 import { extractCoverOptions } from "./cover-policy.mjs";
 import { expandPatternCasesInternal } from "./pattern.mjs";
-import { decodeAndValidate, validateClearHeight } from "./pc-input.mjs";
+import { decodeAndValidate, decodeSourceFumen, validateClearHeight } from "./pc-input.mjs";
 import { calculatePerSaveMinimalsFromBoardAsync } from "./per-save-minimals-core.mjs";
 
 export class PerSaveMinimalsInputError extends Error {
@@ -111,7 +110,7 @@ function firstPiecePhase(emit) {
 }
 
 export function perSaveInputGeometry({ sourceFumen, clear }, context) {
-  const page = context?.page ?? decoder.decode(sourceFumen)[0];
+  const page = context?.page ?? decodeSourceFumen(sourceFumen)[0];
   if (!page) throw new PerSaveMinimalsInputError('empty fumen');
   const board = context?.board ?? boardFromFumenPage(page, clear);
   const occupiedCells = popcount(board);

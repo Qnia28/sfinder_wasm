@@ -9,7 +9,7 @@ export async function runQualityWorkerTask({ engine, module, payload, limitMs },
     trace?.('worker-payload-ready');
     const { keys, offsets, ids, qualities, count } = payload;
     if (engine === 'cpsat') {
-      const { assertCpsatSupported } = await import('./cpsat-size-solver.mjs'); assertCpsatSupported();
+      const { assertCpsatSupported } = await import('./cpsat-size-solver.mjs'); assertCpsatSupported('qualitySolver');
       const started = performance.now(), nodeApi = './vendor/ortools/node/cp-sat.js';
       api = isNodeRuntime ? await import(/* @vite-ignore */ nodeApi) : await import('./vendor/ortools/browser/cp-sat.js');
       const { solveCpsatQualityModel } = await import('./cpsat-quality-model.mjs');

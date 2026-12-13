@@ -220,7 +220,7 @@ async function solveExplicitQuality(coverage, options, { mode, cpLimitMs, emit }
     return { result: validateCoverWitnessCsr(payload, result) };
   }
 
-  assertCpsatSupported();
+  assertCpsatSupported('qualitySolver');
   const payload = prepareQualitySolverInput(coverage, qualityFor, size.count, sizeKeys);
   emit('cp-start', { limitMs: cpLimitMs, explicit: true });
   const { anyTie = true } = options;

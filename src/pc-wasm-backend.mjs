@@ -14,13 +14,18 @@ const loadWasmExports = retryableLoader(async () => {
   return instance.exports;
 });
 
+const loadLegalPackBytes = retryableLoader(() =>
+  bytesFor(new URL("../wasm/legal_boards_4.lgb", import.meta.url)));
+
 export const loadWasmAssets = retryableLoader(async () => {
-  const [exports, legal] = await Promise.all([
-    loadWasmExports(),
-    bytesFor(new URL("../wasm/legal_boards_4.lgb", import.meta.url)),
-  ]);
+  const [exports, legal] = await Promise.all([loadWasmExports(), loadLegalPackBytes()]);
   return { exports, legal };
 });
+
+export function resetPcWasmInstance() {
+  loadWasmExports.reset();
+  loadWasmAssets.reset();
+}
 
 // Reuse only the small stage-8/9/10 portion of an existing legal asset in tall
 // solvers. The returned pack follows the original LGB format and validation.
@@ -62,7 +67,7 @@ export class WasmPcSolver {
       try {
         this.loadLegal(height > 4 ? tailLegalPack(legalBytes) : legalBytes);
       } catch (error) {
-        this.close();
+        if (!(error instanceof WebAssembly.RuntimeError)) this.close();
         throw error;
       }
     }
@@ -145,7 +150,7 @@ export async function createWasmSolver(height = 4, { legal = true, legalDonor = 
     try {
       solver.shareLegalFrom(legalDonor);
     } catch (error) {
-      solver.close();
+      if (!(error instanceof WebAssembly.RuntimeError)) solver.close();
       throw error;
     }
     return solver;

@@ -28,7 +28,7 @@ Static, unrelated Fumen pages continue to be analyzed as separate targets.
 
 For queues longer than the packed WASM limit (21 pieces), Cover stages only the prefix needed by the largest accelerated target, plus one piece when Hold is enabled. The result maps back to the original cases, including duplicates.
 
-The generic JavaScript structural DAG fallback (`batch-orders.mjs`) handles targets above the WASM operation limit (`> 15` operations up to 30). It keeps exact lock/T-spin tests in WASM, shares future placement checks via a DAG keyed by `(board, clearedRows, remainingOperationMask)`, reconstructs public traces from DAG edges, and uses a JavaScript prefix trie on the original queues for coverage.
+Even the tallest supported target has only 60 cells, so every 2–6-line target fits within 15 operations and uses `batch_wasm.wasm`. The internal JavaScript order search does not add support for larger targets.
 
 The exact reverse-reachability graph uses compact integer state IDs, a fixed
 visited bitset, a fixed stack, and precomputed SRS-origin cells/bounds rather
@@ -69,7 +69,7 @@ tetris-end
 ```
 
 Cover also supports hold, boolean `mirror` (default `false`), multi-page Fumen targets (both
-independent pages and continuous operation histories), and semicolon-union queue
+independent pages and continuous operation histories), and semicolon-separated queue
 patterns.
 
 Different semicolon branches remain distinct analysis cases even when they
@@ -90,7 +90,9 @@ supported.
 ## Fumen handling
 
 For cover, an isolated page operation is overlaid onto that page's field before
-target operations are decomposed. When consecutive pages form a valid locked
+target operations are decomposed. As in `ezcover`, all colored cells on that
+page are targets. Mark an existing stack in gray (`X`) or provide a continuous
+history. When consecutive pages form a valid locked
 operation -> line-clear -> next-field chain, they are decoded as one operation
 history instead, preserving the pre-clear coordinates needed for T-spin and
 order-sensitive cover analysis.

@@ -118,6 +118,7 @@ pub(crate) struct ExistDag {
 }
 
 pub(crate) const EXIST_STATIC_NODE_COUNT: u32 = 77;
+pub(crate) const EXIST_STATIC_EDGE_COUNT: usize = 98;
 const SYM_PAIR_ROW: [u32; 6] = [0, 6, 11, 15, 18, 20];
 
 #[inline]
@@ -143,7 +144,7 @@ impl ExistDag {
     //   56..77: unordered pair {a, b} (a < b) allowing both (a, b) and (b, a)
     pub(crate) fn init_static_nodes() -> (Vec<FlatDagNode>, Vec<ExistEdge>) {
         let mut nodes = Vec::with_capacity(EXIST_STATIC_NODE_COUNT as usize + 256);
-        let mut edges = Vec::with_capacity(98 + 512);
+        let mut edges = Vec::with_capacity(EXIST_STATIC_EDGE_COUNT + 512);
         for p in Piece::ALL {
             let start = edges.len() as u32;
             edges.push(ExistEdge {
@@ -186,6 +187,7 @@ impl ExistDag {
             }
         }
         debug_assert_eq!(nodes.len(), EXIST_STATIC_NODE_COUNT as usize);
+        debug_assert_eq!(edges.len(), EXIST_STATIC_EDGE_COUNT);
         (nodes, edges)
     }
 

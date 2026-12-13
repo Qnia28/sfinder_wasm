@@ -48,6 +48,11 @@ Optimal quality requests can run until a complete proof is found. Use the Worker
 client's `AbortSignal` or `cancel()` to stop a request, and `dispose()` when the
 client is no longer needed.
 
+The PC Worker reuses WASM linear memory. A large search can grow it, and
+finishing the request does not shrink it. To release that memory, terminate
+the Worker with `dispose()`, or use `cancel()` to start a fresh Worker while
+keeping the client. Both reject active and queued requests.
+
 Deploy the runtime and its assets together. Preserve `LICENSE`, `NOTICE`,
 `THIRD_PARTY_NOTICES.md`, and `third_party/` when redistributing; the supplied
 third-party source accompanies the bundled components' licensing requirements.

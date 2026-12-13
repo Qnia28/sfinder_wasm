@@ -1,8 +1,9 @@
 import { calculateTargetCoverCount } from './batch-cover-feature.mjs';
-import { createPatternPrefixSource } from './pattern-prefix-source.mjs';
+import { createPatternPrefixSource, validateMaxBatchPrefixes } from './pattern-prefix-source.mjs';
+import { normalizeCoverMode } from './batch-orders.mjs';
 import { MAX_PATTERN_CASES, PatternExpansionError } from './pattern.mjs';
 import { CongruentLimitError, validateCongruentLimit } from './batch-wasm-backend.mjs';
-import { decoder, encoder } from "tetris-fumen";
+import { encoder } from "tetris-fumen";
 import { coverTargets } from "./batch-cover.mjs";
 import {
   batchReachability, validateMirror, solutionFromOps, createCongruentQueuePrefixes,
@@ -11,7 +12,7 @@ import {
 import { fieldMasks } from "./batch-geometry.mjs";
 import { solutionPage } from "./fumen.mjs";
 import { expandPattern, expandPatternCasesInternal, normalizeFinderPattern } from "./pattern.mjs";
-import { validateClearHeight } from "./pc-input.mjs";
+import { decodeSourceFumen, validateClearHeight } from "./pc-input.mjs";
 
 export async function calculateCongruent({
   sourceFumen,
@@ -24,8 +25,7 @@ export async function calculateCongruent({
 }, context, ready, encode) {
   validateCongruentLimit(maxSolutions);
   validateClearHeight(clear);
-  const pages = decoder.decode(sourceFumen);
-  if (!pages.length) throw new Error("input Fumen has no pages");
+  const pages = context?.pages ?? decodeSourceFumen(sourceFumen);
   const finderPattern = normalizeFinderPattern(pattern);
   const queues = context?.queues ?? expandPattern(finderPattern);
   const reachability = await batchReachability(clear, "tetrio");
@@ -96,9 +96,11 @@ export async function calculateCongruentCover({
   validateMirror(mirror);
   if (!['variants','coverage','count'].includes(outputMode)) throw new RangeError(`unsupported congruent-cover outputMode '${outputMode}'`);
   validateClearHeight(clear);
-  let queues;
+  mode = normalizeCoverMode(mode);
+  if (outputMode === 'count') validateMaxBatchPrefixes(maxBatchPrefixes);
+  let pages, queues;
   if (outputMode === 'count') {
-    const pages=decoder.decode(sourceFumen);
+    pages = decodeSourceFumen(sourceFumen);
     let take=0;
     for(const page of pages){
       const masks=fieldMasks(page,clear);let bits=masks.fill|(blueGarbage?masks.base:0n),cells=0;
@@ -113,7 +115,7 @@ export async function calculateCongruentCover({
     queues=[...unique];
   }
   const congruent = await calculateCongruent({sourceFumen,pattern,clear,blueGarbage,useHold,maxSolutions},
-    {queues,encode:outputMode==='variants'}, ready);
+    {pages,queues,encode:outputMode==='variants'}, ready);
   // Setup uses TETRIO; the subsequent cover must derive its own Jstris orders.
   const targets=congruent.solutions.map(({base,operations,comment,key})=>({base,operations,comment,key}));
   if(outputMode==='count'){

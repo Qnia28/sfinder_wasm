@@ -20,7 +20,8 @@ T&&I         logical AND (under the command's evaluation level)
 ```
 
 - Whitespace outside `/.../` is ignored (`T I` equals `TI`); whitespace inside regex literals and `#alias` labels is preserved.
-- Each `!` or `^` applies only to the immediately following atom or group (`!O&&T` equals `(!O)&&T`). Repeated identical prefixes cancel in pairs.
+- Piece names must be uppercase (`T`, not `t`).
+- Each `!` or `^` applies only to the immediately following atom or group (`!O&&T` equals `(!O)&&T`). Repeated identical prefixes cancel in pairs. In `ezsaves` and `ezminimals`, these prefixes toggle a flag that carries over to later terms at the same nesting level. Parenthesize the prefixed term, as in `(!O)&&T`, for consistent results.
 - Adjacent atoms or groups require `&&` or `||` (`T(I)` is a syntax error). Empty groups, missing operands, and unmatched parentheses raise `SyntaxError`. Invalid regex patterns fail on first evaluation.
 
 ## `saves`: queue-level semantics
@@ -35,7 +36,7 @@ I&&J    true    (both I and J are saveable, possibly via different outcomes)
 !I      false   (I is still possible)
 ```
 
-Mixed `&&` and `||` without parentheses evaluate **left to right** at queue level (`T||I&&O` equals `(T||I)&&O`), reproducing `ezsaves percent` compatibility.
+Mixed `&&` and `||` without parentheses evaluate **left to right** at queue level (`T||I&&O` equals `(T||I)&&O`), as in `ezsaves percent`.
 
 ### `ALL` / omitted expression
 
@@ -59,9 +60,9 @@ The `success` result field for `minimals` counts cases with a qualifying solutio
 
 - `^X` and `!X` are equivalent; `XY` and `X&&Y` are equivalent.
 - Multiplicity is still exact (`T != TT != TTT`, and `/TT/` matches double-T).
-- Precedence is unary prefixes first, then **`&&` before `||`** (`T||I&&O` equals `T||(I&&O)`).
+- Precedence is unary prefixes first, then **`&&` before `||`** (`T||I&&O` equals `T||(I&&O)`). `ezminimals` instead evaluates left to right. Use `(T||I)&&O` here to reproduce its result.
 - Omitted `wantedSave`, `""`, and `"ALL"` disable save filtering (fixed queues without a final bag are allowed; filtered `minimals` requires a final bag on every branch).
 
 ## Per-save commands
 
-`per-save-minimals` and `per-save-all` group directly by the one unused piece and do not parse save expressions.
+`per-save-minimals` and `per-save-all` group directly by the one unused queue piece and do not parse save expressions. They exclude undrawn pieces in the final bag, so per-piece success counts can differ from `saves` or filtered `minimals`.

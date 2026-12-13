@@ -127,13 +127,17 @@ allocations survive release. Batch WASM has no ABI change.
 }
 ```
 
-- `sourceFumen`: input Fumen code.
+- `sourceFumen`: PC commands read the first page, including its active piece if locked (`lock` is not `false`).
 - `pattern`: SFinder queue pattern, except exact single-queue commands. Direct pattern expansion has a default 1,000,000-concrete-case safety cap; low-level callers may pass an explicit `maxCases` to the pattern API.
 - `clear`: integer target height from 2 through 6.
 - `useHold`: whether Hold is available.
 
 `solve-one`, `solve-all`, `per-save-all` and `per-save-minimals` also return the
 selected height as `clear`.
+
+PC commands use **Jstris 180** rotations and kicks, matching `sfinder-man`.
+Standalone SFinder defaults to SRS with 90° turns only. Large patterns can
+also reach a [search graph limit](#input-errors) independently of the expansion cap.
 
 PC commands reject Fumens with occupied cells above the target height. In the
 low-level PC solver's raw bitboard representation, only the lowest `10 * height`
@@ -158,7 +162,9 @@ deterministic tie-break. Each page comment is:
 
 where the denominator is the total number of concrete pattern cases. Duplicate
 semicolon branches remain distinct cases and therefore contribute separately to
-both the numerator and denominator.
+both the numerator and denominator. This also applies to `chance`: counts add
+across `;` branches. SFinder `percent` truncates queues to the required length
+and removes duplicates, so both the denominator and percentage can differ.
 
 Result:
 
@@ -190,7 +196,7 @@ Result:
 }
 ```
 
-With `outputMode: 'count'`, `chance` omits `failedQueues` and adds exact decimal strings `totalExact`, `successExact` and `failedExact`. Use those strings for counts beyond JavaScript’s safe-integer range.
+With `outputMode: 'count'`, `chance` omits `failedQueues`. Each of `total`, `success` and `failed` is a number up to `2^53 - 1` and a decimal string above it. For consistent string types, use `totalExact`, `successExact` and `failedExact`. `maxBatchPrefixes` limits the number of distinct queue prefixes processed per batch (default `65536`, integer `1..1000000`; invalid values throw `RangeError`).
 
 ## saves
 
@@ -244,11 +250,11 @@ See [Save expressions](SAVE_EXPRESSIONS.md).
 | Input | Values and behavior |
 |---|---|
 | `sizeSolver` | `'auto'` (default), `'rust'`, `'highs'`, `'cpsat'`. Automatic selection uses Rust for compact kernels and OR-Tools CP-SAT when residual cases ≥ 200, candidates ≥ 112 and entries ≥ 2200. If CP-SAT capabilities are missing, auto uses HiGHS for a wide kernel; explicit CP-SAT reports an error. See [runtime requirements](../ORTOOLS_INTEGRATION_AND_LICENSE.md). |
-| `quality` | `'bounded'` (default): attempt proof within state budgets, then refine if needed. `'optimal'`: prove optimal placement quality. `'refine'`: use local 2↔2 improvement without running the bounded proof stages. |
-| `qualitySolver` | `'auto'` (default) can hand off from Rust to CP-SAT; `'rust'` uses a Rust probe and threshold proof; `'integrated'` and `'threshold'` select those Rust proof engines directly; `'cpsat'` selects CP-SAT directly. A non-auto value requires `quality: 'optimal'` (`RangeError`). |
+| `quality` | `'bounded'` (default): attempt a quality proof within state budgets, then refine if needed. Hard kernels skip the quality proof and go straight to 2↔2 improvement (`refined-hard-kernel`). `'optimal'`: prove optimal placement quality. `'refine'`: use local 2↔2 improvement without running the bounded proof stages. |
+| `qualitySolver` | `'auto'` (default) can hand off from Rust to CP-SAT; `'rust'` uses a Rust probe and threshold proof; `'integrated'` and `'threshold'` select those Rust proof engines directly; `'cpsat'` selects CP-SAT directly. Explicit choices require `quality: 'optimal'` (`RangeError`) and are intended for diagnostics and comparisons. Without automatic handoff they can be hundreds of times slower than `'auto'`. |
 | `telemetry` | `false` (default), `'timing'` or `'trace'`. Trace adds detailed bounded-search matrix and witness data. `true` is invalid. |
 
-The same quality default applies to `solveMinimumCoverAsync`, `solveStagedCoverAsync` and `calculatePerSaveMinimalsFromBoardAsync`. Optimal proofs have no built-in deadline; pass `signal` to the worker client for cancellation.
+The same quality default applies to `solveMinimumCoverAsync`, `solveStagedCoverAsync` and `calculatePerSaveMinimalsFromBoardAsync`. Even before quality optimization, proving K for `minimals` or `per-save-minimals` can take several minutes or more on 5–6-line boards with many solutions. Optimal proofs have no built-in deadline. Pass an `AbortSignal` as `signal` to the worker client for cancellation.
 
 After the initial probe, an automatic optimal proof with CP-SAT available uses the first matching handoff tier. Here `u` and `d` are unforced candidates and unforced slots in the original matrix. A hard kernel meets the wide-kernel thresholds above or has at least 650 residual cases, 105 candidates and 6000 entries.
 
@@ -262,6 +268,8 @@ After the initial probe, an automatic optimal proof with CP-SAT available uses t
 Round quotients down; zero entries select the upper limit. A completed Rust proof needs no handoff.
 
 The worker returns `pattern` (input), `normalizedPattern` (finder syntax), `total`, `success` (cases covered after filtering), `minimalCount`, `coverageCounts`, `fumen`, `qualityProven` and `diagnostics`. `qualityProven` describes the quality proof only; a false value never makes K approximate. Lower-level JS calculations also expose the `qualityVector`.
+
+If no case has a qualifying solution, `minimals` throws `Error('no minimal')`.
 
 ### Expert tuning: `qualityTuning`
 
@@ -494,6 +502,8 @@ Result:
 `pcRate` is a fraction of all cases; `saveRate` is a fraction of PC successes
 and is null if there are none. A save is `guaranteed` only if at least one case
 succeeds and every successful case can save that piece.
+When no PC succeeds, `fumen` still contains the introduction page alone;
+it is not `null`.
 
 ## solve-one
 
@@ -519,6 +529,15 @@ solution grouped by saved piece with `pageCounts`.
 
 Batch operations require integer `clear` values from 2 through 6; fractional, string, NaN, and out-of-range heights are rejected before dispatch.
 
+Batch results use `BigInt` bitmasks for `base`, `operations[].mask`, each entry
+in `masks`, and `trace[].mask` where present. Bit `y * 10 + x` represents cell
+`(x, y)` from the bottom left. Worker `postMessage` preserves these values.
+For JSON, convert them explicitly, for example:
+
+```js
+JSON.stringify(result, (_, value) => typeof value === 'bigint' ? value.toString() : value)
+```
+
 ### cover
 
 ```js
@@ -539,6 +558,8 @@ Returns `pattern`, `normalizedPattern`, `covered`, `total`, `failed`, `percent` 
 Jstris-180 locked reachability. `tsm` accepts a line-clearing Mini or Regular
 T-spin; `tss`/`tsd`/`tst` require a Regular T-spin clearing at least 1/2/3 lines.
 
+On one page, all colored cells are target pieces, as in `ezcover`. Use gray
+(`X`) for the existing stack or provide a continuous placement history.
 Multi-page Fumens have two behaviors. Unrelated pages are separate cover targets.
 A continuous locked-operation history (including solution-finder `spin --split
 yes` output) is detected and unfolded into one target so line-clear history is
@@ -557,7 +578,10 @@ gray cells, not the last field of a continuous history. Empty cells must be
 divisible by four, and the percent queue must contain enough pieces to fill
 them. A short **cover** queue can instead give 0% coverage. Both output modes
 rank by Solve and return the colored drawings. `mirror: true` includes the
-mirrored targets and reports the union of the covered queues.
+mirrored targets. When several decompositions or a symmetric mirror produce
+the same drawing, its `covered` and `coverPercent` come from the last matching
+target, as in `ezcoverpercent`. Overall `covered` and `totalCoverPercent` use
+the union across all targets.
 `coverPattern` and `percentPattern` echo the selected inputs; `normalizedCoverPattern` is the finder form. `solutions` contains `solutionCount` ranked drawings.
 Repeated input queues keep their WASM pattern weights in both output modes.
 
@@ -574,6 +598,8 @@ Repeated input queues keep their WASM pattern weights in both output modes.
 ```
 
 Returns `pattern`, `normalizedPattern`, `solutionCount`, `solutions` and `fumen`. Throws if no congruent solution exists.
+Each page is searched independently. Results are concatenated, so the same
+solution on two pages contributes twice to `solutionCount`.
 
 ### congruent-cover
 
@@ -594,11 +620,21 @@ silently coercing it. Examples include:
 - save analysis branches without final-bag metadata;
 - per-save geometry whose remaining cells are not a positive multiple of four.
 
+`chance`, `saves`, `path`, `minimals` and `per-save-minimals` can build a
+directed acyclic graph (DAG) of shared search states. Each graph may contain
+up to 36,000,000 nodes and 120,000,000 edges. Exceeding either limit stops
+the request with `PatternSearchLimitError` (`code: 'PATTERN_DAG_LIMIT'`,
+`details: { maxNodes, maxEdges }`). Shorten the pattern or fill more cells
+on the board. Count mode can still reach this limit. The PC Worker discards
+its shared WASM instance after a `WebAssembly.RuntimeError` and creates a
+fresh one for the next request.
 
 ## Batch output modes and limits
 
 - **`cover` and `congruent-cover` `outputMode`:** `'variants'` (default), `'coverage'` (omits detailed Fumen/solutions/orders/variants while keeping `failedQueues`), or `'count'` (omits queue lists and returns exact weighted decimal strings `totalExact`, `coveredExact`, `failedExact`).
 - **`cover-percent` `outputMode`:** `'queues'` (default) or `'count'` (adds exact decimal count strings while retaining Fumen). Both modes support valid queues longer than 21 pieces by evaluating the needed per-board prefix with preserved weights.
+- **Count types:** `total`, `covered`, `failed`, `targets[].coverage` and the per-drawing counts `covered`, `solve`, `solveTotal` each switch from number to decimal string above `2^53 - 1`. Use the corresponding `*Exact` fields (such as `coverageExact`) for strings at every size.
+- **`maxBatchPrefixes` in `'count'` mode:** `cover`, `cover-percent` and `congruent-cover` process at most this many distinct queue prefixes per batch (default `65536`, integer `1..1000000`; otherwise `RangeError`).
 - **`congruent` / `congruent-cover` `maxSolutions` (default `20000`):** caps the total number of emitted solution rows across all pages in the request (each page deduplicates its own queue-validated solutions; identical rows emitted from separate pages still count toward the global limit). Reaching `maxSolutions` exactly succeeds (even if trailing pages have 0 solutions); any solution beyond `maxSolutions` throws `CongruentLimitError` without partial output.
 
 ## Rejected 3.3.1 names
@@ -617,3 +653,8 @@ The PC dispatcher rejects a listed option with a defined value, even on a reques
 | `singleSaveMask`, `outcomeCache`, `primaryProof`, `secondaryCpDelayMs`, `candidateLimit` | Remove the option. Compact masks are automatic; single-queue search is exact. |
 
 PC also rejects `legacy-minimals` (use `minimals`), `fourth` and `fifth`. Batch rejects `coverpercent` and `congruentcover` with `RangeError`; use `cover-percent` and `congruent-cover`. Batch cover operations reject non-boolean `mirror` with `RangeError`, including `'yes'` and `'no'`; use `true` or `false` (default).
+
+To replace `fourth`, use `path` for all placements or `per-save-minimals` for
+minimum sets by unused piece when the queue length is `piecesNeeded + 1`.
+For cumulative save rates, use `saves` with successive OR expressions and
+a pattern such as `J,T,O,[^TO]p4` (J held, T and O next).

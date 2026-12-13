@@ -1,6 +1,6 @@
 import {
   requirePositiveQuality, DEFAULT_SOLUTION_WORD_STRIDE, U32_MAX, packQueuesIntoU32, queueBits,
-  solutionKey, wasmU32,
+  PatternSearchLimitError, U32_LIMIT_EXCEEDED, solutionKey, wasmU32,
 } from "./pc-wasm-abi.mjs";
 
 export const enumerationMethods = {
@@ -11,6 +11,7 @@ saveOutcomesPattern(board, queues, useHold = true) {
         const length = wasmU32(this.e.solver_save_outcomes_pattern(
           this.ptr, board, queuePointer, lengthPointer, queues.length, useHold ? 1 : 0,
         ));
+        if (length === U32_LIMIT_EXCEEDED) throw new PatternSearchLimitError(this.patternDagLimits);
         if (length === U32_MAX) throw new Error("WASM saveOutcomesPattern failed");
         const pointer = wasmU32(this.e.solver_save_outcomes_ptr(this.ptr));
         return new Uint32Array(this.e.memory.buffer, pointer, length).slice();
@@ -124,7 +125,7 @@ canPcPatternMany(board, queues, useHold = true) {
     return this._withPackedQueues(queues, (queuePointer, lengthPointer) => {
       const outputPointer = wasmU32(this.e.wasm_alloc(queues.length));
       try {
-        if (!this.e.solver_can_pc_pattern_many(
+        const status = this.e.solver_can_pc_pattern_many(
           this.ptr,
           board,
           queuePointer,
@@ -132,7 +133,9 @@ canPcPatternMany(board, queues, useHold = true) {
           queues.length,
           useHold ? 1 : 0,
           outputPointer,
-        )) throw new Error("WASM canPcPatternMany failed");
+        );
+        if (status === 2) throw new PatternSearchLimitError(this.patternDagLimits);
+        if (status !== 1) throw new Error("WASM canPcPatternMany failed");
         return Array.from(
           new Uint8Array(this.e.memory.buffer, outputPointer, queues.length),
           (value) => value !== 0,
@@ -175,6 +178,7 @@ enumeratePcPatternCompact(board, queues, useHold = true) {
     return this._withPackedQueues(queues, (queuePointer, lengthPointer) => {
       try {
         const count = wasmU32(this.e.solver_enumerate_pc_pattern(this.ptr, board, queuePointer, lengthPointer, queues.length, useHold ? 1 : 0));
+        if (count === U32_LIMIT_EXCEEDED) throw new PatternSearchLimitError(this.patternDagLimits);
         if (count === U32_MAX) throw new Error('WASM compact pattern enumeration failed');
         const offsetsPtr = wasmU32(this.e.solver_pattern_offsets_ptr(this.ptr));
         const offsets = new Uint32Array(this.e.memory.buffer, offsetsPtr, count + 1).slice();
@@ -203,6 +207,7 @@ enumeratePcPath(board, queues, useHold = true) {
     return this._withPackedQueues(queues, (queuePointer, lengthPointer) => {
       try {
         const count = wasmU32(this.e.solver_enumerate_pc_path(this.ptr, board, queuePointer, lengthPointer, queues.length, useHold ? 1 : 0));
+        if (count === U32_LIMIT_EXCEEDED) throw new PatternSearchLimitError(this.patternDagLimits);
         if (count === U32_MAX) throw new Error('WASM path geometry enumeration failed');
         const solutions = this._readSolutionWords(count, false);
         const countsPtr = wasmU32(this.e.solver_path_coverage_counts_ptr(this.ptr));

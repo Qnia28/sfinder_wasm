@@ -1,9 +1,9 @@
 import { calculateChanceCountFromBoard } from './chance-feature.mjs';
-import { decoder, encoder } from "tetris-fumen";
+import { encoder } from "tetris-fumen";
 import { calculateTargetCover, calculateTargetCoverCount } from "./batch-cover-feature.mjs";
 import { coverPercentTargets } from "./batch-cover-percent-targets.mjs";
 import { boardMask, MAX_HEIGHT, popcount } from "./board.mjs";
-import { validateClearHeight } from "./pc-input.mjs";
+import { decodeSourceFumen, validateClearHeight } from "./pc-input.mjs";
 import { pcSolver, solutionFromOps, validateMirror } from "./batch-setup.mjs";
 import { solutionPage } from "./fumen.mjs";
 import { solveQueuesExistence } from "./pc-enumeration-engine.mjs";
@@ -30,7 +30,7 @@ export async function calculateCoverPercent({
   if (!coverInput || !percentInput) throw new Error("cover and percent patterns are required");
 
   validateClearHeight(clear);
-  const targets = coverPercentTargets(decoder.decode(sourceFumen), clear);
+  const targets = coverPercentTargets(decodeSourceFumen(sourceFumen), clear);
   const coverArgs = { targets, pattern: coverInput, clear, mode, mirror, useHold, maxBatchPrefixes };
   const cover = countOnly ? await calculateTargetCoverCount(coverArgs, ready)
     : await calculateTargetCover({ ...coverArgs, outputMode: 'coverage' }, ready);

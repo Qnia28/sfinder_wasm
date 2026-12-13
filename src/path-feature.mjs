@@ -1,7 +1,6 @@
-import { decoder } from "tetris-fumen";
 import { boardFromFumenPage } from "./board.mjs";
 import { encodePages } from "./fumen.mjs";
-import { decodeAndValidate } from "./pc-input.mjs";
+import { decodeAndValidate, decodeSourceFumen, withBoardPatternLimitHint } from "./pc-input.mjs";
 import { expandPatternCases, expandWorkerPatternCases, normalizeFinderPattern } from "./pattern.mjs";
 import { mapQueuesCached } from "./pc-enumeration-engine.mjs";
 import { PC_ROUTING_PROFILES, shouldUsePatternBackend } from "./pc-routing-policy.mjs";
@@ -19,14 +18,8 @@ export function calculatePathFeature({
   emitProgress,
 }) {
   const { board } = decodeAndValidate(sourceFumen, clear);
-  const calculation = calculatePath({
-    sourceFumen,
-    pattern,
-    solver,
-    useHold,
-    height: clear,
-    board,
-  }, expandWorkerPatternCases);
+  const calculation = withBoardPatternLimitHint(pattern, { board, clear, useHold }, () =>
+    calculatePath({ sourceFumen, pattern, solver, useHold, height: clear, board }, expandWorkerPatternCases));
   emitProgress?.('encode');
   return {
     normalizedPattern: normalizeFinderPattern(pattern),
@@ -49,7 +42,7 @@ export function calculatePath({
   fourLinePatternMinCases = PATH_FOUR_LINE_PATTERN_MIN_CASES,
   tallPatternMinCases = PATH_TALL_PATTERN_MIN_CASES,
 }, expandCases = expandPatternCases) {
-  const initialBoard = board ?? boardFromFumenPage(decoder.decode(sourceFumen)[0], height);
+  const initialBoard = board ?? boardFromFumenPage(decodeSourceFumen(sourceFumen)[0], height);
   const cases = expandCases(pattern);
   const queues = cases.map((entry) => entry.queue);
   const usePattern = shouldUsePatternBackend({

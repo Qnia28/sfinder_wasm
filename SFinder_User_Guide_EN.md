@@ -28,8 +28,9 @@ Request errors have a name and message and may carry a `code` and `details`.
 Cancelling an active job still terminates the worker. See the [v2 envelopes and fixed-K WASM changes](docs/API_REFERENCE.md#worker-protocol-v2) for raw integrations.
 
 - Set the height with `clear` (**2 through 6**, default `4`). Single-queue commands and `per-save-minimals` also return it as `clear`. Blocks above the selected height are rejected.
+- PC searches include the locked piece on the first Fumen page. They use **Jstris 180** rotations and kicks like `sfinder-man`; standalone SFinder defaults to SRS with 90° turns only.
 - Pattern syntax supports `*p7`, `[JSZO]!`, `[LJISZ]p4`, `[^TIL]!`, comma-joined stages, and semicolon-separated branches (`TI,[JOS]!,*p2;TO,[IJS]!,*p2`).
-- Semicolon branches remain distinct cases even if they expand to the same queue string.
+- Counts add across `;` branches, including duplicate queues. SFinder `percent` truncates queues to the required length and removes duplicates, so denominators and percentages can differ.
 - Single-queue commands (`solve-one`, `solve-all`, `per-save-all`) require a concrete queue, not pattern syntax.
 
 ## Path (`path`)
@@ -75,6 +76,8 @@ Finds the exact smallest number `minimalCount` (K) of solutions covering all cas
 
 `sizeSolver` chooses how to prove K: `'auto'` (default), `'rust'`, `'highs'` or `'cpsat'`. At that size, `quality: 'bounded'` attempts a quality proof within a budget and refines the cover if needed. Use `'optimal'` when you need a proof, or `'refine'` for local improvement. `qualityProven` tells you whether the cover's placement quality was proved optimal. For example, `{quality: 'optimal', qualitySolver: 'rust'}` requests a Rust-only quality proof without changing how K is found. See the [options and diagnostics](docs/API_REFERENCE.md#minimals).
 
+On 5–6-line boards with many solutions, proving K for `minimals` or `per-save-minimals` can take several minutes or more. Pass an `AbortSignal` as `signal` in the Worker request options to allow cancellation.
+
 ## Per-save minimals (`per-save-minimals`)
 
 If the field needs `P` pieces to complete the PC, every expanded queue must have length `P + 1`:
@@ -97,10 +100,15 @@ expectedQueueLength = piecesNeeded + 1
 
 ## Cover, Cover-percent, and Congruent
 
-- **`cover` (`Jstris 180`):** verifies operation-order-sensitive locked reachability. At all supported heights, targets with up to 15 operations use `batch_wasm.wasm`; larger targets use a structural DAG with exact WASM lock checks. Colored PC outputs and continuous multi-page placement histories (`spin --split yes`) are supported. T-spin modes (`any`/`tsm`, `tss`, `tsd`, `tst`) follow `solution-finder 1.42` minimum-line thresholds.
+- **`cover` (`Jstris 180`):** checks whether the pieces can lock in a playable order. All supported 2–6-line targets fit at most 15 pieces and use `batch_wasm.wasm`. On a single page, every colored cell belongs to a target piece, as in `ezcover`. Mark an existing stack in gray (`X`) or supply a continuous placement history (`spin --split yes`). T-spin modes (`any`/`tsm`, `tss`, `tsd`, `tst`) follow `solution-finder 1.42` minimum-line thresholds.
 - **`cover-percent`:** evaluates each page as a drawing, ranks by PC solve rate on the bottom `clear` rows, and deduplicates identical drawings. Both `queues` and `count` modes support valid queues longer than 21 pieces and preserve repeated queue weights.
-- **`congruent` (`TETRIO 180`):** treats colored cells as the fill region (`blueGarbage: true` includes gray/X cells) and enumerates reachable decompositions up to `maxSolutions` total emitted rows across pages.
+- **`congruent` (`TETRIO 180`):** treats colored cells as the fill region (`blueGarbage: true` includes gray/X cells). It searches each page independently and combines the results. Identical solutions on different pages count separately toward `maxSolutions`.
 - **`congruent-cover`:** generates congruent alternatives and then runs Jstris-180 queue coverage (`outputMode`: `'variants'`, `'coverage'`, `'count'`).
+
+## SFinder options and outputs not supported here
+
+- `cover`: `--drop`, `--starting-b2b`, `--last-sd`, `--max-softdrop-times` and the `AND` intersection across all targets.
+- `percent` (called `chance` here) and `path`: `--page` and `--drop hard`. `path` also lacks `--reserved yes`; colored cells are occupied from the start.
 
 ## Further reference
 

@@ -1,7 +1,30 @@
 use crate::{raw_input_slice, state::WasmSolver};
-use pc_core::{PcSolver, Solution, decode_queue_array};
+use pc_core::{PatternRunError, PcSolver, Solution, decode_queue_array};
 
 const SOLUTION_WORD_STRIDE: usize = 9;
+
+fn pattern_length_error(error: PatternRunError) -> u32 {
+    match error {
+        PatternRunError::InvalidInput => u32::MAX,
+        PatternRunError::DagLimitExceeded => u32::MAX - 1,
+    }
+}
+
+#[cfg(feature = "research")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solver_set_pattern_dag_limits(
+    ptr: *mut WasmSolver,
+    max_nodes: u32,
+    max_edges: u32,
+) -> u32 {
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe { &mut *ptr }
+        .core
+        .set_pattern_dag_limits(max_nodes as usize, max_edges as usize);
+    1
+}
 
 unsafe fn raw_queue_slices<'a>(
     qbits_ptr: *const u64,
@@ -57,11 +80,12 @@ pub unsafe extern "C" fn solver_save_outcomes_pattern(
     if count == 0 {
         return 0;
     }
-    let Some(rows) = solver
+    let rows = match solver
         .core
         .save_outcomes_pattern_packed(board, qbits, qlens, hold != 0)
-    else {
-        return u32::MAX;
+    {
+        Ok(rows) => rows,
+        Err(error) => return pattern_length_error(error),
     };
     let total_words: usize = rows.iter().map(|(_, cases)| 2 + cases.len()).sum();
     if solver.save_outcome_words.capacity() > total_words.saturating_mul(4).max(1 << 20) {
@@ -186,9 +210,14 @@ pub unsafe extern "C" fn solver_can_pc_pattern_many(
             return 0;
         }
     }
-    unsafe { &mut *ptr }
+    match unsafe { &mut *ptr }
         .core
-        .can_pc_pattern_many_packed(board, qbits, qlens, hold != 0, out) as u32
+        .can_pc_pattern_many_packed(board, qbits, qlens, hold != 0, out)
+    {
+        Ok(()) => 1,
+        Err(PatternRunError::InvalidInput) => 0,
+        Err(PatternRunError::DagLimitExceeded) => 2,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -260,11 +289,12 @@ pub unsafe extern "C" fn solver_enumerate_pc_path(
     {
         return u32::MAX;
     }
-    let Some(rows) = s
+    let rows = match s
         .core
         .enumerate_pc_path_packed(board, qbits, qlens, hold != 0)
-    else {
-        return u32::MAX;
+    {
+        Ok(rows) => rows,
+        Err(error) => return pattern_length_error(error),
     };
     for (masks, coverage) in rows {
         s.solutions.push(Solution {
@@ -343,7 +373,7 @@ pub unsafe extern "C" fn solver_enumerate_pc_pattern(
     s.pattern_offsets = Vec::new();
     s.pattern_case_ids = Vec::new();
     s.pattern_order_counts = Vec::new();
-    if !s.core.enumerate_pc_pattern_csr_into(
+    if let Err(error) = s.core.enumerate_pc_pattern_csr_into(
         board,
         qbits,
         qlens,
@@ -353,7 +383,7 @@ pub unsafe extern "C" fn solver_enumerate_pc_pattern(
         &mut s.pattern_case_ids,
         &mut s.pattern_order_counts,
     ) {
-        return u32::MAX;
+        return pattern_length_error(error);
     }
     s.solution_saves.resize(s.solutions.len(), 7);
     s.solutions.len() as u32

@@ -24,7 +24,8 @@
 PC와 Batch 모두 `client.request(kind, input, { onProgress, signal })`로 진행 단계를 받을 수 있습니다. `onProgress({ phase, detail })`은 실제로 실행한 단계만 알립니다. 예를 들어 `ready`에는 준비된 높이 `detail.clear`가 들어갑니다. 요청 오류에는 `name`·`message`와 선택적인 `code`·`details`가 있고, 실행 중 취소하면 기존처럼 워커를 종료합니다. 직접 워커 메시지를 읽거나 WASM을 호출하는 경우 [v2 응답 형식과 새 fixed-K 함수](docs/API_REFERENCE.md#worker-protocol-v2)를 참고하세요.
 
 ### Fumen과 높이 (`clear`)
-- PC 분석은 첫 Fumen 페이지의 필드를 사용하며 `clear`는 **2~6줄**, 기본값은 `4`입니다. 단일 큐 명령과 `per-save-minimals`는 결과에도 `clear`를 반환합니다.
+- PC 분석은 첫 Fumen 페이지의 필드에 잠긴 피스까지 포함합니다. `clear`는 **2~6줄**, 기본값은 `4`입니다. 단일 큐 명령과 `per-save-minimals`는 결과에도 `clear`를 반환합니다.
+- PC 회전과 킥은 `sfinder-man` 래퍼와 같은 **Jstris 180** 규칙을 따릅니다. 원본 SFinder의 기본 설정은 90도 회전만 허용하는 SRS입니다.
 - 선택한 높이 위에 블록이 있으면 입력 오류입니다.
 - `cover`, `cover-percent`, `congruent`, `congruent-cover`는 다중 페이지 Fumen을 지원합니다.
 
@@ -36,9 +37,9 @@ TOILJSZ                      고정 큐
 [LJISZ]p4                    목록에서 4개 순열 선택
 [^TIL]!                      제외 표현
 I[JS]![TO]!,*p2              쉼표로 구간 연결
-TI,[JOS]!,*p2;TO,[IJS]!,*p2  세미콜론으로 브랜치 합집합
+TI,[JOS]!,*p2;TO,[IJS]!,*p2  브랜치별 결과 합산 (중복 포함)
 ```
-- 세미콜론 브랜치는 같은 큐로 전개되어도 별도 케이스로 집계됩니다.
+- `;`로 나눈 브랜치에서 같은 큐가 나와도 각각 셉니다. 원본 SFinder `percent`는 큐를 필요한 길이로 자른 뒤 중복을 제거하므로 분모와 성공률이 달라질 수 있습니다.
 - 잘못된 패턴은 보정하지 않고 오류를 발생시킵니다.
 - 단일 큐 명령(`solve-one`, `solve-all`, `per-save-all`)은 패턴이 아니라 정확한 큐 문자열만 받습니다.
 
@@ -103,6 +104,8 @@ TT         T가 2개 들어가는 Save 결과가 존재
 
 `sizeSolver`는 최소 해법 수 K를 증명할 크기 솔버입니다. 기본값 `'auto'`는 커버 커널에 따라 솔버를 선택하며, `'rust'`, `'highs'`, `'cpsat'`으로 지정할 수도 있습니다.
 
+해법이 많은 5~6줄 보드에서는 `minimals`와 `per-save-minimals`가 K를 증명하는 데 수 분 이상 걸릴 수 있습니다. 워커 요청의 `signal`에 `AbortSignal`을 넘기면 도중에 취소할 수 있습니다.
+
 | `quality` | 같은 K에서 해법을 고르는 방법 |
 |---|---|
 | `'bounded'` (기본값) | 제한 탐색: 정해진 예산 안에서 품질 최적 증명을 시도하고, 필요하면 2↔2 개선을 수행합니다. |
@@ -146,7 +149,8 @@ expectedQueueLength = piecesNeeded + 1
 
 Fumen에 지정한 배치들을 입력 큐/Hold로 실제 배치할 수 있는지 **배치 순서와 착지 도달성(Jstris 180)**까지 검증합니다.
 
-- 2~6줄 모두 배치할 미노가 15개 이하면 전용 Rust/WASM 배치 엔진을 사용합니다. 15개를 넘으면 JS가 배치 순서를 탐색하고 WASM이 정확한 착지 가능 여부를 확인합니다.
+- 지원하는 2~6줄 목표에는 최대 15개 미노가 들어가며, 모두 `batch_wasm.wasm`이 처리합니다.
+- 한 페이지에서는 `ezcover`와 마찬가지로 색칠된 칸 전부를 놓아야 할 피스로 봅니다. 이미 쌓인 블록은 회색(`X`)으로 표시하거나 배치 전후를 연속 페이지로 입력하세요.
 - 줄 삭제 전 원래 행 좌표로 색칠된 PC 출력 도면도 지원합니다. 목표 높이 위 셀은 오류입니다.
 - 연속된 `배치 → 줄 삭제 → 다음 필드` 페이지는 하나의 배치 이력(`spin --split yes` 형태)으로 자동 인식합니다.
 - 지원 모드: `normal`, `b2b`, `any`/`tsm`, `tss`, `tsd`, `tst`, `tetris`, `tetris-end`, `1l`~`4l`, `1l-or-pc`~`4l-or-pc`. (`tss`/`tsd`/`tst`는 `solution-finder 1.42`와 동일한 최소 삭제 줄 수 기준)
@@ -162,10 +166,15 @@ Fumen에 지정한 배치들을 입력 큐/Hold로 실제 배치할 수 있는�
 ## 11. Congruent / Congruent-cover (`congruent`, `congruent-cover`)
 
 - `congruent`: 색칠된 칸을 채움 영역으로 보고 같은 영역을 채우는 대체 배치를 **TETRIO 180** 규칙으로 탐색합니다(`blueGarbage: true`이면 회색 칸도 채움 영역에 포함).
-- `maxSolutions`(기본 `20000`)는 요청 전체에서 출력되는 해 행의 총합 상한입니다. 다중 페이지 Fumen에서는 페이지별 출력 행이 합산되며 상한을 초과하면 `CongruentLimitError`를 발생시킵니다.
+- 다중 페이지 Fumen은 페이지마다 독립적으로 탐색하고 결과를 합칩니다. 다른 페이지의 같은 해도 따로 세며, 합계가 `maxSolutions`(기본 `20000`)를 넘으면 `CongruentLimitError`가 발생합니다.
 - `congruent-cover`: `congruent`로 찾은 대체 배치에 대해 Jstris 180 `cover`를 이어서 수행합니다(`outputMode`: `'variants'`, `'coverage'`, `'count'`).
 
-## 12. 주요 입력 오류
+## 12. 원본 SFinder에서만 지원하는 옵션과 출력
+
+- `cover`: `--drop`, `--starting-b2b`, `--last-sd`, `--max-softdrop-times` 및 모든 목표의 교집합인 `AND` 출력은 지원하지 않습니다.
+- `percent`에 해당하는 `chance`와 `path`: `--page`, `--drop hard`를 지원하지 않습니다. `path`의 `--reserved yes`도 지원하지 않으며, 색칠된 칸은 이미 찬 칸으로 봅니다.
+
+## 13. 주요 입력 오류
 
 - `clear`가 2~6 범위 밖이거나 목표 높이 위에 블록이 있음
 - 잘못된 큐 패턴 또는 단일 큐 명령의 큐 길이 불일치
@@ -173,7 +182,7 @@ Fumen에 지정한 배치들을 입력 큐/Hold로 실제 배치할 수 있는�
 - `per-save-minimals`에서 남은 빈칸이 양의 4의 배수가 아님
 - 최적 증명 이외의 모드에서 자동이 아닌 `qualitySolver` 지정
 
-## 13. 참고 문서
+## 14. 참고 문서
 
 - [README.md](README.md) — 개요 및 빠른 시작
 - [docs/API_REFERENCE.md](docs/API_REFERENCE.md) — JS/Worker API 상세 계약

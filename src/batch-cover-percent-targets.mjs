@@ -169,7 +169,7 @@ function pageTargets(page, index) {
 }
 
 export function coverPercentTargets(pages, clear) {
-  if (!pages.length) throw new Error('input Fumen has no pages');
+  if (!pages.length) throw new Error('sourceFumen contains no pages');
   const targets = [];
   for (let index = 0; index < pages.length; index += 1) {
     const { base, solutions, height } = pageTargets(pages[index], index);

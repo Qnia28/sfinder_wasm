@@ -1,12 +1,24 @@
 export const DEFAULT_SOLUTION_WORD_STRIDE = 9;
 export const MAX_WASM_QUEUE_LENGTH = 21;
 export const U32_MAX = 0xffffffff;
+export const U32_LIMIT_EXCEEDED = 0xfffffffe;
 export const MAX_U32_QUALITY = U32_MAX;
 export const RUST_PIECE_ORDER = "IJLOSTZ";
 export const TETRIS_DISPLAY_ORDER = "TILJSZO";
 export const PIECE_CODE = Object.freeze(
   Object.fromEntries([...RUST_PIECE_ORDER].map((piece, index) => [piece, index])),
 );
+
+export class PatternSearchLimitError extends RangeError {
+  // Product limits match pc-core's DEFAULT_DAG_LIMITS; only research builds can override them.
+  constructor({ maxNodes = 36_000_000, maxEdges = 120_000_000 } = {}) {
+    super(`Pattern search exceeded the DAG limit (${maxNodes} nodes or ${maxEdges} edges). ` +
+      "Shorten the pattern or fill more cells on the board.");
+    this.name = "PatternSearchLimitError";
+    this.code = "PATTERN_DAG_LIMIT";
+    this.details = { maxNodes, maxEdges };
+  }
+}
 
 const PIECE_CODE_BY_CHAR = new Int8Array(128).fill(-1);
 for (const [piece, code] of Object.entries(PIECE_CODE)) {

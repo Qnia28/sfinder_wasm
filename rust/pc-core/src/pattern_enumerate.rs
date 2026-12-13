@@ -7,23 +7,23 @@ impl PcSolver {
         qbits: &[u64],
         qlens: &[u8],
         use_hold: bool,
-    ) -> Option<Vec<([u64; 7], u32)>> {
+    ) -> Result<Vec<([u64; 7], u32)>, PatternRunError> {
         self.geometry_fallback = false;
         if qbits.len() != qlens.len() || qlens.iter().any(|&len| len > 21) {
-            return None;
+            return Err(PatternRunError::InvalidInput);
         }
         self.trim_cache_between_requests();
         let initial = initial & board_mask(self.height);
         let empty = (self.height as u32 * 10).saturating_sub(initial.count_ones());
         if empty == 0 || !empty.is_multiple_of(4) {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
         let Some(start_board) = self.initial_search_board(initial) else {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         };
         let roots = Self::pattern_multiset_roots(qbits, qlens, (empty / 4) as u8, use_hold);
         if roots.is_empty() {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
         let mut cleared = 0;
         for y in 0..self.height {
@@ -31,8 +31,10 @@ impl PcSolver {
                 cleared |= 1 << y;
             }
         }
-        let (dag, roots, _) = self.build_multiset_dag(start_board, &roots);
-        let trie = QueueTrie::new(qbits, qlens)?;
+        let (dag, roots, _) = self
+            .build_multiset_dag(start_board, &roots)
+            .ok_or(PatternRunError::DagLimitExceeded)?;
+        let trie = QueueTrie::new(qbits, qlens).ok_or(PatternRunError::InvalidInput)?;
         if let Some((out, stats)) = crate::geometry::collect_path_geometry(
             self.height,
             initial,
@@ -46,7 +48,7 @@ impl PcSolver {
         ) {
             self.reconstruction_visits += stats.visits;
             self.reconstruction_skipped += stats.skipped;
-            return Some(out);
+            return Ok(out);
         }
         self.geometry_fallback = true;
         // An exhausted representation budget cannot turn unknown coverage into false.
@@ -74,7 +76,7 @@ impl PcSolver {
         out_offsets: &mut Vec<u32>,
         out_case_ids: &mut Vec<u32>,
         out_order_counts: &mut Vec<u32>,
-    ) -> bool {
+    ) -> Result<(), PatternRunError> {
         out_solutions.clear();
         out_offsets.clear();
         out_case_ids.clear();
@@ -82,25 +84,25 @@ impl PcSolver {
         out_offsets.push(0);
 
         if qbits.len() != qlens.len() || qlens.iter().any(|&len| len > 21) {
-            return false;
+            return Err(PatternRunError::InvalidInput);
         }
         self.trim_cache_between_requests();
         let initial = initial & board_mask(self.height);
         let total = self.height as u32 * 10;
         let empty = total.saturating_sub(initial.count_ones());
         if !empty.is_multiple_of(4) {
-            return true;
+            return Ok(());
         }
         let Some(start_board) = self.initial_search_board(initial) else {
-            return true;
+            return Ok(());
         };
         let req = (empty / 4) as u8;
         if req == 0 {
-            return true;
+            return Ok(());
         }
         let roots = Self::pattern_multiset_roots(qbits, qlens, req, use_hold);
         if roots.is_empty() {
-            return true;
+            return Ok(());
         }
 
         let mut initial_cleared = 0u8;
@@ -109,7 +111,9 @@ impl PcSolver {
                 initial_cleared |= 1 << y;
             }
         }
-        let (dag, root_ids, _) = self.build_multiset_dag(start_board, &roots);
+        let (dag, root_ids, _) = self
+            .build_multiset_dag(start_board, &roots)
+            .ok_or(PatternRunError::DagLimitExceeded)?;
 
         let mut compact: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
         let root_path_counts =
@@ -135,12 +139,10 @@ impl PcSolver {
         // Release the DAG before building the order trie and output CSR.
         drop(dag);
         if compact.is_empty() {
-            return true;
+            return Ok(());
         }
 
-        let Some(queue_trie) = QueueTrie::new(qbits, qlens) else {
-            return false;
-        };
+        let queue_trie = QueueTrie::new(qbits, qlens).ok_or(PatternRunError::InvalidInput)?;
         let mut queue_scratch = QueueTrieScratch::new(queue_trie.node_count());
 
         // Deduplicate per-solution order lists into one flat CSR and map every
@@ -400,7 +402,7 @@ impl PcSolver {
             }
             out_offsets.push(out_case_ids.len() as u32);
         }
-        true
+        Ok(())
     }
 
     pub fn enumerate_pc_pattern_packed(
@@ -409,12 +411,12 @@ impl PcSolver {
         qbits: &[u64],
         qlens: &[u8],
         use_hold: bool,
-    ) -> Option<Vec<PatternSolutionCoverage>> {
+    ) -> Result<Vec<PatternSolutionCoverage>, PatternRunError> {
         let mut solutions = Vec::new();
         let mut offsets = Vec::new();
         let mut case_ids = Vec::new();
         let mut order_counts = Vec::new();
-        if !self.enumerate_pc_pattern_csr_into(
+        self.enumerate_pc_pattern_csr_into(
             initial,
             qbits,
             qlens,
@@ -423,9 +425,7 @@ impl PcSolver {
             &mut offsets,
             &mut case_ids,
             &mut order_counts,
-        ) {
-            return None;
-        }
+        )?;
         let mut out = Vec::with_capacity(solutions.len());
         for (i, solution) in solutions.into_iter().enumerate() {
             let start = offsets[i] as usize;
@@ -437,6 +437,6 @@ impl PcSolver {
                 .collect();
             out.push(PatternSolutionCoverage { solution, cases });
         }
-        Some(out)
+        Ok(out)
     }
 }

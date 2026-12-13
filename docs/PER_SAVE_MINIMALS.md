@@ -1,6 +1,7 @@
 # Per-save minimals
 
 `per-save-minimals` computes an independent minimum-cover set for each piece (`T`, `I`, `L`, `J`, `O`, `S`, `Z`) that can be left unused by a `P + 1` queue.
+Only the one unused queue piece counts. `saves` and filtered `minimals` also count undrawn pieces from the final bag, so their per-piece success counts can differ.
 
 ## Input geometry
 

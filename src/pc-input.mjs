@@ -1,10 +1,16 @@
 import { decoder } from "tetris-fumen";
-import { scanFumenField, popcount } from "./board.mjs";
-import { expandPattern } from "./pattern.mjs";
+import { assembledPageField, scanFumenField, popcount } from "./board.mjs";
+import { expandPattern, parsePattern, PatternExpansionError } from "./pattern.mjs";
+
+function formatClearHeight(clear) {
+  if (typeof clear === "number") return String(clear);
+  const value = typeof clear === "bigint" ? String(clear) : JSON.stringify(clear);
+  return `${value} (${typeof clear})`;
+}
 
 export class UnsupportedClearHeightError extends Error {
   constructor(clear) {
-    super(`unsupported clear height ${clear}`);
+    super(`unsupported clear height ${formatClearHeight(clear)}; expected integer 2..6`);
     this.name = "UnsupportedClearHeightError";
   }
 }
@@ -30,15 +36,45 @@ export function validateClearHeight(clear = 4) {
   return clear;
 }
 
+export function decodeSourceFumen(sourceFumen) {
+  if (typeof sourceFumen !== "string" || !sourceFumen.trim()) {
+    const got = sourceFumen === null ? "null" : typeof sourceFumen === "string" ? "empty string" : typeof sourceFumen;
+    throw new TypeError(`sourceFumen must be a non-empty string, got ${got}`);
+  }
+  let pages;
+  try {
+    pages = decoder.decode(sourceFumen);
+  } catch (error) {
+    if (/#\d+:\d+$/.test(sourceFumen.trim())) {
+      throw new Error(`${error.message} (page range suffix #start:end is not supported)`);
+    }
+    throw error;
+  }
+  if (!pages.length) throw new Error("sourceFumen contains no pages");
+  return pages;
+}
+
 export function decodeAndValidate(sourceFumen, clear = 4) {
   validateClearHeight(clear);
-  const page = decoder.decode(sourceFumen)[0];
-  if (!page) throw new Error("empty fumen");
-  const field = page.field;
+  const page = decodeSourceFumen(sourceFumen)[0];
+  const field = assembledPageField(page);
   const { board, highest } = scanFumenField(field, clear);
   if (highest >= 6) throw new UnsupportedBoardHeightError(highest + 1);
   if (highest >= clear) throw new BoardExceedsClearHeightError(highest + 1, clear);
   return { page, board };
+}
+
+export function withBoardPatternLimitHint(pattern, { board, clear, useHold = true, allowCountMode = false }, run) {
+  try {
+    return run();
+  } catch (error) {
+    if (!(error instanceof PatternExpansionError)) throw error;
+    const empty = clear * 10 - popcount(board);
+    const needed = Math.floor(empty / 4) + (useHold ? 1 : 0);
+    if (empty <= 0 || empty % 4 !== 0 || parsePattern(pattern).depth <= needed) throw error;
+    const hint = `this ${clear}-line board needs at most ${needed} pieces${useHold ? ' with Hold' : ''}; shorten the pattern${allowCountMode ? " or use outputMode: 'count'" : ''}`;
+    throw new PatternExpansionError(error.limit, hint);
+  }
 }
 
 export function pcGeometry(sourceFumen, clear = 4) {

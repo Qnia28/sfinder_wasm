@@ -5,7 +5,10 @@ import { calculatePerSaveMinimalsFeature } from "./per-save-minimals-feature.mjs
 import { calculateSaves } from "./saves-feature.mjs";
 import { solveSingleQueueFeature } from "./pc-solve.mjs";
 import { keyedRetryableLoader } from "./promise-utils.mjs";
-import { createWasmSolver } from "./pc-wasm-backend.mjs";
+import { createWasmSolver, resetPcWasmInstance } from "./pc-wasm-backend.mjs";
+import { UnsupportedClearHeightError, validateClearHeight } from "./pc-input.mjs";
+
+const PC_KINDS = new Set(['path', 'chance', 'saves', 'minimals', 'per-save-minimals', 'solve-one', 'solve-all', 'per-save-all']);
 
 // Latest construction attempt per height, recorded when its factory starts.
 const attempts = new Map();
@@ -14,6 +17,13 @@ const solverByHeight = keyedRetryableLoader(height => {
   attempts.set(height, attempt);
   return attempt;
 });
+
+// Every height shares the trapped instance. Never call solver_free on it.
+function resetPcSolvers() {
+  attempts.clear();
+  solverByHeight.clear();
+  resetPcWasmInstance();
+}
 
 async function createRuntimeSolver(height) {
   if (height <= 4) return createWasmSolver(height);
@@ -33,8 +43,11 @@ async function legalDonorFor(height) {
 }
 
 export function getPcSolver(height) {
-  if (!Number.isInteger(height) || height < 2 || height > 6) {
-    return Promise.reject(new Error(`unsupported height ${height}`));
+  try {
+    if (height === undefined) throw new UnsupportedClearHeightError(height);
+    validateClearHeight(height);
+  } catch (error) {
+    return Promise.reject(error);
   }
   return solverByHeight(height);
 }
@@ -80,20 +93,25 @@ function rejectLegacyPcRequest({ kind, input }) {
 
 export async function runPcWorkerRequest(request, emitProgress = null) {
   rejectLegacyPcRequest(request);
-  const clear = request.input?.clear ?? 4;
-  const solver = await getPcSolver(clear);
-  emitProgress?.('ready', { clear });
-  const input = { ...request.input, solver, emitProgress };
-  emitProgress?.('enumerate');
-  switch (request.kind) {
-    case "path": return calculatePathFeature(input);
-    case "chance": return calculateChance(input);
-    case "saves": return calculateSaves(input);
-    case "minimals": return calculateMinimalsFeature(input);
-    case "per-save-minimals": return calculatePerSaveMinimalsFeature(input);
-    case "solve-one":
-    case "solve-all":
-    case "per-save-all": return solveSingleQueueFeature(request.kind, input);
-    default: throw new Error(`unknown request ${request.kind}`);
+  if (!PC_KINDS.has(request.kind)) throw new Error(`unknown request ${request.kind}`);
+  const clear = validateClearHeight(request.input?.clear ?? 4);
+  try {
+    const solver = await solverByHeight(clear);
+    emitProgress?.('ready', { clear });
+    const input = { ...request.input, solver, emitProgress };
+    emitProgress?.('enumerate');
+    switch (request.kind) {
+      case "path": return calculatePathFeature(input);
+      case "chance": return calculateChance(input);
+      case "saves": return calculateSaves(input);
+      case "minimals": return await calculateMinimalsFeature(input);
+      case "per-save-minimals": return await calculatePerSaveMinimalsFeature(input);
+      case "solve-one":
+      case "solve-all":
+      case "per-save-all": return solveSingleQueueFeature(request.kind, input);
+    }
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) resetPcSolvers();
+    throw error;
   }
 }

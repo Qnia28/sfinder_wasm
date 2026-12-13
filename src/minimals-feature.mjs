@@ -1,4 +1,3 @@
-import { decoder } from "tetris-fumen";
 import { boardFromFumenPage } from "./board.mjs";
 import { encodePages } from "./fumen.mjs";
 import {
@@ -13,7 +12,7 @@ import {
 import { solveStagedCoverAsync } from "./cover-pipeline.mjs";
 import { buildCoverDiagnostics, extractCoverOptions } from "./cover-policy.mjs";
 import { expandPatternCases, expandWorkerPatternCases, normalizeFinderPattern } from "./pattern.mjs";
-import { decodeAndValidate } from "./pc-input.mjs";
+import { decodeAndValidate, decodeSourceFumen, withBoardPatternLimitHint } from "./pc-input.mjs";
 import { enumerateQueuesCached, canUsePatternEnumeration } from "./pc-enumeration-engine.mjs";
 import {
   compileMinimalsFastSaveFilter,
@@ -89,8 +88,8 @@ function collectMinimals({
   useHold = true,
   height = 4,
 }, context, expandCases = expandPatternCases) {
-  const board = context?.board ?? boardFromFumenPage(decoder.decode(sourceFumen)[0], height);
-  const cases = expandCases(pattern);
+  const board = context?.board ?? boardFromFumenPage(decodeSourceFumen(sourceFumen)[0], height);
+  const cases = withBoardPatternLimitHint(pattern, { board, clear: height, useHold }, () => expandCases(pattern));
   const queues = cases.map((entry) => entry.queue);
   if (canUsePatternEnumeration({ cases, solver })) {
     const compact = solver.enumeratePcPatternCompact(board, queues, useHold);

@@ -12,7 +12,14 @@ function boardFromField(field,height){
   }
   return board;
 }
-export function boardFromFumenPage(page,height=4){return boardFromField(page.field,height)}
+export function assembledPageField(page) {
+  const field = page.field;
+  if (!page.operation || page.flags?.lock === false) return field;
+  const copy = field.copy();
+  copy.fill(page.operation);
+  return copy;
+}
+export function boardFromFumenPage(page,height=4){return boardFromField(assembledPageField(page),height)}
 export function scanFumenField(field,height=4){
   let highest=-1,board=0n;
   for(let y=22;y>=0;y--){

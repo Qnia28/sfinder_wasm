@@ -6,8 +6,8 @@ export const PIECE_ORDER=ALL;
 
 
 export class PatternExpansionError extends RangeError {
-  constructor(limit) {
-    super(`pattern expansion exceeds ${limit} cases`);
+  constructor(limit, hint = '') {
+    super(`pattern expansion exceeds ${limit} cases${hint ? ` (${hint})` : ''}`);
     this.name = 'PatternExpansionError';
     this.limit = limit;
   }

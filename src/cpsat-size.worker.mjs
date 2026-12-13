@@ -1,5 +1,5 @@
 import {CPSAT_SIZE_PARAMETERS, assertCpsatSupported} from './cpsat-size-solver.mjs';
-import {attachWorkerEndpoint, isNodeRuntime} from './worker-bridge.mjs';
+import {attachWorkerEndpoint, isNodeRuntime, serializeWorkerError} from './worker-bridge.mjs';
 async function run(kernel) {
   let api, message;
   try {
@@ -19,10 +19,10 @@ async function run(kernel) {
     const selected = [...kernel.forced, ...local.map(i => kernel.solutionIds[i])];
     message = {result: {count: selected.length, selected, backend: 'cpsat', status,
       proofBound: cp.bestObjectiveBound() + kernel.forced.length, searchedStates: cp.numBranches}};
-  } catch (error) { message = {error: error.stack || String(error)}; }
+  } catch (error) { message = {error: serializeWorkerError(error)}; }
   finally {
     try { await api?.terminateLoadedRuntimeThreads(); }
-    catch (error) { message = {error: 'CP-SAT cleanup failed: ' + String(error)}; }
+    catch (error) { message = {error: {name: 'Error', message: 'CP-SAT cleanup failed: ' + (error?.message || String(error))}}; }
   }
   send(message);
 }

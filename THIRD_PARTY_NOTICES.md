@@ -31,7 +31,7 @@ The npm dependency is pinned to `1.1.3` in `package.json`/`package-lock.json`.
 
 ### OctupusTea/py-fumen-util 0.3.0
 
-- Role: page-disassembly behavior adapted for `src/cover-percent-targets.mjs`.
+- Role: page-disassembly behavior adapted for `src/batch-cover-percent-targets.mjs`.
 - License: MIT. See `third_party/py-fumen-util.LICENSE`.
 - Upstream: https://github.com/OctupusTea/py-fumen-util
 

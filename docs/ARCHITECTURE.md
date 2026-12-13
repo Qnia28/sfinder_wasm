@@ -113,5 +113,5 @@ The Rust engine separates row clears (`clear_map.rs`), mode rules (`mode.rs`), p
 
 - **2–6 lines (≤15 operations, ≤21-piece queues):** dedicated Rust/WASM search (`batch_wasm.wasm`) handles locked reachability (`Jstris 180` for cover, `TETRIO 180` for congruent), line-clear/mode tracking (with 64-bit clear masks above 10 operations), and queue/Hold coverage in one call.
 - **Long queues (≤15 operations, >21 pieces):** Cover sends WASM the prefix needed by the largest accelerated target, plus one piece for Hold when enabled. It maps the result back to every original queue, including duplicates.
-- **JS structural DAG fallback (16–30 operations):** JS builds the structural operation DAG while exact lock/T-spin tests stay in WASM.
+- **Target size:** a 2–6-line target has at most 60 cells (15 pieces), so every supported target uses `batch_wasm.wasm`. The internal JS order search does not extend the public limit.
 - **Cover-percent:** delegates PC existence to the shared PC existence path, truncating >21-piece queues to the board's needed prefix with preserved weights.

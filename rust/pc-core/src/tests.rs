@@ -130,9 +130,13 @@ fn unused_board_bits_do_not_change_pc_search() {
         assert!(solver.can_pc(dirty, &[Piece::O], false));
         assert_eq!(solver.best_pc(dirty, &[Piece::O], false).unwrap().masks[Piece::O as usize], 0xc03);
         let mut result = [0];
-        assert!(solver.can_pc_pattern_many_packed(dirty, &bits, &[1], false, &mut result));
+        solver
+            .can_pc_pattern_many_packed(dirty, &bits, &[1], false, &mut result)
+            .unwrap();
         assert_eq!(result, [1]);
-        assert!(solver.can_pc_pattern_many_packed(u64::MAX, &bits, &[1], false, &mut result));
+        solver
+            .can_pc_pattern_many_packed(u64::MAX, &bits, &[1], false, &mut result)
+            .unwrap();
         assert_eq!(result, [1]);
         let paths = solver.enumerate_pc_path_packed(clean, &bits, &[1], false).unwrap();
         assert_eq!(paths.len(), 1);
@@ -317,7 +321,9 @@ fn compatibility_pattern_existence_matches_scalar_batch() {
     let mut pattern = [0u8; 4];
     let mut scalar = [0u8; 4];
     let mut solver = PcSolver::new(5);
-    assert!(solver.can_pc_pattern_many_packed(board, &queues, &lengths, true, &mut pattern));
+    solver
+        .can_pc_pattern_many_packed(board, &queues, &lengths, true, &mut pattern)
+        .unwrap();
     assert!(solver.can_pc_many_packed(board, &queues, &lengths, true, &mut scalar));
     assert_eq!(pattern, scalar);
 }
@@ -335,9 +341,113 @@ fn four_line_pattern_existence_matches_scalar_batch() {
     let mut pattern = [0u8; 4];
     let mut scalar = [0u8; 4];
     let mut solver = PcSolver::new(4);
-    assert!(solver.can_pc_pattern_many_packed(board, &queues, &lengths, true, &mut pattern));
+    solver
+        .can_pc_pattern_many_packed(board, &queues, &lengths, true, &mut pattern)
+        .unwrap();
     assert!(solver.can_pc_many_packed(board, &queues, &lengths, true, &mut scalar));
     assert_eq!(pattern, scalar);
+}
+
+#[test]
+fn pattern_limits_abort_all_builders_and_allow_retry() {
+    let mut solver = PcSolver::new(4);
+    let board = FULL_ROW | (FULL_ROW << 10);
+    let bits = ["OOOOO", "IJLOT", "TSZJL"].map(|q| encode_queue_ascii(q).unwrap());
+    let lengths = [5; 3];
+    let mut out = [0; 3];
+    let (mut solutions, mut offsets, mut cases, mut counts) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut enumerate = |solver: &mut PcSolver| {
+        solver.enumerate_pc_pattern_csr_into(
+            board,
+            &bits,
+            &lengths,
+            true,
+            &mut solutions,
+            &mut offsets,
+            &mut cases,
+            &mut counts,
+        )
+    };
+    solver.probability_session_depth = 1;
+    for (nodes, edges) in [(50, 200), (80, 10000), (10000, 98)] {
+        solver.set_pattern_dag_limits(nodes, edges);
+        assert_eq!(
+            solver.can_pc_pattern_many_packed(board, &bits, &lengths, true, &mut out),
+            Err(PatternRunError::DagLimitExceeded)
+        );
+        assert!(solver.probability_dags.is_empty());
+        assert_eq!(
+            solver.save_outcomes_pattern_packed(board, &bits, &lengths, true),
+            Err(PatternRunError::DagLimitExceeded)
+        );
+        assert_eq!(
+            solver.enumerate_pc_path_packed(board, &bits, &lengths, true),
+            Err(PatternRunError::DagLimitExceeded)
+        );
+        assert_eq!(
+            enumerate(&mut solver),
+            Err(PatternRunError::DagLimitExceeded)
+        );
+
+        let (max_nodes, max_edges) = pattern::DEFAULT_DAG_LIMITS;
+        solver.set_pattern_dag_limits(max_nodes, max_edges);
+        solver
+            .can_pc_pattern_many_packed(board, &bits, &lengths, true, &mut out)
+            .unwrap();
+        assert_eq!(out[0], 1);
+        assert!(!solver.probability_dags.is_empty());
+        assert!(
+            !solver
+                .save_outcomes_pattern_packed(board, &bits, &lengths, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !solver
+                .enumerate_pc_path_packed(board, &bits, &lengths, true)
+                .unwrap()
+                .is_empty()
+        );
+        enumerate(&mut solver).unwrap();
+    }
+    assert!(!solutions.is_empty());
+    assert_eq!(offsets.len(), solutions.len() + 1);
+    assert_eq!(cases.len(), counts.len());
+}
+
+#[test]
+fn pattern_limits_include_the_last_allowed_node_and_edge() {
+    let mut solver = PcSolver::new(4);
+    let board = full_board(4) ^ 0xf;
+    let bits = [encode_queue_ascii("I").unwrap()];
+    // One root and one terminal edge, plus the existence DAG's shared leaves.
+    solver.set_pattern_dag_limits(1, 1);
+    assert_eq!(
+        solver
+            .enumerate_pc_path_packed(board, &bits, &[1], false)
+            .unwrap()
+            .len(),
+        1
+    );
+    solver.set_pattern_dag_limits(1, 0);
+    assert_eq!(
+        solver.enumerate_pc_path_packed(board, &bits, &[1], false),
+        Err(PatternRunError::DagLimitExceeded)
+    );
+    solver.set_pattern_dag_limits(78, 99);
+    assert_eq!(
+        solver
+            .save_outcomes_pattern_packed(board, &bits, &[1], false)
+            .unwrap()
+            .len(),
+        1
+    );
+    solver.set_pattern_dag_limits(78, 98);
+    assert_eq!(
+        solver.save_outcomes_pattern_packed(board, &bits, &[1], false),
+        Err(PatternRunError::DagLimitExceeded)
+    );
 }
 
 #[test]
@@ -545,7 +655,9 @@ fn column_run_reject_5l_pattern_fingerprint_matches_scalar() {
     let mut pattern_out = [0u8; 3];
     let mut scalar_out = [0u8; 3];
     let mut solver = PcSolver::new(5);
-    assert!(solver.can_pc_pattern_many_packed(start, &queues, &lengths, true, &mut pattern_out));
+    solver
+        .can_pc_pattern_many_packed(start, &queues, &lengths, true, &mut pattern_out)
+        .unwrap();
     assert!(solver.can_pc_many_packed(start, &queues, &lengths, true, &mut scalar_out));
     assert_eq!(
         pattern_out, scalar_out,
@@ -565,7 +677,9 @@ fn column_run_reject_6l_pattern_fingerprint_matches_scalar() {
     let mut pattern_out = [0u8; 2];
     let mut scalar_out = [0u8; 2];
     let mut solver = PcSolver::new(6);
-    assert!(solver.can_pc_pattern_many_packed(start, &queues, &lengths, true, &mut pattern_out));
+    solver
+        .can_pc_pattern_many_packed(start, &queues, &lengths, true, &mut pattern_out)
+        .unwrap();
     assert!(solver.can_pc_many_packed(start, &queues, &lengths, true, &mut scalar_out));
     assert_eq!(
         pattern_out, scalar_out,
@@ -600,7 +714,9 @@ fn queue_trie_interval_remap_both_paths() {
 
     // can_pc_pattern_many_packed remap test.
     let mut many_out = [0u8; 2];
-    assert!(solver.can_pc_pattern_many_packed(board, &qbits, &qlens, true, &mut many_out));
+    solver
+        .can_pc_pattern_many_packed(board, &qbits, &qlens, true, &mut many_out)
+        .unwrap();
     assert_eq!(
         many_out[0], expect0,
         "can_pc_pattern_many_packed: case 0 (ZZZZZ) wrong — perm[] missing?"
@@ -681,9 +797,10 @@ fn assert_pattern_parity(
 
     // --- can_pc_pattern_many_packed: existence parity ---
     let mut out_many = vec![0u8; n_cases];
-    assert!(
+    assert_eq!(
         solver.can_pc_pattern_many_packed(board, qbits, qlens, use_hold, &mut out_many),
-        "{label}: can_pc_pattern_many_packed returned false"
+        Ok(()),
+        "{label}: can_pc_pattern_many_packed failed"
     );
     assert_eq!(
         out_many, expected_can_pc,
@@ -1447,8 +1564,12 @@ fn initial_completed_middle_row_uses_normalized_legal_board_in_all_searches() {
     assert!(reference.can_pc_many_packed(initial, &queues, &lengths, true, &mut want));
     assert_eq!(got, want);
     assert_eq!(got[0], 1);
-    assert!(guarded.can_pc_pattern_many_packed(initial, &queues, &lengths, true, &mut got));
-    assert!(reference.can_pc_pattern_many_packed(initial, &queues, &lengths, true, &mut want));
+    guarded
+        .can_pc_pattern_many_packed(initial, &queues, &lengths, true, &mut got)
+        .unwrap();
+    reference
+        .can_pc_pattern_many_packed(initial, &queues, &lengths, true, &mut want)
+        .unwrap();
     assert_eq!(got, want);
     assert_eq!(got[0], 1);
 
@@ -1584,12 +1705,12 @@ fn set_prune_false_disables_column_run_reject_in_tall_pattern_dags() {
     let mut unpruned = PcSolver::new(5);
     unpruned.set_prune(false);
 
-    let (dag_pruned, _, _) = pruned.build_multiset_dag(initial_4p, &roots_4p);
-    let (dag_unpruned, _, _) = unpruned.build_multiset_dag(initial_4p, &roots_4p);
+    let (dag_pruned, _, _) = pruned.build_multiset_dag(initial_4p, &roots_4p).unwrap();
+    let (dag_unpruned, _, _) = unpruned.build_multiset_dag(initial_4p, &roots_4p).unwrap();
     assert!(dag_unpruned.nodes.len() > dag_pruned.nodes.len());
 
-    let (exist_pruned_4p, _, _) = pruned.build_existence_dag(initial_4p, &roots_4p);
-    let (exist_unpruned_4p, _, _) = unpruned.build_existence_dag(initial_4p, &roots_4p);
+    let (exist_pruned_4p, _, _) = pruned.build_existence_dag(initial_4p, &roots_4p).unwrap();
+    let (exist_unpruned_4p, _, _) = unpruned.build_existence_dag(initial_4p, &roots_4p).unwrap();
     assert!(exist_unpruned_4p.nodes.len() > exist_pruned_4p.nodes.len());
 
     // 3-piece variant (col 3 filled -> 12 empty cells) exercises the remaining==3 ExistDag branch.
@@ -1599,8 +1720,8 @@ fn set_prune_false_disables_column_run_reject_in_tall_pattern_dags() {
     }
     let q3 = [queue_codec::encode_queue_ascii("OIL").unwrap()];
     let roots_3p = PcSolver::pattern_multiset_roots(&q3, &[3], 3, false);
-    let (exist_pruned_3p, _, _) = pruned.build_existence_dag(initial_3p, &roots_3p);
-    let (exist_unpruned_3p, _, _) = unpruned.build_existence_dag(initial_3p, &roots_3p);
+    let (exist_pruned_3p, _, _) = pruned.build_existence_dag(initial_3p, &roots_3p).unwrap();
+    let (exist_unpruned_3p, _, _) = unpruned.build_existence_dag(initial_3p, &roots_3p).unwrap();
     assert!(exist_unpruned_3p.nodes.len() > exist_pruned_3p.nodes.len());
 }
 
@@ -1613,7 +1734,7 @@ fn geometry_budget_at_or_above_default_preserves_leaf_projection() {
     let qbits = [queue_codec::encode_queue_ascii("OII").unwrap()];
     let qlens = [3u8];
     let roots_set = PcSolver::pattern_multiset_roots(&qbits, &qlens, 3, false);
-    let (dag, roots, _) = solver.build_multiset_dag(initial, &roots_set);
+    let (dag, roots, _) = solver.build_multiset_dag(initial, &roots_set).unwrap();
     let trie = QueueTrie::new(&qbits, &qlens).unwrap();
 
     let (rows_default, stats_default) = geometry::collect_path_geometry(

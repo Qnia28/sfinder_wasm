@@ -1,6 +1,6 @@
 import { visitCaseSolutions } from "./pc-enumeration-engine.mjs";
 import { expandPatternSaveInputs, normalizeFinderPattern } from "./pattern.mjs";
-import { decodeAndValidate } from "./pc-input.mjs";
+import { decodeAndValidate, withBoardPatternLimitHint } from "./pc-input.mjs";
 import { popcount } from "./board.mjs";
 import { RUST_PIECE_ORDER, TETRIS_DISPLAY_ORDER } from "./pc-wasm-abi.mjs";
 import {
@@ -225,7 +225,7 @@ export function calculateSaves({
 }) {
   const { board } = decodeAndValidate(sourceFumen, clear);
   const normalizedPattern = normalizeFinderPattern(pattern);
-  const expanded = expandPatternSaveInputs(pattern);
+  const expanded = withBoardPatternLimitHint(pattern, { board, clear, useHold }, () => expandPatternSaveInputs(pattern));
   const {
     queues,
     baseSavedMasks,

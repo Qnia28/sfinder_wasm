@@ -1,4 +1,4 @@
-# Building sfinder-wasm 4.0.0
+# Building sfinder-wasm 4.0.1
 
 This guide applies to the source repository. The user distribution ZIP includes
 ready-to-use JavaScript, WASM and data assets; it excludes Rust source, build
@@ -57,12 +57,12 @@ and development-only documentation from `git archive`. After review,
 package the approved commit using the manifest from testing those exact bytes:
 
 ```sh
-python tools/package-release.py --commit APPROVED_COMMIT --version 4.0.0 \
+python tools/package-release.py --commit APPROVED_COMMIT --version 4.0.1 \
   --out RELEASE_DIR --tested-runtime tested-runtime.json --notes RELEASE_NOTES.md
 ```
 
 Replace `APPROVED_COMMIT` with the reviewed commit ID and `RELEASE_DIR` with
 a new directory outside the tracked source tree. The packager writes
-`sfinder-wasm-4.0.zip` without rebuilding binaries. Preserve the license notices
+`sfinder-wasm-4.0.1.zip` without rebuilding binaries. Preserve the license notices
 and supplied Eigen and HiGHS sources. Check `FILES.json` and `SHA256SUMS.txt`
 before publishing.

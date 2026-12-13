@@ -36,6 +36,7 @@ pub use movement::{
     reachable_placements_with_physics, tspin_kind_exact,
 };
 use movement::{MAX_X, MAX_Y, place_bits, reachable_placements_into_filtered};
+pub use pattern::PatternRunError;
 pub use piece::{Physics, Piece};
 use queue_trie::{LanguageCoverageScratch, QueueTrie, QueueTrieScratch};
 use std::hash::Hash;
@@ -195,6 +196,8 @@ pub struct PcSolver {
     pub probability_dag_hits: u64,
     pub probability_dag_bytes: usize,
     pub(crate) probability_dags: FastMap<pattern::ProbabilityKey, pattern::ProbabilityGeometry>,
+    #[cfg(any(test, feature = "research"))]
+    pattern_dag_limits: (usize, usize),
     height: u8,
     prune: bool,
     // Shared between solvers of different heights; see `share_legal_from`.
@@ -252,6 +255,8 @@ impl PcSolver {
             probability_dag_hits: 0,
             probability_dag_bytes: 0,
             probability_dags: FastMap::default(),
+            #[cfg(any(test, feature = "research"))]
+            pattern_dag_limits: pattern::DEFAULT_DAG_LIMITS,
             probe_node_limit: u64::MAX,
             probe_exhausted: false,
         }

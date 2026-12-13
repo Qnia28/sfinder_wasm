@@ -13,7 +13,7 @@ without requiring `sfinder.jar`, Python, or a server.
 
 ## Documentation map
 
-- [Upgrading from 3.3.1 to 4.0.0](RELEASE_NOTES.md) — input, Worker protocol and WASM ABI changes
+- [4.0.1 release notes](RELEASE_NOTES.md) / [Upgrading from 3.3.1](https://github.com/Qnia28/sfinder_wasm/blob/v4.0.0/RELEASE_NOTES.md)
 - [한국어 사용자 가이드](SFinder_User_Guide_KO.md) / [English User Guide](SFinder_User_Guide_EN.md)
 - [API Reference](docs/API_REFERENCE.md) — Worker and direct JS API contracts
 - [Save Expressions](docs/SAVE_EXPRESSIONS.md) — grammar and `saves` vs `minimals` semantics
@@ -27,6 +27,8 @@ without requiring `sfinder.jar`, Python, or a server.
 ## Supported operations
 
 All PC and Batch operations support target heights from **2 through 6 lines**.
+PC searches use **Jstris 180** rotations and kicks, matching the `sfinder-man`
+wrapper. Standalone SFinder defaults to SRS with 90° turns only.
 
 ### PC Worker (`src/pc-worker-runtime.mjs`)
 
@@ -67,6 +69,8 @@ src/vendor/ortools/*
 ```
 
 See [Deployment](docs/DEPLOYMENT.md) for browser bundling and COOP/COEP setup.
+To rebuild WASM, get `rust/` and `scripts/` from the [main branch](https://github.com/Qnia28/sfinder_wasm/tree/main).
+The distribution ZIP includes the compiled assets but omits these source directories.
 
 ## Quick start (Worker API)
 

@@ -8,12 +8,12 @@ impl PcSolver {
         qlens: &[u8],
         use_hold: bool,
         out: &mut [u8],
-    ) -> bool {
+    ) -> Result<(), PatternRunError> {
         if qbits.len() != qlens.len()
             || qbits.len() != out.len()
             || qlens.iter().any(|&len| len > 21)
         {
-            return false;
+            return Err(PatternRunError::InvalidInput);
         }
         out.fill(0);
         self.probability_paths = 0;
@@ -24,21 +24,21 @@ impl PcSolver {
         let total = self.height as u32 * 10;
         let empty = total.saturating_sub(initial.count_ones());
         if !empty.is_multiple_of(4) {
-            return true;
+            return Ok(());
         }
         let Some(start_board) = self.initial_search_board(initial) else {
-            return true;
+            return Ok(());
         };
         let req = (empty / 4) as u8;
         if req == 0 {
             if initial == full_board(self.height) {
                 out.fill(1);
             }
-            return true;
+            return Ok(());
         }
         let roots = Self::pattern_multiset_roots(qbits, qlens, req, use_hold);
         if roots.is_empty() {
-            return true;
+            return Ok(());
         }
         let mut sorted_roots: Vec<_> = roots.iter().copied().collect();
         sorted_roots.sort_unstable();
@@ -49,7 +49,9 @@ impl PcSolver {
                 let hit = &self.probability_dags[&key];
                 (std::sync::Arc::clone(&hit.dag), hit.roots.clone())
             } else {
-                let (dag, root_ids, _) = self.build_existence_dag(start_board, &roots);
+                let (dag, root_ids, _) = self
+                    .build_existence_dag(start_board, &roots)
+                    .ok_or(PatternRunError::DagLimitExceeded)?;
                 let bytes = dag.nodes.len() * std::mem::size_of::<FlatDagNode>()
                     + dag.edges.len() * std::mem::size_of::<ExistEdge>()
                     + dag.productive.len()
@@ -72,12 +74,10 @@ impl PcSolver {
                 (dag, root_ids)
             };
         if root_ids.is_empty() {
-            return true;
+            return Ok(());
         }
 
-        let Some(queue_trie) = QueueTrie::new(qbits, qlens) else {
-            return false;
-        };
+        let queue_trie = QueueTrie::new(qbits, qlens).ok_or(PatternRunError::InvalidInput)?;
         self.probability_paths =
             crate::order_language::OrderLanguage::path_count_exist(&dag, &root_ids);
         let use_compressed = self.probability_engine == 1
@@ -133,7 +133,7 @@ impl PcSolver {
                 }
             }
         }
-        true
+        Ok(())
     }
 
     /// Exact existence coverage per used-piece multiset (seven 4-bit counters).
@@ -145,35 +145,37 @@ impl PcSolver {
         qbits: &[u64],
         qlens: &[u8],
         use_hold: bool,
-    ) -> Option<Vec<(u32, Vec<u32>)>> {
+    ) -> Result<Vec<(u32, Vec<u32>)>, PatternRunError> {
         if qbits.len() != qlens.len()
             || qbits
                 .iter()
                 .zip(qlens)
                 .any(|(&bits, &len)| !Self::valid_packed_queue(bits, len))
         {
-            return None;
+            return Err(PatternRunError::InvalidInput);
         }
         self.trim_cache_between_requests();
         let initial = initial & board_mask(self.height);
         let empty = (self.height as u32 * 10).saturating_sub(initial.count_ones());
         // Match geometric enumeration's convention for a zero-placement PC.
         if empty == 0 || !empty.is_multiple_of(4) {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
         let Some(start_board) = self.initial_search_board(initial) else {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         };
         let req = (empty / 4) as u8;
         let roots = Self::pattern_multiset_roots(qbits, qlens, req, use_hold);
         if roots.is_empty() {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
-        let (dag, root_ids, root_counts) = self.build_existence_dag(start_board, &roots);
+        let (dag, root_ids, root_counts) = self
+            .build_existence_dag(start_board, &roots)
+            .ok_or(PatternRunError::DagLimitExceeded)?;
         if root_ids.is_empty() {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
-        let trie = QueueTrie::new(qbits, qlens)?;
+        let trie = QueueTrie::new(qbits, qlens).ok_or(PatternRunError::InvalidInput)?;
         let compressed = crate::order_language::OrderLanguage::build_separate_exist(
             &dag,
             &root_ids,
@@ -227,7 +229,7 @@ impl PcSolver {
                 output.push((counts, cases));
             }
         }
-        Some(output)
+        Ok(output)
     }
 
 }

@@ -1,4 +1,4 @@
-import { decoder } from "tetris-fumen";
+import { decodeSourceFumen } from "./pc-input.mjs";
 import { BatchReachability, batchQueuePrefixes, loadBatchWasm, validateCongruentLimit } from "./batch-wasm-backend.mjs";
 import { aggregateMasks, tilingKey } from "./batch-geometry.mjs";
 import { buildVariants } from "./batch-orders.mjs";
@@ -18,7 +18,7 @@ export function solutionFromOps(operations, comment = "") {
 }
 
 export function decodedTargets(sourceFumen, height) {
-  return decodedCoverTargets(decoder.decode(sourceFumen), height);
+  return decodedCoverTargets(decodeSourceFumen(sourceFumen), height);
 }
 
 export async function batchReachability(height, physics) {

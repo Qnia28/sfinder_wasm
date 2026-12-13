@@ -1,11 +1,21 @@
 use super::*;
+use crate::dag::EXIST_STATIC_EDGE_COUNT;
+
+#[inline]
+fn check_edge_limit(len: usize, max_edges: usize) -> Option<()> {
+    (len < max_edges).then_some(())
+}
 
 impl PcSolver {
     pub(crate) fn build_multiset_dag(
         &mut self,
         start_board: u64,
         roots: &FastSet<u32>,
-    ) -> (FlatDag, Vec<u32>, Vec<u32>) {
+    ) -> Option<(FlatDag, Vec<u32>, Vec<u32>)> {
+        let (max_nodes, max_edges) = self.pattern_dag_limits();
+        if roots.len() > max_nodes {
+            return None;
+        }
         let mut nodes = Vec::with_capacity(roots.len());
         let mut edges = Vec::new();
         let mut cur_layer: Vec<LayerNode> = Vec::with_capacity(roots.len());
@@ -59,6 +69,7 @@ impl PcSolver {
                             if let Some(pl) = opt_pl
                                 && pl.board == full
                             {
+                                check_edge_limit(edges.len(), max_edges)?;
                                 edges.push(DagEdge::new(
                                     TERMINAL_NODE,
                                     piece,
@@ -80,6 +91,7 @@ impl PcSolver {
                         );
                         for &pl in set.placements.iter() {
                             if pl.board == full {
+                                check_edge_limit(edges.len(), max_edges)?;
                                 edges.push(DagEdge::new(
                                     TERMINAL_NODE,
                                     piece,
@@ -117,6 +129,7 @@ impl PcSolver {
                             if self.can_finish_last_piece(pl.board, lp) {
                                 // 2-step terminal leaf: skip creating Stage-9 DAG nodes; the
                                 // final piece uniquely fills the remaining 4 empty original cells.
+                                check_edge_limit(edges.len(), max_edges)?;
                                 edges.push(DagEdge::new(
                                     terminal_last_piece_node(lp),
                                     piece,
@@ -150,7 +163,9 @@ impl PcSolver {
                             next_counts,
                             &mut next_layer,
                             &mut nodes,
-                        );
+                            max_nodes,
+                        )?;
+                        check_edge_limit(edges.len(), max_edges)?;
                         edges.push(DagEdge::new(
                             child,
                             piece,
@@ -191,7 +206,7 @@ impl PcSolver {
                 root_counts.push(counts);
             }
         }
-        (dag, root_ids, root_counts)
+        Some((dag, root_ids, root_counts))
     }
 
     // Compact existence-only order DAG for Chance and Saves. Uses 8-byte
@@ -201,7 +216,13 @@ impl PcSolver {
         &mut self,
         start_board: u64,
         roots: &FastSet<u32>,
-    ) -> (ExistDag, Vec<u32>, Vec<u32>) {
+    ) -> Option<(ExistDag, Vec<u32>, Vec<u32>)> {
+        let (max_nodes, max_edges) = self.pattern_dag_limits();
+        if EXIST_STATIC_NODE_COUNT as usize + roots.len() > max_nodes
+            || EXIST_STATIC_EDGE_COUNT > max_edges
+        {
+            return None;
+        }
         let (mut nodes, mut edges) = ExistDag::init_static_nodes();
         let mut cur_layer: Vec<LayerNode> = Vec::with_capacity(roots.len());
         let mut next_layer: Vec<LayerNode> = Vec::new();
@@ -251,6 +272,7 @@ impl PcSolver {
                     let p_idx = (item.remaining_counts.trailing_zeros() >> 2) as usize;
                     let piece = Piece::ALL[p_idx];
                     if self.can_finish_last_piece(item.board, piece) {
+                        check_edge_limit(edges.len(), max_edges)?;
                         edges.push(ExistEdge {
                             next: TERMINAL_NODE,
                             piece,
@@ -263,12 +285,14 @@ impl PcSolver {
                     let rest = item.remaining_counts - (1u32 << (a * 4));
                     let b = (rest.trailing_zeros() >> 2) as usize;
                     if (masks[a] & (1u8 << b)) != 0 {
+                        check_edge_limit(edges.len(), max_edges)?;
                         edges.push(ExistEdge {
                             next: exist_leaf_single(b),
                             piece: Piece::ALL[a],
                         });
                     }
                     if a != b && (masks[b] & (1u8 << a)) != 0 {
+                        check_edge_limit(edges.len(), max_edges)?;
                         edges.push(ExistEdge {
                             next: exist_leaf_single(a),
                             piece: Piece::ALL[b],
@@ -299,6 +323,7 @@ impl PcSolver {
                                 continue;
                             }
                             if self.can_finish_last_piece(pl.board, lp) {
+                                check_edge_limit(edges.len(), max_edges)?;
                                 edges.push(ExistEdge {
                                     next: exist_leaf_single(lp_idx),
                                     piece,
@@ -359,13 +384,15 @@ impl PcSolver {
                                         &mut next_layer,
                                         &mut nodes,
                                         &mut edges,
-                                    );
+                                    )?;
                                     continue;
                                 }
                             };
                             let allow_ab = (union_masks[a] & (1u8 << b)) != 0;
                             let allow_ba = a != b && (union_masks[b] & (1u8 << a)) != 0;
-                            push_exist_pair_leaf(&mut edges, piece, a, b, allow_ab, allow_ba);
+                            push_exist_pair_leaf(
+                                &mut edges, piece, a, b, allow_ab, allow_ba, max_edges,
+                            )?;
                             continue;
                         }
 
@@ -382,7 +409,7 @@ impl PcSolver {
                             &mut next_layer,
                             &mut nodes,
                             &mut edges,
-                        );
+                        )?;
                     }
                 } else {
                     let expected_cells = (remaining - 1) as u32 * 4;
@@ -406,8 +433,10 @@ impl PcSolver {
                                 next_counts,
                                 &mut next_layer,
                                 &mut nodes,
-                            );
+                                max_nodes,
+                            )?;
                             if !edges[piece_edge_start..].iter().any(|e| e.next == child) {
+                                check_edge_limit(edges.len(), max_edges)?;
                                 edges.push(ExistEdge { next: child, piece });
                             }
                         }
@@ -444,7 +473,7 @@ impl PcSolver {
                 root_counts.push(counts);
             }
         }
-        (dag, root_ids, root_counts)
+        Some((dag, root_ids, root_counts))
     }
 
     // Stage-7 placements for `piece` when the Stage-8 pair masks are not all
@@ -464,7 +493,8 @@ impl PcSolver {
         next_layer: &mut Vec<LayerNode>,
         nodes: &mut Vec<FlatDagNode>,
         edges: &mut Vec<ExistEdge>,
-    ) {
+    ) -> Option<()> {
+        let (max_nodes, max_edges) = self.pattern_dag_limits();
         let piece_edge_start = edges.len();
         let mut allow_ab = false;
         let mut allow_ba = false;
@@ -482,15 +512,17 @@ impl PcSolver {
                 }
                 continue;
             }
-            let child = next_table.get_or_insert(pl.board, next_counts, next_layer, nodes);
+            let child =
+                next_table.get_or_insert(pl.board, next_counts, next_layer, nodes, max_nodes)?;
             if !edges[piece_edge_start..].iter().any(|e| e.next == child) {
+                check_edge_limit(edges.len(), max_edges)?;
                 edges.push(ExistEdge { next: child, piece });
             }
         }
         if allow_ab && (a == b || allow_ba) {
             edges.truncate(piece_edge_start);
         }
-        push_exist_pair_leaf(edges, piece, a, b, allow_ab, allow_ba);
+        push_exist_pair_leaf(edges, piece, a, b, allow_ab, allow_ba, max_edges)
     }
 }
 
@@ -502,7 +534,8 @@ fn push_exist_pair_leaf(
     b: usize,
     allow_ab: bool,
     allow_ba: bool,
-) {
+    max_edges: usize,
+) -> Option<()> {
     let next = if allow_ab && (a == b || allow_ba) {
         if a == b {
             exist_leaf_pair_ordered(a, a)
@@ -514,7 +547,9 @@ fn push_exist_pair_leaf(
     } else if allow_ba {
         exist_leaf_pair_ordered(b, a)
     } else {
-        return;
+        return Some(());
     };
+    check_edge_limit(edges.len(), max_edges)?;
     edges.push(ExistEdge { next, piece });
+    Some(())
 }

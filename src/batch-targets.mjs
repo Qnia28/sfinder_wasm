@@ -130,7 +130,7 @@ function staticPageTargets(page, height) {
 }
 
 export function decodedCoverTargets(pages, height) {
-  if (!pages.length) throw new Error('input Fumen has no pages');
+  if (!pages.length) throw new Error('sourceFumen contains no pages');
   const targets = [];
 
   for (let start = 0; start < pages.length;) {

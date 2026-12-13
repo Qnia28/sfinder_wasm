@@ -1,5 +1,5 @@
 // Original sfinder-wasm adapter, Apache-2.0. Runtime notices: third_party/.
-import { spawnModuleWorker } from './worker-bridge.mjs';
+import { deserializeWorkerError, spawnModuleWorker } from './worker-bridge.mjs';
 
 export const CPSAT_SIZE_PARAMETERS = Object.freeze({
   numWorkers: 2, subsolvers: Object.freeze(['max_lp']), randomSeed: 1,
@@ -15,9 +15,12 @@ export function isCpsatSupported() {
     && globalThis.crossOriginIsolated !== false;
 }
 
-export function assertCpsatSupported() {
+export function assertCpsatSupported(optionName = 'sizeSolver') {
   if (!isCpsatSupported()) {
-    throw new Error('CP-SAT requires WebAssembly JSPI, SharedArrayBuffer and browser cross-origin isolation. Use sizeSolver="auto", "rust", or "highs"; in browsers enable COOP/COEP, or in Node enable --experimental-wasm-stack-switching.');
+    const alternatives = optionName === 'qualitySolver'
+      ? 'qualitySolver="auto" or "rust"'
+      : 'sizeSolver="auto", "rust", or "highs"';
+    throw new Error(`CP-SAT requires WebAssembly JSPI, SharedArrayBuffer and browser cross-origin isolation. Use ${alternatives}; in browsers enable COOP/COEP, or in Node enable --experimental-wasm-stack-switching.`);
   }
 }
 
@@ -29,7 +32,7 @@ export async function solveKernelSizeWithCpsat(kernel, { signal = null } = {}) {
   const reply = new Promise((accept, fail) => { resolve = accept; reject = fail; });
   const worker = await spawnModuleWorker(new URL('./cpsat-size.worker.mjs', import.meta.url), {
     browserWorker: () => new Worker(new URL('./cpsat-size.worker.mjs', import.meta.url), {type: 'module'}),
-    onMessage: data => data.error ? reject(new Error(data.error)) : resolve(data.result),
+    onMessage: data => data.error ? reject(deserializeWorkerError(data.error)) : resolve(data.result),
     onError: reject,
     onExit: code => reject(new Error('CP-SAT worker exited before a result: ' + code)),
     decodeErrorMessage: 'CP-SAT result could not be decoded',

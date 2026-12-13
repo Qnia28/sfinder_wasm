@@ -1,5 +1,14 @@
 use super::*;
 
+// Keep in sync with PatternSearchLimitError in pc-wasm-abi.mjs.
+pub(crate) const DEFAULT_DAG_LIMITS: (usize, usize) = (36_000_000, 120_000_000);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PatternRunError {
+    InvalidInput,
+    DagLimitExceeded,
+}
+
 // Compact 16-byte layer entry (zero padding) for board-sorted BFS layers.
 #[derive(Clone, Copy, Debug)]
 struct LayerNode {
@@ -60,7 +69,8 @@ impl LayerStateTable {
         remaining_counts: u32,
         next_layer: &mut Vec<LayerNode>,
         nodes: &mut Vec<FlatDagNode>,
-    ) -> u32 {
+        max_nodes: usize,
+    ) -> Option<u32> {
         // Keep load factor <= 62.5% (5/8) for short linear probes.
         if (next_layer.len() + 1) * 8 > self.slots.len() * 5 {
             self.grow(next_layer);
@@ -69,6 +79,9 @@ impl LayerStateTable {
         loop {
             let entry = self.slots[pos];
             if entry == u32::MAX {
+                if nodes.len() >= max_nodes {
+                    return None;
+                }
                 let idx = next_layer.len() as u32;
                 let id = nodes.len() as u32;
                 self.slots[pos] = idx;
@@ -78,11 +91,11 @@ impl LayerStateTable {
                     node_id: id,
                 });
                 nodes.push(FlatDagNode::default());
-                return id;
+                return Some(id);
             }
             let existing = next_layer[entry as usize];
             if existing.board == board && existing.remaining_counts == remaining_counts {
-                return existing.node_id;
+                return Some(existing.node_id);
             }
             pos = (pos + 1) & self.mask;
         }
@@ -96,6 +109,22 @@ pub(crate) struct ProbabilityGeometry {
 pub(crate) type ProbabilityKey = (u64, Vec<u32>);
 
 impl PcSolver {
+    #[inline]
+    fn pattern_dag_limits(&self) -> (usize, usize) {
+        #[cfg(any(test, feature = "research"))]
+        {
+            self.pattern_dag_limits
+        }
+        #[cfg(not(any(test, feature = "research")))]
+        DEFAULT_DAG_LIMITS
+    }
+
+    #[cfg(any(test, feature = "research"))]
+    pub fn set_pattern_dag_limits(&mut self, max_nodes: usize, max_edges: usize) {
+        self.clear_probability_session();
+        self.pattern_dag_limits = (max_nodes, max_edges);
+    }
+
     pub fn clear_probability_session(&mut self) {
         self.probability_dags.clear();
         self.probability_dag_bytes = 0;
