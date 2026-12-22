@@ -22,12 +22,19 @@ No Java `solution-finder` runtime is required by sfinder-wasm.
 
 ### knewjade/tetris-fumen 1.1.3
 
-- Role: JavaScript Fumen encode/decode dependency.
+- Role: bundled JavaScript Fumen encoder and decoder.
 - License: MIT.
 - Notice: `third_party/tetris-fumen.LICENSE`.
+- Adapted files: `src/vendor/tetris-fumen/index.mjs` and `src/vendor/tetris-fumen/lib/*.mjs`.
 - Upstream: https://github.com/knewjade/tetris-fumen
+- Source: [npm package 1.1.3](https://registry.npmjs.org/tetris-fumen/-/tetris-fumen-1.1.3.tgz).
 
-The npm dependency is pinned to `1.1.3` in `package.json`/`package-lock.json`.
+The distributed JavaScript was converted from CommonJS to ES modules with
+named and default exports. `lib/buffer.mjs` uses a read cursor instead of
+shifting the array on every read, making the decoder's input scan linear.
+`lib/inner_field.mjs` initializes an empty `PlayField` with `Array.prototype.fill`
+instead of allocating and mapping a temporary array. The adapted code remains
+under the upstream MIT license.
 
 ### OctupusTea/py-fumen-util 0.3.0
 
@@ -49,7 +56,7 @@ license.
 
 ### HiGHS 1.15.1
 
-- Role: exact MIP backend for `minimals` and `per-save-minimals`, selected explicitly or as the automatic fallback on wide kernels.
+- Role: exact MIP backend for `minimals` and `per-save-minimals`, selected explicitly or when the runtime lacks CP-SAT support (wide kernels and handoffs after 2,000,000 Rust states).
 - License: MIT for the main HiGHS codebase.
 - Main notice: `third_party/HiGHS.LICENSE`.
 - Upstream third-party notice: `third_party/HiGHS-THIRD_PARTY_NOTICES.md`.

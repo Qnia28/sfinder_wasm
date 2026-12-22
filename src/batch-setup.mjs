@@ -1,7 +1,6 @@
 import { decodeSourceFumen } from "./pc-input.mjs";
 import { BatchReachability, batchQueuePrefixes, loadBatchWasm, validateCongruentLimit } from "./batch-wasm-backend.mjs";
 import { aggregateMasks, tilingKey } from "./batch-geometry.mjs";
-import { buildVariants } from "./batch-orders.mjs";
 import { decodedCoverTargets } from "./batch-targets.mjs";
 import { PIECE_CODE, RUST_PIECE_ORDER, solutionKey } from "./pc-wasm-abi.mjs";
 import { createWasmSolver } from "./pc-wasm-backend.mjs";
@@ -77,38 +76,26 @@ export function findCongruentSolutions({
   base,
   fill,
   queues,
-  height = 4,
   reachability,
   useHold = true,
   maxSolutions = 20000,
-  keepVariants = true,
   getQueuePrefixes,
 }) {
   validateCongruentLimit(maxSolutions);
   const pieceCount = popcountBigInt(fill) / 4;
-  let projected = false;
   const solutions = reachability.congruent({
     base, fill, queues, useHold, maxSolutions,
     projectLongQueues() {
-      projected = true;
       const length = Math.floor(pieceCount) + (useHold ? 1 : 0);
       return (getQueuePrefixes ?? createCongruentQueuePrefixes(queues))(length);
     },
   });
   return solutions.map(({ operations, orders }) => {
     const preferred = orders.includes("ZIS") ? "ZIS" : [...orders].sort().at(-1);
-    let variants;
-    // Match the reported order list to the requested variants.
-    if (projected && keepVariants) {
-      const valid = new Set(orders);
-      variants = buildVariants({ base, operations, height, reachability }).filter(variant => valid.has(variant.order));
-      orders = [...new Set(variants.map(variant => variant.order))];
-    }
     return {
       operations,
       masks: aggregateMasks(operations),
       orders,
-      ...(keepVariants && variants ? { variants } : {}),
       comment: preferred,
       key: tilingKey(operations),
     };

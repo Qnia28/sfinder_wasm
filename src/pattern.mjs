@@ -2,8 +2,6 @@ import { TETRIS_DISPLAY_ORDER } from "./pc-wasm-abi.mjs";
 
 const ALL = TETRIS_DISPLAY_ORDER;
 export const MAX_PATTERN_CASES = 1000000;
-export const PIECE_ORDER=ALL;
-
 
 export class PatternExpansionError extends RangeError {
   constructor(limit, hint = '') {
@@ -33,6 +31,7 @@ export function normalizeFinderPattern(pattern){
   // cannot become a different, accidentally valid finder expression.
   parsePattern(pattern);
   return pattern
+    .replace(/[\r\n]+/g,';')
     .replace(/\*!(?=\s*(?:\{|,|;|$))/g,'*p7')
     .replace(/\[\^([TILJSZO]+)\]/gi,(_,s)=>`[${complement(new Set(s.toUpperCase()))}]`);
 }
@@ -171,7 +170,7 @@ export function parsePattern(pattern){
   if(typeof pattern!=='string'||!pattern.trim())throw new PatternSyntaxError('pattern is empty');
   // SFinder treats semicolon-separated definitions like separate pattern-file lines.
   // Empty lines are ignored, but all non-empty branches must have the same depth.
-  const branchSources=pattern.split(';').map(x=>x.trim()).filter(Boolean);
+  const branchSources=pattern.split(/[;\r\n]+/).map(x=>x.trim()).filter(Boolean);
   if(!branchSources.length)throw new PatternSyntaxError('pattern is empty');
   const branches=branchSources.map((source,index)=>parseBranch(source,index));
   const depth=branches[0].depth;

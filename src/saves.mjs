@@ -72,11 +72,15 @@ export function prepareSaveCase(queue,analysis){
 }
 
 export function unusedPiecePrepared(queueCounts,solutionCounts){
-  let saved=null,total=0;
+  return ORDER[unusedPieceIndex(queueCounts,0,solutionCounts)];
+}
+
+export function unusedPieceIndex(queueCounts,base,solutionCounts){
+  let saved=-1,total=0;
   for(let oi=0;oi<7;oi++){
-    const remaining=queueCounts[oi]-solutionCounts[oi];
+    const remaining=queueCounts[base+oi]-solutionCounts[oi];
     if(remaining<0)throw new Error(`solution uses more ${ORDER[oi]} pieces than queue provides`);
-    if(remaining){total+=remaining;saved=ORDER[oi]}
+    if(remaining){total+=remaining;saved=oi}
   }
   if(total!==1)throw new Error(`expected exactly one saved piece, got ${total}`);
   return saved;
@@ -97,17 +101,21 @@ function containsSubsequence(save,want){let i=0;for(const p of save){if(p===want
 // These opaque keys are shared by saves and minimals and must not be bit-decoded
 // by callers; use saveMultiplicityCodeToString().
 export function savedMultiplicityCodePrepared(caseMeta,solutionCounts){
+  return savedMultiplicityCode(caseMeta.queueCounts,0,caseMeta.baseSavedMask,solutionCounts);
+}
+
+export function savedMultiplicityCode(queueCounts,base,baseSavedMask,solutionCounts){
   let code=0;
   for(let oi=0;oi<7;oi++){
-    const remaining=caseMeta.queueCounts[oi]-solutionCounts[oi];
+    const remaining=queueCounts[base+oi]-solutionCounts[oi];
     if(remaining<0)throw new Error(`solution uses more ${ORDER[oi]} pieces than queue provides`);
-    const count=((caseMeta.baseSavedMask&(1<<oi))?1:0)+remaining;
+    const count=((baseSavedMask&(1<<oi))?1:0)+remaining;
     if(count>7){
       let exact='';
       for(let i=0;i<7;i++){
-        const unused=caseMeta.queueCounts[i]-solutionCounts[i];
+        const unused=queueCounts[base+i]-solutionCounts[i];
         if(unused<0)throw new Error(`solution uses more ${ORDER[i]} pieces than queue provides`);
-        exact+=ORDER[i].repeat(unused+((caseMeta.baseSavedMask&(1<<i))?1:0));
+        exact+=ORDER[i].repeat(unused+((baseSavedMask&(1<<i))?1:0));
       }
       return exact;
     }
@@ -126,10 +134,7 @@ export function saveMultiplicityCodeToString(code){
   return out;
 }
 
-// Queue-level save expressions are parsed independently from the scalar
-// minimals predicate below.  The syntax tree represents the observable
-// ezsaves percent behavior without reusing the historical Python parser's
-// stack representation or control flow.
+// Saves and Minimals share the parser but evaluate conjunctions differently.
 function tokenizeSaveOutcomeExpression(source){
   // Whitespace is insignificant only outside regex literals. In particular,
   // T I is one multiplicity atom, not two adjacent expressions.
@@ -363,6 +368,22 @@ export function compileMinimalsFastSaveFilter(expr){
   return code=>typeof code==='number'?fastNum(code):fallback(code);
 }
 
+function compileMaskTerms(node,compile){
+  const terms=node.terms.map(term=>({...term,run:compile(term.expression)}));
+  return(universe,codes,toString)=>{
+    let current=0;
+    for(const term of terms){
+      let matched=term.run(universe,codes,toString);
+      if(term.complement)matched=universe&~matched;
+      if(term.absenceTest)matched=matched?0:universe;
+      if(term.connector==='and')current=current&&matched?current|matched:0;
+      else if(term.connector==='or')current|=matched;
+      else current=matched;
+    }
+    return current;
+  };
+}
+
 // Queue-level boolean evaluator over a queue's outcome codes array. Uses a
 // 31-bit mask with zero Set allocations when outcomes.length <= 31 and avoids
 // string conversion on non-regex atoms while keeping lazy regex error timing.
@@ -371,7 +392,7 @@ export function compileSaveOutcomeCodePredicate(expr){
   const ast=compileSaveOutcomeAst(expression);
   const compile=node=>{
     if(node.kind==='regex'){
-      return(codes,toString)=>{
+      return(_universe,codes,toString)=>{
         const re=node.regex??=new RegExp(node.value);
         let mask=0;
         for(let i=0;i<codes.length;i++)if(re.test(toString(codes[i])))mask|=1<<i;
@@ -381,7 +402,7 @@ export function compileSaveOutcomeCodePredicate(expr){
     if(node.kind==='match'){
       const numCheck=compileMatchCodeChecks(node.value);
       const want=node.value;
-      return(codes,toString)=>{
+      return(_universe,codes,toString)=>{
         let mask=0;
         for(let i=0;i<codes.length;i++){
           const c=codes[i];
@@ -393,32 +414,14 @@ export function compileSaveOutcomeCodePredicate(expr){
         return mask;
       };
     }
-    const terms=node.terms.map(term=>({
-      run:compile(term.expression),
-      complement:term.complement,
-      absenceTest:term.absenceTest,
-      connector:term.connector,
-    }));
-    return(codes,toString,universe)=>{
-      let current=0;
-      for(let i=0;i<terms.length;i++){
-        const term=terms[i];
-        let matched=term.run(codes,toString,universe);
-        if(term.complement)matched=universe&~matched;
-        if(term.absenceTest)matched=matched?0:universe;
-        if(term.connector==='and')current=current&&matched?current|matched:0;
-        else if(term.connector==='or')current|=matched;
-        else current=matched;
-      }
-      return current;
-    };
+    return compileMaskTerms(node,compile);
   };
   const runMask=compile(ast);
   return(codes,toString)=>{
     const n=codes.length;
     if(n<=31){
       const universe=n===31?0x7fffffff:(1<<n)-1;
-      return runMask(codes,toString,universe)!==0;
+      return runMask(universe,codes,toString)!==0;
     }
     const set=new Set();
     for(let i=0;i<n;i++)set.add(toString(codes[i]));
@@ -453,19 +456,7 @@ export function compileSaveOutcomeMaskExpression(expr){
           return universe&matches;
         };
       }
-      const terms=node.terms.map(term=>({...term,run:compile(term.expression)}));
-      return universe=>{
-        let current=0;
-        for(const term of terms){
-          let matched=term.run(universe);
-          if(term.complement)matched=universe&~matched;
-          if(term.absenceTest)matched=matched?0:universe;
-          if(term.connector==='and')current=current&&matched?current|matched:0;
-          else if(term.connector==='or')current|=matched;
-          else current=matched;
-        }
-        return current;
-      };
+      return compileMaskTerms(node,compile);
     };
     return compile(ast);
   };

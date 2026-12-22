@@ -6,9 +6,8 @@ import { calculateSaves } from "./saves-feature.mjs";
 import { solveSingleQueueFeature } from "./pc-solve.mjs";
 import { keyedRetryableLoader } from "./promise-utils.mjs";
 import { createWasmSolver, resetPcWasmInstance } from "./pc-wasm-backend.mjs";
-import { UnsupportedClearHeightError, validateClearHeight } from "./pc-input.mjs";
-
-const PC_KINDS = new Set(['path', 'chance', 'saves', 'minimals', 'per-save-minimals', 'solve-one', 'solve-all', 'per-save-all']);
+import { UnsupportedClearHeightError, validateBooleanOption, validateClearHeight } from "./pc-input.mjs";
+import { PC_INPUT_KEYS, validateWorkerInput } from "./worker-input.mjs";
 
 // Latest construction attempt per height, recorded when its factory starts.
 const attempts = new Map();
@@ -93,8 +92,9 @@ function rejectLegacyPcRequest({ kind, input }) {
 
 export async function runPcWorkerRequest(request, emitProgress = null) {
   rejectLegacyPcRequest(request);
-  if (!PC_KINDS.has(request.kind)) throw new Error(`unknown request ${request.kind}`);
-  const clear = validateClearHeight(request.input?.clear ?? 4);
+  validateWorkerInput(PC_INPUT_KEYS, request.kind, request.input);
+  validateBooleanOption("useHold", request.input.useHold);
+  const clear = validateClearHeight(request.input.clear ?? 4);
   try {
     const solver = await solverByHeight(clear);
     emitProgress?.('ready', { clear });

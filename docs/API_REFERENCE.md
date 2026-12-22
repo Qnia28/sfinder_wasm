@@ -54,6 +54,34 @@ const result = await runPcWorkerRequest({kind, input});
 The dispatcher loads/reuses the correct WASM solver for the requested target
 height. `getPcSolver(clear)` returns the cached PC solver. The Batch equivalent of the dispatcher is `runBatchWorkerRequest()` in `src/batch-worker-runtime.mjs`.
 
+### Allowed Worker input keys
+
+Pass an object as `input` (not `null`, an array or a primitive; otherwise `TypeError`).
+Both dispatchers reject extra keys with `RangeError: unknown option 'key' for 'kind'`,
+even when the value is `undefined`. The [4.0 migration messages](#rejected-331-names)
+take precedence. Keep application metadata outside `input` and pass `signal` and
+`onProgress` in the third argument to `client.request`.
+
+| Worker | `kind` | Allowed keys in `input` |
+|---|---|---|
+| PC | `path` | `sourceFumen`, `pattern`, `clear`, `useHold` |
+| PC | `chance` | `sourceFumen`, `pattern`, `clear`, `useHold`, `outputMode`, `maxBatchPrefixes` |
+| PC | `saves` | `sourceFumen`, `pattern`, `clear`, `useHold`, `wantedSave` |
+| PC | `minimals` | `sourceFumen`, `pattern`, `clear`, `useHold`, `wantedSave`, `sizeSolver`, `quality`, `qualitySolver`, `qualityTuning`, `telemetry` |
+| PC | `per-save-minimals` | `sourceFumen`, `pattern`, `clear`, `useHold`, `title`, `sizeSolver`, `quality`, `qualitySolver`, `qualityTuning`, `telemetry`, `qualityWorkers` |
+| PC | `solve-one` | `sourceFumen`, `pattern`, `clear`, `useHold`, `title` |
+| PC | `solve-all` | `sourceFumen`, `pattern`, `clear`, `useHold`, `title` |
+| PC | `per-save-all` | `sourceFumen`, `pattern`, `clear`, `useHold`, `title` |
+| Batch | `cover` | `sourceFumen`, `pattern`, `clear`, `useHold`, `mode`, `mirror`, `outputMode`, `maxBatchPrefixes` |
+| Batch | `cover-percent` | `sourceFumen`, `pattern`, `clear`, `useHold`, `mode`, `mirror`, `outputMode`, `maxBatchPrefixes`, `coverPattern`, `percentPattern` |
+| Batch | `congruent` | `sourceFumen`, `pattern`, `clear`, `useHold`, `blueGarbage`, `maxSolutions` |
+| Batch | `congruent-cover` | `sourceFumen`, `pattern`, `clear`, `useHold`, `mode`, `mirror`, `outputMode`, `maxBatchPrefixes`, `blueGarbage`, `maxSolutions` |
+
+The key lists apply only to Worker requests, including direct dispatcher calls.
+Both Worker and direct feature calls require booleans for `useHold` (default `true`),
+`blueGarbage` and `mirror` (default `false`). Omission or `undefined` selects the
+default; strings, numbers and `null` throw `RangeError`.
+
 ### Worker protocol v2
 
 For either client, pass `onProgress` **in the request options**, alongside `signal`:
@@ -92,10 +120,18 @@ a queued request leaves the active one running.
 | Operation | PC WASM exports |
 |---|---|
 | Reduce the coverage matrix | `solver_cover_kernelize`; `solver_cover_kernel_case_count`, `solver_cover_kernel_entry_count`, `solver_cover_kernel_solution_count`, `solver_cover_kernel_forced_count`; `solver_cover_kernel_offsets_ptr`, `solver_cover_kernel_ids_ptr`, `solver_cover_kernel_solution_ids_ptr`, `solver_cover_kernel_forced_ptr` |
-| Prove cover size or size and quality together | `solver_cover_size`, `solver_cover_optimal` |
+| Prove cover size or size and quality together | `solver_cover_size`, `solver_cover_size_bounded`, `solver_cover_optimal` |
 | Optimize at proven size or refine a witness | `solver_cover_quality_at_size`, `solver_cover_refine_2x2` |
 | Read results | `solver_cover_selected`, `solver_cover_quality_len`, `solver_cover_quality`, `solver_cover_searched_states` |
 | Read completed threshold levels (research WASM only) | `solver_cover_proven_prefix_len`, `solver_cover_proven_prefix` |
+
+`solver_cover_size_bounded(ptr, offsets, caseCount, ids, entryCount, solutionCount,
+stateBudget)` visits at most `stateBudget` states (`0` means unlimited). Read the
+return value as unsigned: the proven minimum K, `0xfffffffe` if the proof needs
+more states, or `0xffffffff` on error. On budget exhaustion the solver clears
+the selection and records the visit count in `solver_cover_searched_states`.
+`solver_cover_size` keeps its six arguments and has no state limit. Both use
+the same memo table limit described under [minimals](#minimals).
 
 Use `solver_cover_quality_at_size(ptr, offsets, caseCount, ids, qualities,
 entryCount, solutionCount, coverSize, seed, seedCount, locked, lockedCount,
@@ -128,7 +164,7 @@ allocations survive release. Batch WASM has no ABI change.
 ```
 
 - `sourceFumen`: PC commands read the first page, including its active piece if locked (`lock` is not `false`).
-- `pattern`: SFinder queue pattern, except exact single-queue commands. Direct pattern expansion has a default 1,000,000-concrete-case safety cap; low-level callers may pass an explicit `maxCases` to the pattern API.
+- `pattern`: SFinder queue pattern, except exact single-queue commands. In PC and Batch patterns, `;`, LF, CR and CRLF separate branches. Empty branches are ignored. Nonempty branches must have equal queue length (`PatternSyntaxError`). `normalizedPattern` uses `;` for line breaks; the original input is preserved in `pattern`. Direct pattern expansion has a default 1,000,000-concrete-case safety cap; low-level callers may pass an explicit `maxCases` to the pattern API.
 - `clear`: integer target height from 2 through 6.
 - `useHold`: whether Hold is available.
 
@@ -143,6 +179,12 @@ PC commands reject Fumens with occupied cells above the target height. In the
 low-level PC solver's raw bitboard representation, only the lowest `10 * height`
 bits represent cells; higher bits are ignored by the search.
 
+For `path`, `chance` (both modes), `saves` and `minimals`, count empty cells
+in the bottom `clear` rows before deleting complete rows. The count must be a
+positive multiple of four, and each branch must supply at least `empty / 4`
+pieces. Violations throw `RangeError` before expansion. A valid search with
+no solutions still yields zero solutions or 0% (`minimals` throws as below).
+
 ## path
 
 Input: common PC inputs.
@@ -151,6 +193,10 @@ Input: common PC inputs.
 least one concrete pattern case. Internally it chooses a scalar cached path or
 the packed pattern WASM backend; this dispatch is not part of the public result
 semantics.
+
+`path` counts identical cell layouts by piece type once. SFinder can count
+different placement histories for the same layout separately, so `solutionCount`
+may differ slightly.
 
 The output Fumen contains one page per distinct solution. Pages are sorted by
 coverage descending; equal-coverage solutions use canonical ASCII key order (`compareStableKeys`, locale-independent) as a
@@ -249,12 +295,14 @@ See [Save expressions](SAVE_EXPRESSIONS.md).
 
 | Input | Values and behavior |
 |---|---|
-| `sizeSolver` | `'auto'` (default), `'rust'`, `'highs'`, `'cpsat'`. Automatic selection uses Rust for compact kernels and OR-Tools CP-SAT when residual cases ≥ 200, candidates ≥ 112 and entries ≥ 2200. If CP-SAT capabilities are missing, auto uses HiGHS for a wide kernel; explicit CP-SAT reports an error. See [runtime requirements](../ORTOOLS_INTEGRATION_AND_LICENSE.md). |
+| `sizeSolver` | `'auto'` (default), `'rust'`, `'highs'`, `'cpsat'`. Auto sends wide kernels (residual cases ≥ 200, candidates ≥ 112 and entries ≥ 2200) directly to OR-Tools CP-SAT. For compact kernels it starts in Rust. If 2,000,000 visited states do not suffice, CP-SAT proves K from the same kernel. In both cases auto uses HiGHS when CP-SAT is unavailable; explicit `'cpsat'` reports an error. See [runtime requirements](../ORTOOLS_INTEGRATION_AND_LICENSE.md). |
 | `quality` | `'bounded'` (default): attempt a quality proof within state budgets, then refine if needed. Hard kernels skip the quality proof and go straight to 2↔2 improvement (`refined-hard-kernel`). `'optimal'`: prove optimal placement quality. `'refine'`: use local 2↔2 improvement without running the bounded proof stages. |
 | `qualitySolver` | `'auto'` (default) can hand off from Rust to CP-SAT; `'rust'` uses a Rust probe and threshold proof; `'integrated'` and `'threshold'` select those Rust proof engines directly; `'cpsat'` selects CP-SAT directly. Explicit choices require `quality: 'optimal'` (`RangeError`) and are intended for diagnostics and comparisons. Without automatic handoff they can be hundreds of times slower than `'auto'`. |
 | `telemetry` | `false` (default), `'timing'` or `'trace'`. Trace adds detailed bounded-search matrix and witness data. `true` is invalid. |
 
-The same quality default applies to `solveMinimumCoverAsync`, `solveStagedCoverAsync` and `calculatePerSaveMinimalsFromBoardAsync`. Even before quality optimization, proving K for `minimals` or `per-save-minimals` can take several minutes or more on 5–6-line boards with many solutions. Optimal proofs have no built-in deadline. Pass an `AbortSignal` as `signal` to the worker client for cancellation.
+Explicit `sizeSolver: 'rust'` runs without a state limit or handoff. Rust stops saving new states when the estimated memory for the size search's memo table, including keys and overlapping tables during growth, would exceed 512 MiB. Search remains exact but may take much longer. This limit applies to the table, not total memory. Proving K for `minimals` or `per-save-minimals` can take several minutes or more on 5–6-line boards with many solutions.
+
+The same quality default applies to `solveMinimumCoverAsync`, `solveStagedCoverAsync` and `calculatePerSaveMinimalsFromBoardAsync`. Even when K is proved quickly, `quality: 'optimal'` has no built-in deadline and can take more than 15 minutes with hundreds of unforced candidates and dozens of unfilled slots. Use `'bounded'` or `'refine'` to limit time spent on quality. Pass an `AbortSignal` as `signal` to the worker client for cancellation.
 
 After the initial probe, an automatic optimal proof with CP-SAT available uses the first matching handoff tier. Here `u` and `d` are unforced candidates and unforced slots in the original matrix. A hard kernel meets the wide-kernel thresholds above or has at least 650 residual cases, 105 candidates and 6000 entries.
 
@@ -269,7 +317,10 @@ Round quotients down; zero entries select the upper limit. A completed Rust proo
 
 The worker returns `pattern` (input), `normalizedPattern` (finder syntax), `total`, `success` (cases covered after filtering), `minimalCount`, `coverageCounts`, `fumen`, `qualityProven` and `diagnostics`. `qualityProven` describes the quality proof only; a false value never makes K approximate. Lower-level JS calculations also expose the `qualityVector`.
 
-If no case has a qualifying solution, `minimals` throws `Error('no minimal')`.
+If no case qualifies, `minimals` throws `Error` with one of two messages:
+
+- `no minimal: no PC solutions found for the given board and pattern`
+- `no minimal: no PC solutions matched wantedSave (...)` when the filter excludes every solution.
 
 ### Expert tuning: `qualityTuning`
 
@@ -576,7 +627,8 @@ colored drawing, including that page's operation. Identical reassembled
 drawings appear once. Solve uses the bottom `clear` rows of each drawing as
 gray cells, not the last field of a continuous history. Empty cells must be
 divisible by four, and the percent queue must contain enough pieces to fill
-them. A short **cover** queue can instead give 0% coverage. Both output modes
+them. A filled drawing (zero empty cells) is allowed in both modes.
+A short **cover** queue can instead give 0% coverage. Both output modes
 rank by Solve and return the colored drawings. `mirror: true` includes the
 mirrored targets. When several decompositions or a symmetric mirror produce
 the same drawing, its `covered` and `coverPercent` come from the last matching
@@ -597,9 +649,22 @@ Repeated input queues keep their WASM pattern weights in both output modes.
 }
 ```
 
-Returns `pattern`, `normalizedPattern`, `solutionCount`, `solutions` and `fumen`. Throws if no congruent solution exists.
-Each page is searched independently. Results are concatenated, so the same
-solution on two pages contributes twice to `solutionCount`.
+Returns `pattern`, `normalizedPattern`, `solutionCount`, `solutions` and `fumen`.
+The following rules also apply to all `congruent-cover` modes (`variants`,
+`coverage`, `count`):
+
+- Every page must fit within `clear`. Count the colored cells on each page as
+  `fill`, including gray cells only when `blueGarbage: true`.
+- Search a page if `fill` is divisible by four and the original pattern has at
+  least `fill / 4` pieces. Zero fill is valid. Search qualifying pages independently
+  in input order; identical solutions on different pages count separately.
+- If no page qualifies, the request throws `RangeError` before pattern expansion.
+  Among pages with a fill count divisible by four, the error reports the first
+  page needing the fewest pieces (`Should specify equal to or more than P pieces: CurrentPieces=D`).
+  If there are no such pages, it reports the first page's fill count
+  (`Fill block in field should be multiples of 4: FillCount=F`).
+  Multi-page inputs prefix either message with `Fumen page N: ` (one-based).
+- If the search runs but finds no solutions, it throws `Error: no congruent solutions`.
 
 ### congruent-cover
 
@@ -618,7 +683,11 @@ silently coercing it. Examples include:
 - malformed queue patterns;
 - exact queue length mismatch;
 - save analysis branches without final-bag metadata;
-- per-save geometry whose remaining cells are not a positive multiple of four.
+- `path`, `chance`, `saves`, `minimals`: the empty cell count must be a positive
+  multiple of four and the pattern must supply at least `empty / 4` pieces (`RangeError`);
+- `per-save-minimals`: the same empty cell rule applies, but each queue must have
+  exactly `empty / 4 + 1` pieces, including the save (`PerSaveMinimalsInputError`);
+- `congruent` and `congruent-cover`: no page meets the [fill count and pattern length requirements](#congruent) (`RangeError`).
 
 `chance`, `saves`, `path`, `minimals` and `per-save-minimals` can build a
 directed acyclic graph (DAG) of shared search states. Each graph may contain

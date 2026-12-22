@@ -278,18 +278,6 @@ impl QueueTrie {
         out.into_iter().take(len)
     }
 
-    pub(crate) fn coverage_for_language(
-        &self,
-        language: &crate::order_language::OrderLanguage,
-        root: u32,
-        use_hold: bool,
-    ) -> Option<Vec<u64>> {
-        let mut covered = vec![0u64; self.words];
-        let mut scratch = LanguageCoverageScratch::new(self.nodes.len());
-        self.coverage_for_language_into(language, root, use_hold, &mut scratch, &mut covered)?;
-        Some(covered)
-    }
-
     pub(crate) fn coverage_for_language_into(
         &self,
         language: &crate::order_language::OrderLanguage,
@@ -302,11 +290,9 @@ impl QueueTrie {
         if root == 0 {
             return Some(());
         }
-        let node_count = self.nodes.len();
         let initial_state = Self::normal_state(0, 7);
         if root == 1 {
-            let n = &self.nodes[0];
-            Self::set_bit_range(covered, n.dfs_lo as usize, n.dfs_hi as usize);
+            self.add_state_coverage(initial_state, covered);
             return Some(());
         }
         scratch.seen.clear();
@@ -333,14 +319,7 @@ impl QueueTrie {
                             if scratch.seen.len() + terminal_count > 1_000_000 {
                                 return None;
                             }
-                            let (lo, hi) = if pos < node_count {
-                                let n = &self.nodes[pos];
-                                (n.dfs_lo as usize, n.dfs_hi as usize)
-                            } else {
-                                let n = &self.nodes[pos - node_count];
-                                (n.dfs_lo as usize, (n.dfs_lo + n.terminal_len) as usize)
-                            };
-                            Self::set_bit_range(covered, lo, hi);
+                            self.add_state_coverage(next, covered);
                         }
                     }
                     continue;
@@ -386,7 +365,6 @@ impl QueueTrie {
         out: &mut Vec<(u32, u32)>,
     ) {
         raw_intervals.clear();
-        let node_count = self.nodes.len() as u32;
         let generation = scratch.next_generation();
         for &state in frontier {
             let pos = state >> 3;
@@ -395,13 +373,7 @@ impl QueueTrie {
                 continue;
             }
             *slot = generation;
-            let (lo, hi) = if pos < node_count {
-                let n = &self.nodes[pos as usize];
-                (n.dfs_lo, n.dfs_hi)
-            } else {
-                let n = &self.nodes[(pos - node_count) as usize];
-                (n.dfs_lo, n.dfs_lo + n.terminal_len)
-            };
+            let (lo, hi) = self.state_interval(state);
             if lo < hi {
                 raw_intervals.push((lo, hi));
             }
@@ -461,17 +433,9 @@ impl QueueTrie {
         next
     }
     pub fn coverage_for_frontier(&self, frontier: &[u32]) -> Vec<u64> {
-        let count = self.nodes.len();
         let mut covered = vec![0; self.words];
         for &state in frontier {
-            let pos = (state >> 3) as usize;
-            let node = &self.nodes[pos % count];
-            let hi = if pos < count {
-                node.dfs_hi
-            } else {
-                node.dfs_lo + node.terminal_len
-            };
-            Self::set_bit_range(&mut covered, node.dfs_lo as usize, hi as usize);
+            self.add_state_coverage(state, &mut covered);
         }
         covered
     }
@@ -518,8 +482,6 @@ impl QueueTrie {
         if !self.project_order(order_bits, depth, use_hold, scratch) {
             return vec![0u64; self.words];
         }
-        let node_count = self.nodes.len() as u32;
-
         // Accumulate coverage as a bitmap over DFS positions. Each set bit at
         // position i means perm[i] (an original case ID) is covered. Consumers
         // must map through perm[] before writing public original-case output.
@@ -532,15 +494,7 @@ impl QueueTrie {
                 continue;
             }
             *slot = generation;
-            let (lo, hi) = if pos < node_count {
-                let n = &self.nodes[pos as usize];
-                (n.dfs_lo as usize, n.dfs_hi as usize)
-            } else {
-                let n = &self.nodes[(pos - node_count) as usize];
-                let lo = n.dfs_lo as usize;
-                (lo, lo + n.terminal_len as usize)
-            };
-            Self::set_bit_range(&mut covered, lo, hi);
+            self.add_state_coverage(state, &mut covered);
         }
         covered
     }
@@ -549,18 +503,21 @@ impl QueueTrie {
         Self::normal_state(0, 7)
     }
 
-    pub(crate) fn add_state_coverage(&self, state: u32, covered: &mut [u64]) {
+    #[inline]
+    fn state_interval(&self, state: u32) -> (u32, u32) {
         let pos = (state >> 3) as usize;
-        let (node, ended) = if pos < self.nodes.len() {
-            (&self.nodes[pos], false)
+        if pos < self.nodes.len() {
+            let node = &self.nodes[pos];
+            (node.dfs_lo, node.dfs_hi)
         } else {
-            (&self.nodes[pos - self.nodes.len()], true)
-        };
-        let hi = if ended {
-            node.dfs_lo + node.terminal_len
-        } else {
-            node.dfs_hi
-        };
-        Self::set_bit_range(covered, node.dfs_lo as usize, hi as usize);
+            let node = &self.nodes[pos - self.nodes.len()];
+            (node.dfs_lo, node.dfs_lo + node.terminal_len)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_state_coverage(&self, state: u32, covered: &mut [u64]) {
+        let (lo, hi) = self.state_interval(state);
+        Self::set_bit_range(covered, lo as usize, hi as usize);
     }
 }

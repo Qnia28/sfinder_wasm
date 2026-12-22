@@ -183,7 +183,10 @@ pub fn refine_cover_quality_csr(
     if qualities.len() != ids.len() {
         return None;
     }
-    if initial_selected.iter().any(|&id| id as usize >= solution_count) {
+    if initial_selected
+        .iter()
+        .any(|&id| id as usize >= solution_count)
+    {
         return None;
     }
     let in_row_count = offsets.len() - 1;
@@ -642,7 +645,11 @@ pub fn refine_cover_quality_csr(
                 }
 
                 let rem = missing_len & 63;
-                let last_mask = if rem == 0 { u64::MAX } else { (1u64 << rem) - 1 };
+                let last_mask = if rem == 0 {
+                    u64::MAX
+                } else {
+                    (1u64 << rem) - 1
+                };
                 let mut base_built = false;
                 let mut base_ready = false;
                 base_dirty.clear();
@@ -694,8 +701,8 @@ pub fn refine_cover_quality_csr(
                         }
                         x_ready = true;
                         x_need_ge = x_histogram[..r_min_pass].iter().sum();
-                        x_need_gt = x_histogram[r_min_pass]
-                            .saturating_sub(pass_histogram[r_min_pass]);
+                        x_need_gt =
+                            x_histogram[r_min_pass].saturating_sub(pass_histogram[r_min_pass]);
                         if x_need_ge > 0 {
                             let mut best_len = usize::MAX;
                             let r_min_u32 = r_min_pass as u32;
@@ -712,7 +719,8 @@ pub fn refine_cover_quality_csr(
                     }
 
                     let y_slice: &[u32] = if narrowed_ci != usize::MAX {
-                        &row_ids[row_offsets[narrowed_ci] as usize..row_offsets[narrowed_ci + 1] as usize]
+                        &row_ids[row_offsets[narrowed_ci] as usize
+                            ..row_offsets[narrowed_ci + 1] as usize]
                     } else {
                         &candidates_buf
                     };
@@ -824,7 +832,8 @@ pub fn refine_cover_quality_csr(
                         } else {
                             (y_u32, x_u32)
                         };
-                        if cmp > 0 || (cmp == 0 && merged_ids_less(&base_ids, lo, hi, &pass_selected))
+                        if cmp > 0
+                            || (cmp == 0 && merged_ids_less(&base_ids, lo, hi, &pass_selected))
                         {
                             best_move = true;
                             pass_histogram.copy_from_slice(&histogram);

@@ -8,7 +8,7 @@ import {
   validateMaxBatchPrefixes,
 } from "./pattern-prefix-source.mjs";
 import { expandPatternCasesInternal, normalizeFinderPattern } from "./pattern.mjs";
-import { validateClearHeight } from "./pc-input.mjs";
+import { validateBooleanOption, validateClearHeight } from "./pc-input.mjs";
 
 export async function calculateCover({
   sourceFumen,
@@ -22,6 +22,7 @@ export async function calculateCover({
 }, ready, encode) {
   if (outputMode === 'count') return calculateCoverCount({ sourceFumen, pattern, clear, mode, mirror, useHold, maxBatchPrefixes }, ready, encode);
   validateMirror(mirror);
+  validateBooleanOption("useHold", useHold);
   validateClearHeight(clear);
   if (!['variants', 'coverage'].includes(outputMode)) throw new RangeError(`unsupported cover outputMode '${outputMode}'`);
   return calculateTargetCover({ sourceFumen, pattern, clear, mode, mirror, useHold, outputMode }, ready, encode);
@@ -68,6 +69,7 @@ export async function calculateCoverCount({
   useHold = true, maxBatchPrefixes = 65536,
 }, ready, encode) {
   validateMirror(mirror);
+  validateBooleanOption("useHold", useHold);
   validateClearHeight(clear);
   validateMaxBatchPrefixes(maxBatchPrefixes);
   mode = normalizeCoverMode(mode);

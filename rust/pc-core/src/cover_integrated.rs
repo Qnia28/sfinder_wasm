@@ -5,7 +5,7 @@ use super::bitmatrix::{
     gain_uncovered_nz, greedy_cover, is_full, lower_bound_prunes, minimal_active_id_rows,
     normalize_quality_cases, or_copy_into, quality_candidate_dominance_mask,
 };
-use super::size::SizeSearch;
+use super::size::{DEFAULT_MAX_SIZE_MEMO_BYTES, SizeSearch};
 use super::{BoundedCoverResult, CoverResult};
 
 pub(super) fn quality_vector(
@@ -70,7 +70,11 @@ pub(super) struct QualityHistogramState {
 
 impl QualityHistogramState {
     #[cfg(test)]
-    pub(super) fn build(raw_cases: &[Vec<(u32, u32)>], solution_count: usize, selected: &[u32]) -> Self {
+    pub(super) fn build(
+        raw_cases: &[Vec<(u32, u32)>],
+        solution_count: usize,
+        selected: &[u32],
+    ) -> Self {
         Self::build_with_depth(raw_cases, solution_count, selected, solution_count)
     }
 
@@ -318,7 +322,10 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
         if let Some(q) = self.best_quality.as_ref() {
             return q.clone();
         }
-        if let (Some(state), Some(hist)) = (self.quality_histogram.as_ref(), self.best_histogram.as_ref()) {
+        if let (Some(state), Some(hist)) = (
+            self.quality_histogram.as_ref(),
+            self.best_histogram.as_ref(),
+        ) {
             return state.quality_vector_from_histogram(hist);
         }
         quality_vector(self.raw_cases, selected, self.solution_count)
@@ -349,8 +356,12 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
         let mut uncovered = self.covered_buffers.pop().unwrap_or_default();
         uncovered.resize(self.model.full.len(), 0);
         let nz_start = self.nz_scratch.len();
-        let remaining =
-            compute_uncovered_nz(covered, &self.model.full, &mut uncovered, &mut self.nz_scratch);
+        let remaining = compute_uncovered_nz(
+            covered,
+            &self.model.full,
+            &mut uncovered,
+            &mut self.nz_scratch,
+        );
         let nz = &self.nz_scratch[nz_start..];
         let Some(case) = first_uncovered_case_nz(&uncovered, nz) else {
             self.nz_scratch.truncate(nz_start);
@@ -397,7 +408,11 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
                 continue;
             }
             let mut next = self.covered_buffers.pop().unwrap_or_default();
-            or_copy_into(&mut next, covered, self.model.solution_coverage.row(solution as usize));
+            or_copy_into(
+                &mut next,
+                covered,
+                self.model.solution_coverage.row(solution as usize),
+            );
             self.selected_flags[solution as usize] = true;
             selected.push(solution);
             if let Some(state) = self.quality_histogram.as_mut() {
@@ -413,9 +428,9 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
             if PARTITION {
                 self.sibling_excluded[solution as usize] = true;
                 self.exclusion_trail.push(solution);
-                if self.budget_exceeded {
-                    break;
-                }
+            }
+            if self.budget_exceeded {
+                break;
             }
         }
         self.branches_scratch.truncate(b_start);
@@ -428,11 +443,24 @@ impl<const PARTITION: bool> BestSetSearch<'_, PARTITION> {
     }
 }
 
-
 pub(super) fn solve_cover_optimal_with_histogram_switch(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
     histogram_switch_after: u64,
+) -> Option<CoverResult> {
+    solve_cover_optimal_with_limits(
+        raw_cases,
+        solution_count,
+        histogram_switch_after,
+        DEFAULT_MAX_SIZE_MEMO_BYTES,
+    )
+}
+
+pub(super) fn solve_cover_optimal_with_limits(
+    raw_cases: &[Vec<(u32, u32)>],
+    solution_count: usize,
+    histogram_switch_after: u64,
+    max_memo_bytes: usize,
 ) -> Option<CoverResult> {
     if raw_cases.is_empty() {
         return Some(CoverResult {
@@ -453,17 +481,10 @@ pub(super) fn solve_cover_optimal_with_histogram_switch(
     let greedy = greedy_cover(&model.full, &model.solution_coverage)?;
     let mut greedy_stable = greedy.clone();
     greedy_stable.sort_unstable();
-    let mut size = SizeSearch {
-        covered_buffers: Vec::new(),
-        branches_scratch: Vec::new(),
-        nz_scratch: Vec::new(),
-        model: &model,
-        best_count: greedy.len(),
-        best_selected: greedy_stable,
-        best_depth_by_covered: FastMap::default(),
-        searched_states: 0,
-    };
+    let mut size = SizeSearch::new(&model, greedy_stable, None, max_memo_bytes);
     size.run(&vec![0u64; words], &mut Vec::new());
+    let (best_count, size_states) = (size.best_count, size.searched_states);
+    drop(size);
 
     let mut best_search = BestSetSearch::<false> {
         covered_buffers: Vec::new(),
@@ -475,7 +496,7 @@ pub(super) fn solve_cover_optimal_with_histogram_switch(
         model: &model,
         raw_cases: &normalized,
         solution_count,
-        best_count: size.best_count,
+        best_count,
         completed: FastSet::default(),
         best_selected: None,
         best_quality: None,
@@ -489,7 +510,7 @@ pub(super) fn solve_cover_optimal_with_histogram_switch(
     best_search.run(&vec![0u64; words], &mut Vec::new());
 
     let selected = best_search.best_selected.clone().or_else(|| {
-        if greedy.len() == size.best_count {
+        if greedy.len() == best_count {
             let mut fallback = greedy;
             fallback.sort_unstable();
             Some(fallback)
@@ -502,7 +523,7 @@ pub(super) fn solve_cover_optimal_with_histogram_switch(
     Some(CoverResult {
         selected,
         quality,
-        searched_states: size.searched_states + best_search.searched_states,
+        searched_states: size_states + best_search.searched_states,
     })
 }
 
@@ -623,7 +644,8 @@ fn integrated_with_options_impl<const PARTITION: bool>(
                 pre_coverage.set_bit(solution as usize, active_case);
             }
         }
-        let dominated = quality_candidate_dominance_mask(&normalized, solution_count, &pre_coverage);
+        let dominated =
+            quality_candidate_dominance_mask(&normalized, solution_count, &pre_coverage);
         // Release the temporary dominance bit matrix before allocating StaticCoverModel.
         drop(pre_coverage);
         for row in &mut case_candidates {
@@ -739,7 +761,8 @@ pub fn solve_quality_integrated_dominance_bounded(
     )
 }
 
-pub fn solve_quality_integrated(
+#[cfg(test)]
+pub(super) fn solve_quality_integrated(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
     cover_size: usize,
@@ -756,4 +779,3 @@ pub fn solve_quality_integrated(
         BoundedCoverResult::BudgetExceeded(_) => unreachable!(),
     }
 }
-

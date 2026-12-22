@@ -151,6 +151,45 @@ pub unsafe extern "C" fn solver_probability_stat(ptr: *mut WasmSolver, kind: u32
     }
 }
 
+#[cfg(feature = "research")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solver_pattern_dag_stat(
+    ptr: *mut WasmSolver,
+    kind: u32,
+    remaining: u32,
+) -> u64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    let stats = &unsafe { &*ptr }.core.pattern_stats;
+    let value = match kind {
+        0 => stats.nodes_built,
+        1 => stats.edges_built,
+        2 => stats.peak_nodes,
+        3 => stats.peak_edges,
+        4 => stats.nodes_compacted,
+        5 => stats.edges_compacted,
+        6 => stats.stage7_pruned,
+        7 => stats.stage7_boards,
+        8 => stats.path_rebuilds,
+        9 => stats.language_exceeded_roots,
+        10 => return stats.builds,
+        _ => {
+            let Some(layer) = stats.layers.get(remaining as usize) else {
+                return 0;
+            };
+            match kind {
+                11 => layer.states,
+                12 => layer.boards,
+                13 => layer.edges,
+                14 => layer.candidates,
+                _ => 0,
+            }
+        }
+    };
+    value as u64
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_reconstruction_stat(ptr: *mut WasmSolver, skipped: u32) -> u64 {
     if ptr.is_null() {

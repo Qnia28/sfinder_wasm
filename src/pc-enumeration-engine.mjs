@@ -2,20 +2,13 @@ import { shouldUsePatternBackend, EXISTENCE_PROBE, chooseExistenceBackend } from
 
 export function solveQueuesExistence({ board, queues, solver, useHold = true }) {
   const { uniqueQueues, remap, hasDuplicates } = dedupeQueues(queues);
-  const patternAvailable = typeof solver.canPcPatternMany === "function";
   let usePattern = shouldUsePatternBackend({
     profile: "existence",
     height: solver.height,
     caseCount: uniqueQueues.length,
-    available: patternAvailable,
   });
-  const scalarMany = typeof solver.canPcManyScalar === "function"
-    ? solver.canPcManyScalar.bind(solver)
-    : null;
   const known = new Map();
-  const probeEligible = patternAvailable && scalarMany && typeof solver.probeCanPc === "function"
-    && solver.height > 4 && uniqueQueues.length >= 64 && !usePattern;
-  if (probeEligible) {
+  if (solver.height > 4 && uniqueQueues.length >= 64 && !usePattern) {
     const multisetCount = new Set(uniqueQueues.map((queue) => [...queue].sort().join(''))).size;
     const probes = [];
     let seed = 41357;
@@ -29,7 +22,7 @@ export function solveQueuesExistence({ board, queues, solver, useHold = true }) 
       if (probe.completed) known.set(index, probe.value);
       if (!probe.completed) break;
     }
-    usePattern = chooseExistenceBackend({ height: solver.height, caseCount: uniqueQueues.length,
+    usePattern = chooseExistenceBackend({ caseCount: uniqueQueues.length,
       multisetCount, probes, fallback: usePattern });
   }
   const pending = [], indices = [];
@@ -40,8 +33,7 @@ export function solveQueuesExistence({ board, queues, solver, useHold = true }) 
   }
   const remaining = !pending.length ? [] : usePattern
     ? solver.canPcPatternMany(board, pending, useHold)
-    : scalarMany ? scalarMany(board, pending, useHold)
-      : pending.map((queue) => solver.canPc(board, queue, useHold));
+    : solver.canPcManyScalar(board, pending, useHold);
   for (let i = 0; i < indices.length; i += 1) results[indices[i]] = remaining[i];
   return hasDuplicates ? Array.from(remap, (id) => results[id]) : results;
 }

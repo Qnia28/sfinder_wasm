@@ -67,16 +67,6 @@ export function packQueueCounts(queue) {
   return packed;
 }
 
-export function packUsageArray(usage) {
-  let packed = 0;
-  for (let oi = 0; oi < 7; oi += 1) {
-    const v = usage[oi];
-    if (v > 7) return -1;
-    packed |= v << (oi << 2);
-  }
-  return packed;
-}
-
 // Computes the 21-bit (7 x 3-bit) saved multiplicity code from 7 x 4-bit nibbles.
 // Returns -1 if usage exceeds queue (underflow), or -2 if any saved piece count > 7.
 export function savedCodeSwar(qPacked, baseSavedMask, uPacked) {

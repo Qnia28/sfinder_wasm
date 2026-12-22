@@ -2,7 +2,7 @@ import {
   coverageUniverse, packCoverageRows, packNumericIdRows, packNumericQualityRows,
   withWasmU32Buffers, allocateWasmU32Buffers, numericPacked,
 } from "./cover-matrix.mjs";
-import { assertQualityProvider, U32_MAX, wasmU32 } from "./pc-wasm-abi.mjs";
+import { assertQualityProvider, U32_LIMIT_EXCEEDED, U32_MAX, wasmU32 } from "./pc-wasm-abi.mjs";
 
 const fixedCountInput = Symbol('fixed-count-input');
 
@@ -51,16 +51,6 @@ function readQualityVector(solver) {
     qualityVector.push(wasmU32(solver.e.solver_cover_quality(solver.ptr, index)));
   }
   return qualityVector;
-}
-
-function readSelectedKeys(solver, count, keys, errorMessage) {
-  const selected = [];
-  for (let index = 0; index < count; index += 1) {
-    const id = wasmU32(solver.e.solver_cover_selected(solver.ptr, index));
-    if (id >= keys.length) throw new Error(errorMessage);
-    selected.push(keys[id]);
-  }
-  return selected;
 }
 
 function assertPackedMatrix(matrix, { requireQualities = false } = {}) {
@@ -119,99 +109,75 @@ export function kernelizeCoverPacked(solver, matrix, solutionCount) {
 export function solveCoverIdsPacked(solver, matrix, solutionCount) {
   if (!hasCoverExport(solver, solver.e.solver_cover_optimal)) return null;
   const checked = assertPackedMatrix(matrix, { requireQualities: true });
-  if (!checked.caseCount) return { count: 0, selectedIds: [], qualityVector: [], searchedStates: 0 };
-  return withCoverBuffers(
-    solver,
-    { offsets: checked.offsets, ids: checked.ids, qualities: checked.qualities },
-    ({ offsets, ids, qualities }) => {
-      const count = wasmU32(solver.e.solver_cover_optimal(
-        solver.ptr, offsets, checked.caseCount, ids, qualities, checked.entryCount, solutionCount,
-      ));
-      if (count === U32_MAX) {
-        return { count: Infinity, selectedIds: [], qualityVector: [], searchedStates: searchedStates(solver) };
+  return solvePackedCover(solver, checked, solutionCount, false, "invalid WASM numeric minimum-cover result");
+}
+
+function solveKeyedCover(solver, coverage, qualityFor) {
+  const sizeOnly = qualityFor === null;
+  if (!hasCoverExport(solver, sizeOnly ? solver.e.solver_cover_size : solver.e.solver_cover_optimal)) return null;
+  const { rawCases, keys, keyIndex } = coverageUniverse(coverage);
+  const matrix = packCoverageRows(rawCases, keyIndex, qualityFor);
+  return keyedQualityResult(solvePackedCover(solver, matrix, keys.length, sizeOnly, sizeOnly
+    ? "invalid WASM size-only minimum-cover result" : "invalid WASM minimum-cover result"), keys);
+}
+
+// The ABI reserves zero for unlimited search; an explicit JS budget always limits it.
+function wasmStateBudget(stateBudget) {
+  return Math.max(1, Math.min(0xfffffffd, Math.floor(Number(stateBudget) || 0)));
+}
+
+function solvePackedCover(solver, matrix, solutionCount, sizeOnly, errorMessage, stateBudget = null) {
+  if (!matrix.caseCount) return { count: 0, selectedIds: [], qualityVector: [], searchedStates: 0 };
+  const { e, ptr } = solver;
+  const arrays = { offsets: matrix.offsets, ids: matrix.ids };
+  if (!sizeOnly) arrays.qualities = matrix.qualities;
+  return withCoverBuffers(solver, arrays, ({ offsets, ids, qualities }) => {
+    let count;
+    if (!sizeOnly) {
+      count = wasmU32(e.solver_cover_optimal(ptr, offsets, matrix.caseCount, ids, qualities, matrix.entryCount, solutionCount));
+    } else if (stateBudget == null) {
+      count = wasmU32(e.solver_cover_size(ptr, offsets, matrix.caseCount, ids, matrix.entryCount, solutionCount));
+    } else {
+      count = wasmU32(e.solver_cover_size_bounded(ptr, offsets, matrix.caseCount, ids, matrix.entryCount,
+        solutionCount, wasmStateBudget(stateBudget)));
+      if (count === U32_LIMIT_EXCEEDED) {
+        return { count: Infinity, selectedIds: [], searchedStates: searchedStates(solver), budgetExceeded: true };
       }
-      return {
-        count,
-        selectedIds: readSelectedIds(solver, count, solutionCount, "invalid WASM numeric minimum-cover result"),
-        qualityVector: readQualityVector(solver),
-        searchedStates: searchedStates(solver),
-      };
-    },
-  );
+    }
+    if (count === U32_MAX) return { count: Infinity, selectedIds: [], qualityVector: [], searchedStates: searchedStates(solver) };
+    return {
+      count,
+      selectedIds: readSelectedIds(solver, count, solutionCount, errorMessage),
+      qualityVector: sizeOnly ? [] : readQualityVector(solver),
+      searchedStates: searchedStates(solver),
+    };
+  });
 }
 
 export const coverMethods = {
   kernelizeCover(rawCases, solutionCount) {
-    if (!hasCoverExport(this, this.e.solver_cover_kernelize)) return null;
     return kernelizeCoverPacked(this, packNumericIdRows(rawCases), solutionCount);
   },
 
-  solveCoverSizeIds(rawCases, solutionCount) {
-    if (!hasCoverExport(this, this.e.solver_cover_size)) return null;
-    if (!rawCases.length) return { count: 0, selectedIds: [], searchedStates: 0 };
-    const matrix = packNumericIdRows(rawCases);
-    return withCoverBuffers(this, { offsets: matrix.offsets, ids: matrix.ids }, ({ offsets, ids }) => {
-      const count = wasmU32(this.e.solver_cover_size(
-        this.ptr, offsets, matrix.caseCount, ids, matrix.entryCount, Number(solutionCount),
-      ));
-      if (count === U32_MAX) return { count: Infinity, selectedIds: [], searchedStates: searchedStates(this) };
-      return {
-        count,
-        selectedIds: readSelectedIds(this, count, solutionCount, "invalid WASM numeric size-only result"),
-        searchedStates: searchedStates(this),
-      };
-    });
+  solveCoverSizeIds(rawCases, solutionCount, { stateBudget = null } = {}) {
+    if (!hasCoverExport(this, stateBudget == null ? this.e.solver_cover_size : this.e.solver_cover_size_bounded)) return null;
+    const { count, selectedIds, searchedStates, budgetExceeded = false } = solvePackedCover(this,
+      packNumericIdRows(rawCases), Number(solutionCount), true, "invalid WASM numeric size-only result", stateBudget);
+    return { count, selectedIds, searchedStates, completed: Number.isFinite(count), budgetExceeded };
   },
 
   solveCoverSize(coverage) {
-    if (!hasCoverExport(this, this.e.solver_cover_size)) return null;
-    const { rawCases, keys, keyIndex } = coverageUniverse(coverage);
-    if (!rawCases.length) return { count: 0, keys: [], qualityVector: [], searchedStates: 0 };
-    const matrix = packCoverageRows(rawCases, keyIndex);
-    return withCoverBuffers(this, { offsets: matrix.offsets, ids: matrix.ids }, ({ offsets, ids }) => {
-      const count = wasmU32(this.e.solver_cover_size(
-        this.ptr, offsets, matrix.caseCount, ids, matrix.entryCount, keys.length,
-      ));
-      if (count === U32_MAX) return { count: Infinity, keys: [], qualityVector: [], searchedStates: searchedStates(this) };
-      return {
-        count,
-        keys: readSelectedKeys(this, count, keys, "invalid WASM size-only minimum-cover result"),
-        qualityVector: [],
-        searchedStates: searchedStates(this),
-      };
-    });
+    return solveKeyedCover(this, coverage, null);
   },
 
   solveCoverIds(rawCases, solutionCount) {
-    if (!hasCoverExport(this, this.e.solver_cover_optimal)) return null;
     return solveCoverIdsPacked(this, packNumericQualityRows(rawCases, solutionCount), solutionCount);
   },
 
   solveCover(coverage, { qualityFor = null } = {}) {
     assertQualityProvider(qualityFor);
     if (qualityFor === null) return this.solveCoverSize(coverage);
-    if (!hasCoverExport(this, this.e.solver_cover_optimal)) return null;
-    const { rawCases, keys, keyIndex } = coverageUniverse(coverage);
-    if (!rawCases.length) return { count: 0, keys: [], qualityVector: [], searchedStates: 0 };
-    const matrix = packCoverageRows(rawCases, keyIndex, qualityFor);
-    return withCoverBuffers(
-      this,
-      { offsets: matrix.offsets, ids: matrix.ids, qualities: matrix.qualities },
-      ({ offsets, ids, qualities }) => {
-        const count = wasmU32(this.e.solver_cover_optimal(
-          this.ptr, offsets, matrix.caseCount, ids, qualities, matrix.entryCount, keys.length,
-        ));
-        if (count === U32_MAX) {
-          return { count: Infinity, keys: [], qualityVector: [], searchedStates: searchedStates(this) };
-        }
-        return {
-          count,
-          keys: readSelectedKeys(this, count, keys, "invalid WASM minimum-cover result"),
-          qualityVector: readQualityVector(this),
-          searchedStates: searchedStates(this),
-        };
-      },
-    );
+    return solveKeyedCover(this, coverage, qualityFor);
   },
 
   // Synchronous, request-local reuse across bounded engines. Coverage and the
@@ -243,7 +209,7 @@ export const coverMethods = {
           // Numeric product inputs already own a packed matrix; Map inputs can
           // reuse the validated quality snapshot prepared before the cover-size stage.
           const matrix = prepared
-            ? (numericPacked(prepared) ?? (prepared.rawCases ? numericPacked(prepared.rawCases) : null) ?? packNumericQualityRows(prepared.cases, prepared.keys.length))
+            ? (numericPacked(prepared) ?? packNumericQualityRows(prepared.cases, prepared.keys.length))
             : packCoverageRows(rawCases, keyIndex, qualityFor);
           buffers = allocateWasmU32Buffers(owner, {
             offsets: matrix.offsets, ids: matrix.ids, qualities: matrix.qualities,
@@ -281,7 +247,7 @@ export const coverMethods = {
   refineCoverQuality(prepared, initialSelected, { maxPasses = 16 } = {}) {
     if (!hasCoverExport(this, this.e.solver_cover_refine_2x2)) return null;
     const solutionCount = prepared.keys.length;
-    const cached = numericPacked(prepared) ?? (prepared.rawCases ? numericPacked(prepared.rawCases) : null);
+    const cached = numericPacked(prepared);
     const matrix = cached?.qualities
       ? cached
       : packNumericQualityRows(prepared.cases, solutionCount, { filterEmpty: false });
@@ -385,8 +351,7 @@ function planAtCount(solver, { lockedPrefix, stateBudget, integrated, dominance,
     | (integrated ? COVER_FLAGS.INTEGRATED : 0)
     | (dominance ? COVER_FLAGS.DOMINANCE : 0)
     | (!integrated && anyTie ? COVER_FLAGS.ANY_TIE : 0);
-  // A state budget of 0 means unbounded.
-  const budget = bounded ? Math.max(1, Math.min(0xfffffffd, Math.floor(Number(stateBudget) || 0))) : 0;
+  const budget = bounded ? wasmStateBudget(stateBudget) : 0;
   return { flags, budget, read: research?.read ?? null };
 }
 

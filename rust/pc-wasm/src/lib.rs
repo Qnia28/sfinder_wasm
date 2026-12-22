@@ -1,7 +1,9 @@
 #![allow(clippy::missing_safety_doc)]
 
-mod enumeration;
+#[cfg(any(target_arch = "wasm32", test))]
+mod alloc;
 mod cover;
+mod enumeration;
 mod runtime;
 mod state;
 mod stats;

@@ -1,5 +1,5 @@
 import { combineWithIntro, solutionPage } from "./fumen.mjs";
-import { exactQueue, pcGeometry } from "./pc-input.mjs";
+import { exactQueue, pcGeometry, validateBooleanOption } from "./pc-input.mjs";
 import { pieceFromRustCode, requirePositiveQuality, compareStableKeys } from "./pc-wasm-abi.mjs";
 import { PER_SAVE_DISPLAY_ORDER, unusedPieceForSolution } from "./saves.mjs";
 
@@ -7,7 +7,8 @@ function sortedSolutions(solutions) {
   return [...solutions].sort((left, right) => compareStableKeys(left.key, right.key));
 }
 
-function prepareSingleQueueInput({ sourceFumen, pattern, clear }, extraPieces, label) {
+function prepareSingleQueueInput({ sourceFumen, pattern, clear, useHold }, extraPieces, label) {
+  validateBooleanOption("useHold", useHold);
   const current = pcGeometry(sourceFumen, clear);
   const queue = exactQueue(pattern, current.piecesNeeded + extraPieces, label);
   return { current, queue };
@@ -28,7 +29,7 @@ export function solveOnePc({
   emitProgress,
 }) {
   const { current, queue } = prepareSingleQueueInput(
-    { sourceFumen, pattern, clear }, 0, "solve-one",
+    { sourceFumen, pattern, clear, useHold }, 0, "solve-one",
   );
   const solution = solver.bestPc(current.board, queue, useHold);
   if (!solution) {
@@ -70,11 +71,9 @@ export function solveAllPc({
   emitProgress,
 }) {
   const { current, queue } = prepareSingleQueueInput(
-    { sourceFumen, pattern, clear }, 0, "solve-all",
+    { sourceFumen, pattern, clear, useHold }, 0, "solve-all",
   );
-  const solutions = sortedSolutions(typeof solver.enumeratePcGeometry === 'function'
-    ? solver.enumeratePcGeometry(current.board, queue, useHold)
-    : solver.enumeratePc(current.board, queue, useHold));
+  const solutions = sortedSolutions(solver.enumeratePcGeometry(current.board, queue, useHold));
   emitProgress?.('encode');
   const pages = solutions.map((solution, index) =>
     solutionPage(current.board, solution, `Solution ${index + 1}`, clear));
@@ -98,12 +97,10 @@ export function solvePerSaveAllPc({
   emitProgress,
 }) {
   const { current, queue } = prepareSingleQueueInput(
-    { sourceFumen, pattern, clear }, 1, "per-save-all",
+    { sourceFumen, pattern, clear, useHold }, 1, "per-save-all",
   );
   const expectedQueueLength = current.piecesNeeded + 1;
-  const solutions = sortedSolutions(typeof solver.enumeratePcGeometry === 'function'
-    ? solver.enumeratePcGeometry(current.board, queue, useHold)
-    : solver.enumeratePc(current.board, queue, useHold));
+  const solutions = sortedSolutions(solver.enumeratePcGeometry(current.board, queue, useHold));
   const grouped = new Map([...PER_SAVE_DISPLAY_ORDER].map((piece) => [piece, []]));
   for (const solution of solutions) grouped.get(selectedSavedPiece(queue, solution)).push(solution);
 

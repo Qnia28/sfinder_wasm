@@ -108,8 +108,10 @@ fn long_slice_queue_keeps_playable_prefix() {
 
     let mut held_queue = [Piece::I; 257];
     held_queue[1] = Piece::O;
-    assert_eq!(PcSolver::next_piece_mask(&held_queue, 0, 7, true),
-               (1 << Piece::I as u8) | (1 << Piece::O as u8));
+    assert_eq!(
+        PcSolver::next_piece_mask(&held_queue, 0, 7, true),
+        (1 << Piece::I as u8) | (1 << Piece::O as u8)
+    );
     assert!(solver.best_pc(board, &held_queue, true).is_some());
     assert!(solver.best_pc(board, &held_queue, false).is_none());
     assert!(
@@ -128,7 +130,10 @@ fn unused_board_bits_do_not_change_pc_search() {
         let dirty = clean | !full;
         let bits = [Piece::O as u64];
         assert!(solver.can_pc(dirty, &[Piece::O], false));
-        assert_eq!(solver.best_pc(dirty, &[Piece::O], false).unwrap().masks[Piece::O as usize], 0xc03);
+        assert_eq!(
+            solver.best_pc(dirty, &[Piece::O], false).unwrap().masks[Piece::O as usize],
+            0xc03
+        );
         let mut result = [0];
         solver
             .can_pc_pattern_many_packed(dirty, &bits, &[1], false, &mut result)
@@ -138,13 +143,33 @@ fn unused_board_bits_do_not_change_pc_search() {
             .can_pc_pattern_many_packed(u64::MAX, &bits, &[1], false, &mut result)
             .unwrap();
         assert_eq!(result, [1]);
-        let paths = solver.enumerate_pc_path_packed(clean, &bits, &[1], false).unwrap();
+        let paths = solver
+            .enumerate_pc_path_packed(clean, &bits, &[1], false)
+            .unwrap();
         assert_eq!(paths.len(), 1);
-        assert_eq!(solver.enumerate_pc_path_packed(dirty, &bits, &[1], false).unwrap(), paths);
-        assert_eq!(solver.enumerate_pc_pattern_packed(dirty, &bits, &[1], false).unwrap().len(), 1);
-        let saves = solver.save_outcomes_pattern_packed(clean, &bits, &[1], false).unwrap();
+        assert_eq!(
+            solver
+                .enumerate_pc_path_packed(dirty, &bits, &[1], false)
+                .unwrap(),
+            paths
+        );
+        assert_eq!(
+            solver
+                .enumerate_pc_pattern_packed(dirty, &bits, &[1], false)
+                .unwrap()
+                .len(),
+            1
+        );
+        let saves = solver
+            .save_outcomes_pattern_packed(clean, &bits, &[1], false)
+            .unwrap();
         assert!(!saves.is_empty());
-        assert_eq!(solver.save_outcomes_pattern_packed(dirty, &bits, &[1], false).unwrap(), saves);
+        assert_eq!(
+            solver
+                .save_outcomes_pattern_packed(dirty, &bits, &[1], false)
+                .unwrap(),
+            saves
+        );
     }
 }
 
@@ -1525,9 +1550,9 @@ fn initial_completed_middle_row_uses_normalized_legal_board_in_all_searches() {
     // First page of v115@9gRpDezhRpEeQ4hlg0zhBtR4gli0CeBtQ4glJeAgH.
     // Stage 7 is populated. The original row layout is not in the legal pack,
     // but the identical board after clearing its middle row is in the pack.
-    let initial = 0xf0f8_3fff_c7u64;
+    let initial = 0x00f0_f83f_ffc7_u64;
     let normalized = normalize_after_placement(initial, 4);
-    assert_eq!(normalized, 0xf0f8_3f1f_ff);
+    assert_eq!(normalized, 0x00f0_f83f_1fff);
     let bytes = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../wasm/legal_boards_4.lgb"
@@ -1610,7 +1635,12 @@ fn initial_completed_middle_row_uses_normalized_legal_board_in_all_searches() {
     // The legal check must behave the same with the completed row at any
     // height. The same normalized geometry produces different original-row
     // masks, so compare each raw field against an unpruned reference.
-    for raw in [0xf0f8_3f1f_ffu64, initial, 0xf0ff_fe0f_c7, 0xfffc_3e0f_c7] {
+    for raw in [
+        0x00f0_f83f_1fff_u64,
+        initial,
+        0x00f0_fffe_0fc7,
+        0x00ff_fc3e_0fc7,
+    ] {
         assert_eq!(normalize_after_placement(raw, 4), normalized);
         assert_eq!(
             guarded.can_pc(raw, &queue, true),
@@ -1622,7 +1652,7 @@ fn initial_completed_middle_row_uses_normalized_legal_board_in_all_searches() {
         );
     }
     // Two completed rows must also be cleared before the Stage-7 check.
-    let two_complete = 0xffc0_fffc_0fu64;
+    let two_complete = 0x00ff_c0ff_fc0f_u64;
     let os = [Piece::O; 4];
     assert!(guarded.can_pc(two_complete, &os, true));
     assert_eq!(
@@ -1641,7 +1671,7 @@ fn bitset_dedup_preserves_every_placement_and_its_order() {
             let board = match sample {
                 0 => 0,
                 1 => full_board(height),
-                2 => 0xf0f8_3fff_c7 & full_board(height),
+                2 => 0x00f0_f83f_ffc7 & full_board(height),
                 _ => random & full_board(height),
             };
             for piece in Piece::ALL {
@@ -1705,13 +1735,14 @@ fn set_prune_false_disables_column_run_reject_in_tall_pattern_dags() {
     let mut unpruned = PcSolver::new(5);
     unpruned.set_prune(false);
 
-    let (dag_pruned, _, _) = pruned.build_multiset_dag(initial_4p, &roots_4p).unwrap();
-    let (dag_unpruned, _, _) = unpruned.build_multiset_dag(initial_4p, &roots_4p).unwrap();
-    assert!(dag_unpruned.nodes.len() > dag_pruned.nodes.len());
+    // The extra unreachable states disappear during productive compaction.
+    pruned.build_multiset_dag(initial_4p, &roots_4p).unwrap();
+    unpruned.build_multiset_dag(initial_4p, &roots_4p).unwrap();
+    assert!(unpruned.pattern_stats.nodes_built > pruned.pattern_stats.nodes_built);
 
-    let (exist_pruned_4p, _, _) = pruned.build_existence_dag(initial_4p, &roots_4p).unwrap();
-    let (exist_unpruned_4p, _, _) = unpruned.build_existence_dag(initial_4p, &roots_4p).unwrap();
-    assert!(exist_unpruned_4p.nodes.len() > exist_pruned_4p.nodes.len());
+    pruned.build_existence_dag(initial_4p, &roots_4p).unwrap();
+    unpruned.build_existence_dag(initial_4p, &roots_4p).unwrap();
+    assert!(unpruned.pattern_stats.nodes_built > pruned.pattern_stats.nodes_built);
 
     // 3-piece variant (col 3 filled -> 12 empty cells) exercises the remaining==3 ExistDag branch.
     let mut initial_3p = initial_4p;
@@ -1720,9 +1751,9 @@ fn set_prune_false_disables_column_run_reject_in_tall_pattern_dags() {
     }
     let q3 = [queue_codec::encode_queue_ascii("OIL").unwrap()];
     let roots_3p = PcSolver::pattern_multiset_roots(&q3, &[3], 3, false);
-    let (exist_pruned_3p, _, _) = pruned.build_existence_dag(initial_3p, &roots_3p).unwrap();
-    let (exist_unpruned_3p, _, _) = unpruned.build_existence_dag(initial_3p, &roots_3p).unwrap();
-    assert!(exist_unpruned_3p.nodes.len() > exist_pruned_3p.nodes.len());
+    pruned.build_existence_dag(initial_3p, &roots_3p).unwrap();
+    unpruned.build_existence_dag(initial_3p, &roots_3p).unwrap();
+    assert!(unpruned.pattern_stats.nodes_built > pruned.pattern_stats.nodes_built);
 }
 
 #[test]

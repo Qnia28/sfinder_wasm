@@ -41,12 +41,8 @@ const LEFT_MASKS_H6: [u64; 10] = [
     left_cols_mask_h6(9),
 ];
 
-const ROW_NO_COL9: u64 = 0x1ff
-    | (0x1ff << 10)
-    | (0x1ff << 20)
-    | (0x1ff << 30)
-    | (0x1ff << 40)
-    | (0x1ff << 50);
+const ROW_NO_COL9: u64 =
+    0x1ff | (0x1ff << 10) | (0x1ff << 20) | (0x1ff << 30) | (0x1ff << 40) | (0x1ff << 50);
 
 #[inline]
 pub fn board_mask(height: u8) -> u64 {
@@ -104,12 +100,7 @@ pub fn normalize_after_placement(board: u64, height: u8) -> u64 {
         let r2 = (b >> 20) & FULL_ROW;
         let r3 = (b >> 30) & FULL_ROW;
         let r4 = (b >> 40) & FULL_ROW;
-        if r0 != FULL_ROW
-            && r1 != FULL_ROW
-            && r2 != FULL_ROW
-            && r3 != FULL_ROW
-            && r4 != FULL_ROW
-        {
+        if r0 != FULL_ROW && r1 != FULL_ROW && r2 != FULL_ROW && r3 != FULL_ROW && r4 != FULL_ROW {
             return b;
         }
         let mut out = 0u64;
@@ -206,11 +197,8 @@ pub fn has_imbalanced_split(board: u64) -> bool {
     let r1 = ((board >> 10) & 0x3ff) as u32;
     let r2 = ((board >> 20) & 0x3ff) as u32;
     let r3 = ((board >> 30) & 0x3ff) as u32;
-    let mut blocked = (r0 | (r0 >> 1))
-        & (r1 | (r1 >> 1))
-        & (r2 | (r2 >> 1))
-        & (r3 | (r3 >> 1))
-        & 0xfe;
+    let mut blocked =
+        (r0 | (r0 >> 1)) & (r1 | (r1 >> 1)) & (r2 | (r2 >> 1)) & (r3 | (r3 >> 1)) & 0xfe;
     while blocked != 0 {
         let split = blocked.trailing_zeros() as usize;
         blocked &= blocked - 1;

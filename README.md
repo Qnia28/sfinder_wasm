@@ -5,15 +5,15 @@ setup/cover analysis. It reproduces the core semantics of `solution-finder`
 without requiring `sfinder.jar`, Python, or a server.
 
 - **License:** Apache-2.0
-- **Runtime dependency:** `tetris-fumen@1.1.3`
-- **Cover size solvers:** Rust/WASM (default for compact kernels),
-  bundled OR-Tools 9.15 CP-SAT (automatic for wide kernels), and bundled HiGHS
-  1.15.1 MIP (explicit selection or automatic fallback when OR-Tools runtime
-  capabilities are unavailable).
+- **External npm dependencies:** none
+- **Cover size solvers:** `sizeSolver: 'auto'` uses bundled OR-Tools 9.15 CP-SAT
+  for wide kernels and for compact kernels Rust/WASM cannot solve within
+  2,000,000 states. Bundled HiGHS 1.15.1 MIP is available explicitly and
+  replaces CP-SAT on either route when the runtime lacks CP-SAT support.
 
 ## Documentation map
 
-- [4.0.1 release notes](RELEASE_NOTES.md) / [Upgrading from 3.3.1](https://github.com/Qnia28/sfinder_wasm/blob/v4.0.0/RELEASE_NOTES.md)
+- [4.1.0 release notes](RELEASE_NOTES.md) / [Upgrading from 3.3.1](https://github.com/Qnia28/sfinder_wasm/blob/v4.0.0/RELEASE_NOTES.md)
 - [한국어 사용자 가이드](SFinder_User_Guide_KO.md) / [English User Guide](SFinder_User_Guide_EN.md)
 - [API Reference](docs/API_REFERENCE.md) — Worker and direct JS API contracts
 - [Save Expressions](docs/SAVE_EXPRESSIONS.md) — grammar and `saves` vs `minimals` semantics
@@ -54,11 +54,8 @@ wrapper. Standalone SFinder defaults to SRS with 90° turns only.
 
 ## Installation
 
-```bash
-npm ci
-```
-
-The package bundles the required WASM and legal-board assets:
+Extract the ZIP and keep `src/` and `wasm/` together. No npm install is needed.
+The package includes the Fumen codec, solvers and legal-board assets:
 
 ```text
 wasm/pc_wasm.wasm
@@ -66,6 +63,7 @@ wasm/batch_wasm.wasm
 wasm/highs.wasm
 wasm/legal_boards_4.lgb
 src/vendor/ortools/*
+src/vendor/tetris-fumen/*
 ```
 
 See [Deployment](docs/DEPLOYMENT.md) for browser bundling and COOP/COEP setup.

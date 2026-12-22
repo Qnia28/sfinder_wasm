@@ -1,4 +1,4 @@
-# Building sfinder-wasm 4.0.1
+# Building sfinder-wasm 4.1.0
 
 This guide applies to the source repository. The user distribution ZIP includes
 ready-to-use JavaScript, WASM and data assets; it excludes Rust source, build
@@ -7,7 +7,7 @@ scripts and this guide. For installation and runtime requirements, see
 
 ## Requirements
 
-- Node/npm for the pinned `tetris-fumen` dependency (`npm ci`).
+- Node.js for JavaScript tests. The Fumen codec is bundled under `src/vendor/tetris-fumen/`.
 - Rust 1.90.0 (the release build toolchain) and Cargo, with `rustup target add wasm32-unknown-unknown`.
 - Bash and standard shell utilities; on Windows use a suitable Bash environment.
 
@@ -57,12 +57,28 @@ and development-only documentation from `git archive`. After review,
 package the approved commit using the manifest from testing those exact bytes:
 
 ```sh
-python tools/package-release.py --commit APPROVED_COMMIT --version 4.0.1 \
+python tools/package-release.py --commit APPROVED_COMMIT --version 4.1.0 \
   --out RELEASE_DIR --tested-runtime tested-runtime.json --notes RELEASE_NOTES.md
 ```
 
+`--tested-runtime` takes a UTF-8 JSON manifest from the test run:
+
+```json
+{
+  "sourceCommit": "<full tested commit ID>",
+  "files": [
+    {"path": "src/pc.worker.mjs", "sha256": "<64 lowercase hex digits>", "release": true},
+    {"path": "tests/request-contract.test.mjs", "sha256": "<64 lowercase hex digits>", "release": false}
+  ]
+}
+```
+
+Use repository-relative paths with `/` and hash the exact tested bytes.
+The entries marked `release: true` must match every ZIP file path and digest
+after stripping the archive's top-level directory.
+
 Replace `APPROVED_COMMIT` with the reviewed commit ID and `RELEASE_DIR` with
 a new directory outside the tracked source tree. The packager writes
-`sfinder-wasm-4.0.1.zip` without rebuilding binaries. Preserve the license notices
+`sfinder-wasm-4.1.0.zip` without rebuilding binaries. Preserve the license notices
 and supplied Eigen and HiGHS sources. Check `FILES.json` and `SHA256SUMS.txt`
 before publishing.

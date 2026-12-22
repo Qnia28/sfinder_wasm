@@ -1,56 +1,74 @@
 import { parsePattern } from './pattern.mjs';
 
-// An implicit acyclic bag automaton. Its state records only the element,
-// number drawn, and used-piece mask; queue permutations are never stored.
-function compileBranch(branch) {
-  const elements = branch.elements;
+// Each bag owns its memo, so element indices and arbitrary fixed-string
+// lengths need no reserved bits. All final draws share the same suffix.
+function compileBag({ pieces, constraint, depth }, suffix) {
+  const forbid = new Uint8Array(pieces.length);
+  let excluded = 0;
+  for (const rule of constraint ?? []) {
+    const a = pieces.indexOf(rule[0]), b = pieces.indexOf(rule[2]);
+    if (a < 0 || b < 0) continue;
+    // A<B rejects A after B; A<A excludes A even on the first draw.
+    if (a === b) excluded |= 1 << a;
+    else forbid[a] |= 1 << b;
+  }
   const memo = new Map();
-  function next(index, offset, used) {
-    const element = elements[index];
-    if (!element) return [];
-    if (element.kind === 'fixed') {
-      return [[element.value[offset], offset + 1 === element.depth
-        ? [index + 1, 0, 0] : [index, offset + 1, 0]]];
+  function state(offset, used) {
+    if (offset === depth) return suffix;
+    const key = offset * 128 + used;
+    const cached = memo.get(key);
+    if (cached) return cached;
+    const edges = [];
+    let weight = 0n;
+    for (let bit = 0; bit < pieces.length; bit++) {
+      const mask = 1 << bit;
+      if (((used | excluded) & mask) || (used & forbid[bit])) continue;
+      const child = state(offset + 1, used | mask);
+      if (!child.weight) continue;
+      edges.push({ piece: pieces[bit], child });
+      weight += child.weight;
     }
-    const out = [];
-    for (let bit = 0; bit < element.pieces.length; bit += 1) {
-      if (used & (1 << bit)) continue;
-      const piece = element.pieces[bit];
-      // A<B rejects A after B, but permits either piece to be absent.
-      if (element.constraint?.some(rule => {
-        const [a, b] = rule.split('<');
-        const bIndex = element.pieces.indexOf(b);
-        return piece === a && (a === b || (bIndex >= 0 && (used & (1 << bIndex))));
-      })) continue;
-      out.push([piece, offset + 1 === element.depth
-        ? [index + 1, 0, 0] : [index, offset + 1, used | (1 << bit)]]);
-    }
-    return out;
+    const node = { weight, edges };
+    memo.set(key, node);
+    return node;
   }
-  function count(state) {
-    if (state[0] === elements.length) return 1n;
-    const key = state.join(':');
-    if (memo.has(key)) return memo.get(key);
-    let total = 0n;
-    for (const [, child] of next(...state)) total += count(child);
-    memo.set(key, total);
-    return total;
-  }
-  function* prefixes(take, state = [0, 0, 0], prefix = '') {
-    if (prefix.length === take || state[0] === elements.length) {
-      const weight = count(state);
-      if (weight) yield {
-        queue: prefix, weight,
-        completions: () => prefixes(branch.depth, state, prefix),
-        extend: () => next(...state).map(([piece, child]) => ({ queue: prefix + piece, weight: count(child) })).filter(entry => entry.weight > 0n),
-      };
-      return;
-    }
-    for (const [piece, child] of next(...state)) {
-      if (count(child)) yield* prefixes(take, child, prefix + piece);
+  return state(0, 0);
+}
+
+function compileBranch(branch) {
+  let root = { weight: 1n, edges: [] };
+  for (let i = branch.elements.length - 1; i >= 0; i--) {
+    const element = branch.elements[i];
+    if (element.kind === 'bag') {
+      root = compileBag(element, root);
+    } else {
+      for (let j = element.depth - 1; j >= 0; j--) {
+        root = { weight: root.weight, edges: [{ piece: element.value[j], child: root }] };
+      }
     }
   }
-  return { count: count([0, 0, 0]), prefixes };
+  function* prefixes(take, start = root, prefix = '') {
+    if (!start.weight) return;
+    const stack = [{ node: start, queue: prefix, cursor: 0 }];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      const { node, queue } = frame;
+      if (queue.length === take) {
+        stack.pop();
+        yield {
+          queue, weight: node.weight,
+          completions: () => prefixes(branch.depth, node, queue),
+          extend: () => node.edges.map(({ piece, child }) => ({ queue: queue + piece, weight: child.weight })),
+        };
+      } else if (frame.cursor === node.edges.length) {
+        stack.pop();
+      } else {
+        const { piece, child } = node.edges[frame.cursor++];
+        stack.push({ node: child, queue: queue + piece, cursor: 0 });
+      }
+    }
+  }
+  return { count: root.weight, prefixes };
 }
 
 export function validateMaxBatchPrefixes(maxBatchPrefixes) {

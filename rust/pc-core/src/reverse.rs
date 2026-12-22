@@ -65,7 +65,8 @@ pub fn geometric_predecessor_pairs(out: u64, height: u8) -> Vec<(u64, Piece)> {
         .filter_map(|(b, p)| Some((b, Piece::from_u8(p)?)))
         .collect()
 }
-pub fn geometric_predecessors(out: u64, height: u8) -> Vec<u64> {
+#[cfg(test)]
+pub(super) fn geometric_predecessors(out: u64, height: u8) -> Vec<u64> {
     let mut s: FastSet<u64> = FastSet::default();
     for (b, _) in geometric_predecessor_pairs(out, height) {
         s.insert(b);

@@ -41,13 +41,10 @@ const qualityObjective = (counts, weights) => counts.reduce((sum, n, i) => sum +
 export async function solveCpsatQualityModel({ keys, rows, count, seed, matrix = rowsToCsr(rows) }, api,
   { limitMs = null, anyTie = false, onProgress = null } = {}) {
   const { CpModel, CpSolver, LinearExpr } = api;
-  const memoryTrace = globalThis.__secondaryMemoryTrace;
   const started = performance.now();
-  memoryTrace?.('model-begin');
   const model = new CpModel(), cp = new CpSolver();
   const x = keys.map((_, i) => model.newBoolVar('x' + i));
   check(Number.isSafeInteger(count) && count >= 0 && count <= keys.length, 'invalid CP-SAT cover size');
-  check(limitMs === null || Number.isFinite(limitMs) && limitMs > 0, 'invalid CP time limit');
   let selected = [...seed].sort((a, b) => a - b);
   const validate = () => {
     check(selected.length === count && new Set(selected).size === count && selected.every(i => Number.isInteger(i) && i >= 0 && i < keys.length), 'invalid CP-SAT witness size');
@@ -57,7 +54,6 @@ export async function solveCpsatQualityModel({ keys, rows, count, seed, matrix =
   };
   let qualityVector = validate();
   model.add(LinearExpr.sum(x).eq(count));
-  memoryTrace?.('normalize-begin');
   const unique = new Map();
   for (const row of rows) {
     const normalized = new Map();
@@ -70,7 +66,6 @@ export async function solveCpsatQualityModel({ keys, rows, count, seed, matrix =
     if (previous) previous.weight++; else unique.set(key, { row: entries, weight: 1 });
   }
   const classes = [...unique.values()], ors = new Map(), coverageRows = new Set();
-  memoryTrace?.('normalize-end', { classes:classes.length });
   const logicalOr = ids => {
     if (!ids.length) return 0;
     if (ids.length === 1) return x[ids[0]];
@@ -90,7 +85,6 @@ export async function solveCpsatQualityModel({ keys, rows, count, seed, matrix =
   }
   const levels = [...new Set(rows.flatMap(row => row.map(([, q]) => q)))].sort((a, b) => a - b);
   if (levels.length > 1) levels.shift();
-  memoryTrace?.('coverage-levels-ready', { levels:levels.length, coverageRows:coverageRows.size });
   onProgress?.({ kind: 'model-ready', levels: levels.length, coverageRows: coverageRows.size });
   const describeLevel = level => {
     const groups = new Map();
@@ -119,7 +113,6 @@ export async function solveCpsatQualityModel({ keys, rows, count, seed, matrix =
     const { variables, constraints } = model.proto();
     const stage = { phase, ...detail, stageIndex: stages.length };
     const variableCount = variables?.length ?? 0, constraintCount = constraints?.length ?? 0;
-    memoryTrace?.('stage-model-ready', { ...stage, variables: variableCount, constraints: constraintCount });
     onProgress?.({ kind: 'stage-start', phase, stageIndex: stage.stageIndex });
     const stageCap = Math.min(150, Math.max(60, 0.01 * (variableCount + constraintCount)));
     const attempts = quality ? QUALITY_ATTEMPTS : TIE_ATTEMPTS;
@@ -147,7 +140,6 @@ export async function solveCpsatQualityModel({ keys, rows, count, seed, matrix =
       }));
       const deterministicTime = cp.response?.()?.deterministicTime ?? 0;
       maxStageDeterministicTime = Math.max(maxStageDeterministicTime, deterministicTime);
-      memoryTrace?.('stage-solve-return', { ...stage, attempt, status, deterministicTime });
       onProgress?.({ kind: 'attempt-return', phase, stageIndex: stage.stageIndex, attempt, status, deterministicTime });
 
       if (status === 'UNKNOWN') continue;
@@ -198,7 +190,6 @@ export async function solveCpsatQualityModel({ keys, rows, count, seed, matrix =
       product *= r;
     }
     const block = metas.map(meta => meta.level);
-    memoryTrace?.('quality-batch-begin', { start,levels:block });
     const terms = metas.map(materializeTerm);
     const weights = new Array(block.length);
     let weight = 1;

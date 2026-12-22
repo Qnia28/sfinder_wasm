@@ -12,7 +12,7 @@ import {
 import { solveStagedCoverAsync } from "./cover-pipeline.mjs";
 import { buildCoverDiagnostics, extractCoverOptions } from "./cover-policy.mjs";
 import { expandPatternCases, expandWorkerPatternCases, normalizeFinderPattern } from "./pattern.mjs";
-import { decodeAndValidate, decodeSourceFumen, withBoardPatternLimitHint } from "./pc-input.mjs";
+import { decodeAndValidate, decodeSourceFumen, validateBooleanOption, withPcPattern } from "./pc-input.mjs";
 import { enumerateQueuesCached, canUsePatternEnumeration } from "./pc-enumeration-engine.mjs";
 import {
   compileMinimalsFastSaveFilter,
@@ -35,7 +35,13 @@ export async function calculateMinimalsFeature(input) {
   } = input;
   const context = decodeAndValidate(sourceFumen, clear);
   const calculation = await calculateMinimals({
-    ...input,
+    sizeSolver: input.sizeSolver,
+    quality: input.quality,
+    qualitySolver: input.qualitySolver,
+    qualityTuning: input.qualityTuning,
+    telemetry: input.telemetry,
+    signal: input.signal,
+    emitProgress: input.emitProgress,
     sourceFumen,
     pattern,
     wantedSave,
@@ -88,12 +94,16 @@ function collectMinimals({
   useHold = true,
   height = 4,
 }, context, expandCases = expandPatternCases) {
+  validateBooleanOption("useHold", useHold);
   const board = context?.board ?? boardFromFumenPage(decodeSourceFumen(sourceFumen)[0], height);
-  const cases = withBoardPatternLimitHint(pattern, { board, clear: height, useHold }, () => expandCases(pattern));
+  const cases = withPcPattern(pattern, { board, clear: height, useHold }, () => expandCases(pattern));
   const queues = cases.map((entry) => entry.queue);
   if (canUsePatternEnumeration({ cases, solver })) {
     const compact = solver.enumeratePcPatternCompact(board, queues, useHold);
-    if (compact) return { board, height, cases, queues, ...collectCompactMinimals(compact, cases, wantedSave) };
+    if (compact) return {
+      board, height, cases, queues, wantedSave, hadPcSolution: compact.caseIds.length > 0,
+      ...collectCompactMinimals(compact, cases, wantedSave),
+    };
   }
   const coverage = new Map();
   const qualityIndex = new Map();
@@ -116,7 +126,7 @@ function collectMinimals({
     }
   }
 
-  return { board, height, cases, queues, coverage, qualityIndex, byKey };
+  return { board, height, cases, queues, coverage, qualityIndex, byKey, wantedSave, hadPcSolution: byKey.size > 0 };
 }
 
 function prepareSolutionSaveMatcher(wantedSave, cases) {
@@ -199,7 +209,12 @@ export function collectCompactMinimals(compact, cases, wantedSave) {
 }
 
 function finishMinimals(collected, minimal, coverOptions) {
-  if (!Number.isFinite(minimal.count) || !minimal.keys.length) throw new Error("no minimal");
+  if (!Number.isFinite(minimal.count) || !minimal.keys.length) {
+    const reason = collected.hadPcSolution && collected.wantedSave
+      ? `no PC solutions matched wantedSave (${collected.wantedSave})`
+      : "no PC solutions found for the given board and pattern";
+    throw new Error(`no minimal: ${reason}`);
+  }
   const { board, height, cases, queues, coverage, byKey } = collected;
   const ordered = orderMinimalKeysByCoverage(minimal.keys, coverage, collected.coverageCount);
   const keys = ordered.keys;

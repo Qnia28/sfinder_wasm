@@ -183,27 +183,25 @@ const CELL_OFFSETS_10: [[[u32; 4]; 4]; 7] = {
     table
 };
 
-
 #[inline]
 pub(crate) fn place_bits(p: Piece, o: u8, x: i8, y: i8) -> u64 {
     debug_assert!((0..10).contains(&x) && y >= 0);
     CELL_MASK_ORIGIN[p as usize][o as usize] << (y as u32 * 10 + x as u32)
 }
 
-
+#[path = "movement_anchor.rs"]
+mod anchor;
 #[path = "movement_exact.rs"]
 mod exact;
 #[path = "movement_stride10.rs"]
 mod stride10;
-#[path = "movement_anchor.rs"]
-mod anchor;
 
-pub use anchor::{reachable_placements, reachable_placements_with_physics};
 pub(crate) use anchor::reachable_placements_into_filtered;
+pub use anchor::{reachable_placements, reachable_placements_with_physics};
 #[cfg(test)]
 pub(crate) use anchor::{
     reachable_placements_bfs, reachable_placements_linear_reference, valid_anchor_masks,
 };
-pub use exact::{reachable_exact_locked, tspin_kind_exact};
 #[cfg(test)]
 pub(crate) use exact::raw_kicks;
+pub use exact::{reachable_exact_locked, tspin_kind_exact};

@@ -1,11 +1,11 @@
 import { solveOptimalQualityAsync } from "./cover-quality-optimal.mjs";
-import { selectSizeSolver, isHardCoverKernel, coverKernelStats, solveKernelSizeWithRust } from "./cover-size-solver.mjs";
+import { selectSizeSolverFromStats, isHardCoverKernel, coverKernelStats, solveKernelSizeWithRust } from "./cover-size-solver.mjs";
 import {isCpsatSupported, solveKernelSizeWithCpsat} from "./cpsat-size-solver.mjs";
 import { assertQualityProvider } from "./pc-wasm-abi.mjs";
 import { solveKernelSizeWithHighs } from './highs-size-solver.mjs';
 import {
   resolvePipelineOptions, selectBoundedBudget, createBoundedTelemetry, createOptimalTelemetry, computeMatrixFeatures,
-  shortcutOptimalTelemetry, allowsSmallCoverShortcut, isOptimalQuality, DOMINANCE_STAGE_LIMITS,
+  shortcutOptimalTelemetry, allowsSmallCoverShortcut, isOptimalQuality, DOMINANCE_STAGE_LIMITS, AUTO_RUST_SIZE_STATE_BUDGET,
 } from './cover-policy.mjs';
 import { prepareCoverageMatrix, buildCoverResult, numericPrepared, numericPacked } from './cover-matrix.mjs';
 import { WasmPcSolver } from './pc-wasm-backend.mjs';
@@ -76,7 +76,7 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
   emitProgress?.('cover-size');
   const prepared = prepareCoverageMatrix(coverage, qualityFor);
   telemetry?.end('prepare', stageStart);
-  const packed = numericPacked(prepared) ?? (prepared.rawCases ? numericPacked(prepared.rawCases) : null);
+  const packed = numericPacked(prepared);
   const caseCount = packed ? packed.caseCount : prepared.cases.length;
   if (!caseCount) {
     if (telemetry?.data.telemetryMode === 'trace') telemetry.data.matrix = computeMatrixFeatures(prepared, 0);
@@ -103,20 +103,26 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
     coverKernel = solver?.kernelizeCover?.(sizeCases, prepared.keys.length);
     if (!coverKernel) throw new Error("Rust cover kernelization is unavailable");
   }
-  const hardKernel = isHardCoverKernel(coverKernel);
-  if (telemetry) telemetry.data.hardKernel = hardKernel;
-  const resolved = selectSizeSolver(coverKernel, requestedSizeSolver, {
-    cpsatAvailable: isCpsatSupported(),
-  });
   const kernelStats = coverKernelStats(coverKernel);
-  const size = resolved === "cpsat"
-    ? await solveKernelSizeWithCpsat(coverKernel, { signal })
-    : resolved === "highs"
-      ? await solveKernelSizeWithHighs(coverKernel)
-      : solveKernelSizeWithRust(prepared, coverKernel, solver);
+  const hardKernel = isHardCoverKernel(kernelStats);
+  if (telemetry) telemetry.data.hardKernel = hardKernel;
+  const cpsatAvailable = isCpsatSupported();
+  const resolved = selectSizeSolverFromStats(kernelStats, requestedSizeSolver, { cpsatAvailable });
+  let size;
+  if (resolved === "cpsat" || resolved === "highs") {
+    size = await solveExternalSize(coverKernel, resolved, signal);
+  } else {
+    const stateBudget = requestedSizeSolver === "auto" ? AUTO_RUST_SIZE_STATE_BUDGET : null;
+    size = solveKernelSizeWithRust(coverKernel, solver, { stateBudget });
+    if (size.budgetExceeded) {
+      signal?.throwIfAborted();
+      const proof = await solveExternalSize(coverKernel, cpsatAvailable ? "cpsat" : "highs", signal);
+      size = { ...proof, searchedStates: size.searchedStates + (proof.searchedStates ?? 0) };
+    }
+  }
   const sizeKeys = size.selected.map((id) => prepared.keys[id]);
   if (telemetry?.data.telemetryMode === 'trace') telemetry.data.matrix = computeMatrixFeatures(prepared, size.count);
-  telemetry?.end('cover-size', stageStart, { ...size, keys: sizeKeys });
+  telemetry?.end('cover-size', stageStart, { searchedStates: size.searchedStates, keys: sizeKeys });
   signal?.throwIfAborted();
   const coverContext = { size, requestedSizeSolver, kernelStats };
 
@@ -172,7 +178,7 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
   const releaseProbes = () => session?.close();
   try {
     return solveBoundedQuality({
-      prepared, coverContext, sizeKeys,
+      prepared, caseCount, coverContext, sizeKeys,
       budgets, telemetry, qualityFor, releaseProbes, solver, emitProgress,
       probeAtCount: session
         ? (count, options) => session.solveQualityAtSize(count, options)
@@ -183,21 +189,25 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
   }
 }
 
+function solveExternalSize(kernel, backend, signal) {
+  return backend === "cpsat"
+    ? solveKernelSizeWithCpsat(kernel, { signal })
+    : solveKernelSizeWithHighs(kernel, { signal });
+}
+
 function refineQuality(solver, prepared, selected) {
   const refined = solver.refineCoverQuality?.(prepared, selected);
   if (!refined) throw new Error("Rust cover quality refinement failed");
   return refined;
 }
 
-function solveBoundedQuality({ prepared, coverContext, sizeKeys,
+function solveBoundedQuality({ prepared, caseCount, coverContext, sizeKeys,
   budgets, telemetry, qualityFor, probeAtCount, releaseProbes, solver, emitProgress }) {
   const { size, kernelStats } = coverContext;
   let stageStart;
   let budget = budgets.integrated;
 
   // Candidate dominance changes bounded traversal; accept only completed proof.
-  const caseCount = (numericPacked(prepared) ?? (prepared.rawCases ? numericPacked(prepared.rawCases) : null))?.caseCount
-    ?? prepared.cases.length;
   const limits = DOMINANCE_STAGE_LIMITS;
   const dominanceEligible = kernelStats.entries <= limits.maxKernelEntries
     && prepared.keys.length <= limits.maxCandidates
@@ -217,17 +227,20 @@ function solveBoundedQuality({ prepared, coverContext, sizeKeys,
     })
     : null;
   if (dominanceProbe) telemetry?.end('dominance', stageStart, dominanceProbe, sizeKeys, dominanceStageBudget);
+  const dominanceStates = dominanceProbe?.searchedStates ?? 0;
+  let qualitySearchedStates = dominanceStates;
+  const sizeStates = size.searchedStates ?? 0;
   if (dominanceProbe?.completed
       && Number.isFinite(dominanceProbe.count)
       && dominanceProbe.count === size.count) {
     return buildCoverResult({
       ...dominanceProbe,
-      searchedStates: (size.searchedStates ?? 0) + (dominanceProbe.searchedStates ?? 0),
+      searchedStates: sizeStates + qualitySearchedStates,
     }, {
       resolvedQualitySolver: "rust-dominance",
-      qualitySearchedStates: dominanceProbe.searchedStates ?? 0,
+      qualitySearchedStates,
       dominanceBudget: dominanceStageBudget,
-      dominanceStates: dominanceProbe.searchedStates ?? 0,
+      dominanceStates,
       integratedBudget: budget,
       integratedStates: 0,
       fellBack: false,
@@ -247,17 +260,19 @@ function solveBoundedQuality({ prepared, coverContext, sizeKeys,
     qualityFor, seedKeys: integratedSeedKeys, stateBudget: budget, integrated: true,
   }) : null;
   if (probe) telemetry?.end('integrated', stageStart, probe, integratedSeedKeys, budget);
+  const integratedStates = probe?.searchedStates ?? 0;
+  qualitySearchedStates += integratedStates;
   if (probe?.completed && Number.isFinite(probe.count) && probe.count === size.count) {
     return buildCoverResult({
       ...probe,
-      searchedStates: (size.searchedStates ?? 0) + (dominanceProbe?.searchedStates ?? 0) + (probe.searchedStates ?? 0),
+      searchedStates: sizeStates + qualitySearchedStates,
     }, {
       resolvedQualitySolver: "rust-integrated",
-      qualitySearchedStates: (dominanceProbe?.searchedStates ?? 0) + (probe.searchedStates ?? 0),
+      qualitySearchedStates,
       dominanceBudget: dominanceStageBudget,
-      dominanceStates: dominanceProbe?.searchedStates ?? 0,
+      dominanceStates,
       integratedBudget: budget,
-      integratedStates: probe.searchedStates ?? 0,
+      integratedStates,
       fellBack: false,
       qualityOutcome: "integrated-proven",
       telemetry: telemetry?.finish('integrated-proven') ?? null,
@@ -278,21 +293,23 @@ function solveBoundedQuality({ prepared, coverContext, sizeKeys,
     integrated: false,
   }) : null;
   if (thresholdProbe) telemetry?.end('threshold', stageStart, thresholdProbe, thresholdSeedKeys, thresholdStageBudget);
+  const thresholdStates = thresholdProbe?.searchedStates ?? 0;
+  qualitySearchedStates += thresholdStates;
   if (thresholdProbe?.completed
       && Number.isFinite(thresholdProbe.count)
       && thresholdProbe.count === size.count) {
     return buildCoverResult({
       ...thresholdProbe,
-      searchedStates: (size.searchedStates ?? 0) + (dominanceProbe?.searchedStates ?? 0) + (probe?.searchedStates ?? 0) + (thresholdProbe.searchedStates ?? 0),
+      searchedStates: sizeStates + qualitySearchedStates,
     }, {
       resolvedQualitySolver: "rust-threshold",
-      qualitySearchedStates: (dominanceProbe?.searchedStates ?? 0) + (probe?.searchedStates ?? 0) + (thresholdProbe.searchedStates ?? 0),
+      qualitySearchedStates,
       dominanceBudget: dominanceStageBudget,
-      dominanceStates: dominanceProbe?.searchedStates ?? 0,
+      dominanceStates,
       integratedBudget: budget,
-      integratedStates: probe?.searchedStates ?? 0,
+      integratedStates,
       thresholdBudget: thresholdStageBudget,
-      thresholdStates: thresholdProbe.searchedStates ?? 0,
+      thresholdStates,
       fellBack: false,
       qualityOutcome: "threshold-proven",
       telemetry: telemetry?.finish('threshold-proven') ?? null,
@@ -318,17 +335,17 @@ function solveBoundedQuality({ prepared, coverContext, sizeKeys,
     count: size.count,
     keys: refined.selected.map((id) => prepared.keys[id]),
     qualityVector: refined.qualityVector,
-    searchedStates: (size.searchedStates ?? 0) + (dominanceProbe?.searchedStates ?? 0) + (probe?.searchedStates ?? 0) + (thresholdProbe?.searchedStates ?? 0),
+    searchedStates: sizeStates + qualitySearchedStates,
   }, {
     resolvedQualitySolver: "refine-2x2",
     qualityProven: false,
-    qualitySearchedStates: (dominanceProbe?.searchedStates ?? 0) + (probe?.searchedStates ?? 0) + (thresholdProbe?.searchedStates ?? 0),
+    qualitySearchedStates,
     dominanceBudget: dominanceStageBudget,
-    dominanceStates: dominanceProbe?.searchedStates ?? 0,
+    dominanceStates,
     integratedBudget: budget,
-    integratedStates: probe?.searchedStates ?? 0,
+    integratedStates,
     thresholdBudget: thresholdStageBudget,
-    thresholdStates: thresholdProbe?.searchedStates ?? 0,
+    thresholdStates,
     fellBack: true,
     qualityOutcome: fallbackDecision,
     qualityRefinementPasses: refined.passes,

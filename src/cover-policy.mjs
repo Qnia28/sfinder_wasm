@@ -1,5 +1,6 @@
 import { numericPacked } from './cover-matrix.mjs';
 
+export const AUTO_RUST_SIZE_STATE_BUDGET = 2_000_000;
 export const DEFAULT_OPTIMAL_PROBE_TUNING = Object.freeze({
   probeSlotCutoff: 14, probeHardSlotCutoff: 9, probeFullBudget: 100000, probeSeedBudget: 1000,
 });
@@ -25,10 +26,6 @@ const ranges = {
 function integer(value, [min, max], name) {
   if (!Number.isInteger(value) || value < min || value > max) throw new RangeError(`invalid ${name}: expected integer ${min}..${max}`);
   return value;
-}
-
-export function validateStateBudget(value, name) {
-  return integer(value, budget, name);
 }
 
 export function normalizeQualityTuning(value = {}) {
@@ -141,7 +138,7 @@ export function selectBoundedBudget(prepared, K, budgets) {
   const cutoff = Math.max(S - u, K - d);
   if (cutoff < 0) return result(highBudget, 'size-upper-bound');
   if (cutoff >= K) return result(lowBudget, 'forced-cover-bound');
-  const packed = numericPacked(prepared) ?? (prepared.rawCases ? numericPacked(prepared.rawCases) : null);
+  const packed = numericPacked(prepared);
   const seen = new Uint8Array(S);
   let forcedCount = 0;
   let visited = 0;
@@ -173,7 +170,7 @@ export function selectBoundedBudget(prepared, K, budgets) {
 }
 
 export function computeMatrixFeatures(prepared, K) {
-  const packed = numericPacked(prepared) ?? numericPacked(prepared.rawCases);
+  const packed = numericPacked(prepared);
   const forced = new Set();
   if (packed) {
     for (let row = 0; row < packed.caseCount; row++) {

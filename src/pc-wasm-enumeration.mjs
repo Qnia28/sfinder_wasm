@@ -4,7 +4,7 @@ import {
 } from "./pc-wasm-abi.mjs";
 
 export const enumerationMethods = {
-saveOutcomesPattern(board, queues, useHold = true) {
+  saveOutcomesPattern(board, queues, useHold = true) {
     if (queues.length === 0) return new Uint32Array();
     return this._withPackedQueues(queues, (queuePointer, lengthPointer) => {
       try {
@@ -21,7 +21,7 @@ saveOutcomesPattern(board, queues, useHold = true) {
     });
   },
 
-_withPackedQueues(queues, callback) {
+  _withPackedQueues(queues, callback) {
     const count = queues.length;
     if (count === 0) return callback(0, 0);
     const queuePointer = wasmU32(this.e.wasm_alloc_u64(count));
@@ -40,7 +40,7 @@ _withPackedQueues(queues, callback) {
     }
   },
 
-_readSolutionWords(count, includeQuality) {
+  _readSolutionWords(count, includeQuality) {
     if (count <= 0) return [];
     const stride = wasmU32(this.e.solver_solution_word_stride());
     if (stride < DEFAULT_SOLUTION_WORD_STRIDE) throw new Error(`invalid solution word stride ${stride}`);
@@ -79,7 +79,7 @@ _readSolutionWords(count, includeQuality) {
     }
   },
 
-canPc(board, queue, useHold = true) {
+  canPc(board, queue, useHold = true) {
     return Boolean(this.e.solver_can_pc(
       this.ptr,
       board,
@@ -89,19 +89,27 @@ canPc(board, queue, useHold = true) {
     ));
   },
 
-probeCanPc(board, queue, useHold = true, nodeBudget = 1024) {
+  probeCanPc(board, queue, useHold = true, nodeBudget = 1024) {
     const before = Number(this.e.solver_nodes(this.ptr));
     const status = this.e.solver_probe_can_pc(this.ptr, board, queueBits(queue), queue.length,
       useHold ? 1 : 0, Math.max(0, Math.min(0xffffffff, Math.floor(nodeBudget))));
     return { completed: status < 2, value: status === 1, nodes: Number(this.e.solver_nodes(this.ptr)) - before };
   },
 
-canPcManyScalar(board, queues, useHold = true) {
+  canPcManyScalar(board, queues, useHold = true) {
+    return this._runCanPcMany("solver_can_pc_many", false, board, queues, useHold);
+  },
+
+  canPcPatternMany(board, queues, useHold = true) {
+    return this._runCanPcMany("solver_can_pc_pattern_many", true, board, queues, useHold);
+  },
+
+  _runCanPcMany(exportName, checkLimit, board, queues, useHold) {
     if (queues.length === 0) return [];
     return this._withPackedQueues(queues, (queuePointer, lengthPointer) => {
       const outputPointer = wasmU32(this.e.wasm_alloc(queues.length));
       try {
-        if (!this.e.solver_can_pc_many(
+        const status = this.e[exportName](
           this.ptr,
           board,
           queuePointer,
@@ -109,7 +117,9 @@ canPcManyScalar(board, queues, useHold = true) {
           queues.length,
           useHold ? 1 : 0,
           outputPointer,
-        )) throw new Error("WASM canPcMany failed");
+        );
+        if (checkLimit && status === 2) throw new PatternSearchLimitError(this.patternDagLimits);
+        if (status !== 1) throw new Error(checkLimit ? "WASM canPcPatternMany failed" : "WASM canPcMany failed");
         return Array.from(
           new Uint8Array(this.e.memory.buffer, outputPointer, queues.length),
           (value) => value !== 0,
@@ -120,33 +130,7 @@ canPcManyScalar(board, queues, useHold = true) {
     });
   },
 
-canPcPatternMany(board, queues, useHold = true) {
-    if (queues.length === 0) return [];
-    return this._withPackedQueues(queues, (queuePointer, lengthPointer) => {
-      const outputPointer = wasmU32(this.e.wasm_alloc(queues.length));
-      try {
-        const status = this.e.solver_can_pc_pattern_many(
-          this.ptr,
-          board,
-          queuePointer,
-          lengthPointer,
-          queues.length,
-          useHold ? 1 : 0,
-          outputPointer,
-        );
-        if (status === 2) throw new PatternSearchLimitError(this.patternDagLimits);
-        if (status !== 1) throw new Error("WASM canPcPatternMany failed");
-        return Array.from(
-          new Uint8Array(this.e.memory.buffer, outputPointer, queues.length),
-          (value) => value !== 0,
-        );
-      } finally {
-        this.e.wasm_dealloc(outputPointer, queues.length);
-      }
-    });
-  },
-
-enumeratePc(board, queue, useHold = true) {
+  enumeratePc(board, queue, useHold = true) {
     const count = wasmU32(this.e.solver_enumerate_pc(
       this.ptr,
       board,
@@ -157,7 +141,7 @@ enumeratePc(board, queue, useHold = true) {
     return this._readSolutionWords(count, true);
   },
 
-bestPc(board, queue, useHold = true) {
+  bestPc(board, queue, useHold = true) {
     const count = wasmU32(this.e.solver_best_pc(
       this.ptr,
       board,
@@ -168,12 +152,12 @@ bestPc(board, queue, useHold = true) {
     return this._readSolutionWords(count, true)[0] ?? null;
   },
 
-enumeratePcGeometry(board, queue, useHold = true) {
+  enumeratePcGeometry(board, queue, useHold = true) {
     const count = wasmU32(this.e.solver_enumerate_pc_geometry(this.ptr, board, queueBits(queue), queue.length, useHold ? 1 : 0));
     return this._readSolutionWords(count, false);
   },
 
-enumeratePcPatternCompact(board, queues, useHold = true) {
+  enumeratePcPatternCompact(board, queues, useHold = true) {
     if (!queues.length) return null;
     return this._withPackedQueues(queues, (queuePointer, lengthPointer) => {
       try {
@@ -202,7 +186,7 @@ enumeratePcPatternCompact(board, queues, useHold = true) {
     });
   },
 
-enumeratePcPath(board, queues, useHold = true) {
+  enumeratePcPath(board, queues, useHold = true) {
     if (!queues.length) return { solutions: [], coverageCounts: new Uint32Array(0) };
     return this._withPackedQueues(queues, (queuePointer, lengthPointer) => {
       try {
@@ -219,7 +203,7 @@ enumeratePcPath(board, queues, useHold = true) {
     });
   },
 
-perSaveBest(board, queue, useHold = true) {
+  perSaveBest(board, queue, useHold = true) {
     const count = wasmU32(this.e.solver_per_save_best(
       this.ptr,
       board,

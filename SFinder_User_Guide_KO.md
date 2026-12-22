@@ -23,10 +23,14 @@
 
 PC와 Batch 모두 `client.request(kind, input, { onProgress, signal })`로 진행 단계를 받을 수 있습니다. `onProgress({ phase, detail })`은 실제로 실행한 단계만 알립니다. 예를 들어 `ready`에는 준비된 높이 `detail.clear`가 들어갑니다. 요청 오류에는 `name`·`message`와 선택적인 `code`·`details`가 있고, 실행 중 취소하면 기존처럼 워커를 종료합니다. 직접 워커 메시지를 읽거나 WASM을 호출하는 경우 [v2 응답 형식과 새 fixed-K 함수](docs/API_REFERENCE.md#worker-protocol-v2)를 참고하세요.
 
+- 워커의 `input`에는 [기능별 허용 키](docs/API_REFERENCE.md#allowed-worker-input-keys)만 넣어 주세요. 목록에 없는 키는 값이 `undefined`여도 `RangeError`가 납니다. `signal`과 `onProgress`는 세 번째 인자에 넣습니다.
+- 워커와 직접 호출 모두 `useHold`, `blueGarbage`, `mirror`에는 `true` 또는 `false`를 사용하세요. `"false"` 같은 문자열, 숫자, `null`은 `RangeError`가 납니다.
+
 ### Fumen과 높이 (`clear`)
 - PC 분석은 첫 Fumen 페이지의 필드에 잠긴 피스까지 포함합니다. `clear`는 **2~6줄**, 기본값은 `4`입니다. 단일 큐 명령과 `per-save-minimals`는 결과에도 `clear`를 반환합니다.
 - PC 회전과 킥은 `sfinder-man` 래퍼와 같은 **Jstris 180** 규칙을 따릅니다. 원본 SFinder의 기본 설정은 90도 회전만 허용하는 SRS입니다.
 - 선택한 높이 위에 블록이 있으면 입력 오류입니다.
+- `path`, `chance`, `saves`, `minimals`에서는 빈칸 수가 양의 4의 배수여야 합니다. 빈칸 4개당 최소 한 피스가 필요합니다. 예를 들어 24칸이 비었다면 각 큐가 6피스 이상이어야 합니다. 꽉 찬 보드, 맞지 않는 빈칸 수, 짧은 패턴은 `RangeError`가 납니다. 정상 입력에 해가 없으면 `minimals`를 제외하고 기존처럼 0개 또는 0%를 반환합니다.
 - `cover`, `cover-percent`, `congruent`, `congruent-cover`는 다중 페이지 Fumen을 지원합니다.
 
 ### 큐 패턴 (`pattern`)
@@ -39,7 +43,8 @@ TOILJSZ                      고정 큐
 I[JS]![TO]!,*p2              쉼표로 구간 연결
 TI,[JOS]!,*p2;TO,[IJS]!,*p2  브랜치별 결과 합산 (중복 포함)
 ```
-- `;`로 나눈 브랜치에서 같은 큐가 나와도 각각 셉니다. 원본 SFinder `percent`는 큐를 필요한 길이로 자른 뒤 중복을 제거하므로 분모와 성공률이 달라질 수 있습니다.
+- 줄바꿈(LF, CR, CRLF)은 `;`와 같습니다. `TI`와 `OT`를 두 줄에 적으면 `TIOT`가 아니라 `TI;OT`입니다. 빈 브랜치는 무시하며 나머지 브랜치의 큐 길이는 같아야 합니다.
+- 브랜치마다 같은 큐가 나와도 각각 셉니다. 원본 SFinder `percent`는 큐를 필요한 길이로 자른 뒤 중복을 제거하므로 분모와 성공률이 달라질 수 있습니다.
 - 잘못된 패턴은 보정하지 않고 오류를 발생시킵니다.
 - 단일 큐 명령(`solve-one`, `solve-all`, `per-save-all`)은 패턴이 아니라 정확한 큐 문자열만 받습니다.
 
@@ -51,6 +56,7 @@ TI,[JOS]!,*p2;TO,[IJS]!,*p2  브랜치별 결과 합산 (중복 포함)
 입력 패턴에서 하나 이상의 케이스가 도달할 수 있는 **모든 서로 다른 PC 해법**을 구해 Fumen으로 출력합니다.
 
 - 페이지 순서는 **커버리지 내림차순**, 동률 시 정규 해법 키 오름차순입니다.
+- 미노 종류별로 차지한 칸이 같으면 한 해법으로 셉니다. 원본 SFinder는 같은 그림도 배치 이력에 따라 따로 셀 수 있어 전체 해법 수가 조금 다를 수 있습니다.
 - 각 페이지 주석은 `32.86% (1656/5040)` 형식이며 분모는 전체 케이스 수입니다.
 - 모든 케이스에서 PC가 불가능하면 `fumen`은 `null`입니다.
 
@@ -84,6 +90,8 @@ TT         T가 2개 들어가는 Save 결과가 존재
 
 성공 케이스를 모두 커버하는 **최소 해법 수 `minimalCount`(K)의 해법 세트**를 찾습니다.
 
+해가 없으면 `no minimal:`로 시작하는 `Error`가 납니다. `no PC solutions found`는 입력 보드와 패턴에 해가 없다는 뜻이고, `no PC solutions matched wantedSave`는 해가 있지만 Save 조건을 만족하는 해가 없다는 뜻입니다.
+
 ```js
 {
   sourceFumen,
@@ -102,7 +110,9 @@ TT         T가 2개 들어가는 Save 결과가 존재
 
 ### 최소 해법 수와 배치 품질
 
-`sizeSolver`는 최소 해법 수 K를 증명할 크기 솔버입니다. 기본값 `'auto'`는 커버 커널에 따라 솔버를 선택하며, `'rust'`, `'highs'`, `'cpsat'`으로 지정할 수도 있습니다.
+`sizeSolver`는 최소 해법 수 K를 증명할 방법을 정합니다. 기본값 `'auto'`는 문제를 축소한 뒤 남은 행렬이 작으면 Rust로 먼저 풉니다. 200만 상태를 탐색해도 증명이 끝나지 않으면 CP-SAT가 같은 행렬에서 K를 증명합니다. 큰 행렬은 바로 CP-SAT로 보내며, CP-SAT를 지원하지 않는 환경에서는 두 경우 모두 HiGHS를 씁니다.
+
+`'rust'`, `'highs'`, `'cpsat'`으로 직접 지정할 수도 있습니다. `'rust'`를 지정하면 다른 솔버로 넘기지 않습니다. Rust는 방문 기록을 저장하는 표가 약 512 MiB에 이르면 새 기록을 추가하지 않고 정확한 탐색을 계속하므로 오래 걸릴 수 있습니다.
 
 해법이 많은 5~6줄 보드에서는 `minimals`와 `per-save-minimals`가 K를 증명하는 데 수 분 이상 걸릴 수 있습니다. 워커 요청의 `signal`에 `AbortSignal`을 넘기면 도중에 취소할 수 있습니다.
 
@@ -111,6 +121,8 @@ TT         T가 2개 들어가는 Save 결과가 존재
 | `'bounded'` (기본값) | 제한 탐색: 정해진 예산 안에서 품질 최적 증명을 시도하고, 필요하면 2↔2 개선을 수행합니다. |
 | `'optimal'` | 최적 증명: 큐별 플레이 가능 순서 수를 기준으로 최적 배치 품질을 증명합니다. |
 | `'refine'` | 로컬 개선: 제한 탐색을 거치지 않고 2↔2 개선을 수행합니다. |
+
+K가 빨리 증명돼도 필수 해법 외에 수백 개의 후보 중 수십 개를 더 골라야 하는 보드에서는 `'optimal'`이 15분 안에 끝나지 않을 수 있습니다. 품질 탐색 시간을 줄이려면 `'bounded'`나 `'refine'`을 사용하세요.
 
 최적 증명에서 `qualitySolver`로 품질 솔버를 지정할 수 있습니다. 예를 들어 `{quality: 'optimal', qualitySolver: 'rust'}`는 최소 해법 수 계산 방법은 그대로 두고 배치 품질만 Rust로 증명합니다. 예산과 계측 옵션은 [API 안내](docs/API_REFERENCE.md#minimals)를 참고하세요.
 
@@ -161,17 +173,19 @@ Fumen에 지정한 배치들을 입력 큐/Hold로 실제 배치할 수 있는�
 각 타깃 도면에 대해 `coverPattern`의 커버율과, 그 도면의 아래 `clear`줄을 회색 보드로 본 `percentPattern`의 PC 성공률을 함께 계산해 정렬합니다.
 
 - 연속 페이지 Fumen도 페이지별 도면으로 나누며, 동일한 도면은 결과에 한 번만 표시합니다.
+- `queues`와 `count` 모두 아래 `clear`줄이 꽉 찬 도면을 허용합니다.
 - 기본 `queues` 모드와 `count` 모드 모두 21조각을 초과하는 유효한 긴 큐(예: 7-bag 3회 이상 연속)를 지원하며, 중복 큐 가중치를 보존합니다.
 
 ## 11. Congruent / Congruent-cover (`congruent`, `congruent-cover`)
 
 - `congruent`: 색칠된 칸을 채움 영역으로 보고 같은 영역을 채우는 대체 배치를 **TETRIO 180** 규칙으로 탐색합니다(`blueGarbage: true`이면 회색 칸도 채움 영역에 포함).
+- 두 명령 모두 채울 칸 수가 4의 배수이고 패턴 길이가 `채울 칸 수 / 4` 이상인 페이지만 탐색합니다. 0칸도 허용합니다. 이 조건을 만족하는 페이지가 하나도 없으면 `RangeError`가 발생합니다.
 - 다중 페이지 Fumen은 페이지마다 독립적으로 탐색하고 결과를 합칩니다. 다른 페이지의 같은 해도 따로 세며, 합계가 `maxSolutions`(기본 `20000`)를 넘으면 `CongruentLimitError`가 발생합니다.
 - `congruent-cover`: `congruent`로 찾은 대체 배치에 대해 Jstris 180 `cover`를 이어서 수행합니다(`outputMode`: `'variants'`, `'coverage'`, `'count'`).
 
 ## 12. 원본 SFinder에서만 지원하는 옵션과 출력
 
-- `cover`: `--drop`, `--starting-b2b`, `--last-sd`, `--max-softdrop-times` 및 모든 목표의 교집합인 `AND` 출력은 지원하지 않습니다.
+- `cover`: `--drop`, `--starting-b2b`, `--last-sd`, `--max-softdrop`, `--max-clearline`, `--priority` 및 모든 목표의 교집합인 `AND` 출력은 지원하지 않습니다.
 - `percent`에 해당하는 `chance`와 `path`: `--page`, `--drop hard`를 지원하지 않습니다. `path`의 `--reserved yes`도 지원하지 않으며, 색칠된 칸은 이미 찬 칸으로 봅니다.
 
 ## 13. 주요 입력 오류
@@ -179,7 +193,8 @@ Fumen에 지정한 배치들을 입력 큐/Hold로 실제 배치할 수 있는�
 - `clear`가 2~6 범위 밖이거나 목표 높이 위에 블록이 있음
 - 잘못된 큐 패턴 또는 단일 큐 명령의 큐 길이 불일치
 - `saves` 또는 필터가 있는 `minimals`에서 마지막 bag 정보 누락
-- `per-save-minimals`에서 남은 빈칸이 양의 4의 배수가 아님
+- `path`, `chance`, `saves`, `minimals`, `per-save-minimals`에서 빈칸 수가 양의 4의 배수가 아니거나 패턴이 필요한 피스 수보다 짧음 (`per-save-minimals`는 저장할 한 피스까지 포함해 정확히 `빈칸 수 / 4 + 1`개 필요)
+- `congruent`, `congruent-cover`에서 채울 칸 수와 패턴 길이 조건을 모두 만족하는 페이지가 하나도 없음
 - 최적 증명 이외의 모드에서 자동이 아닌 `qualitySolver` 지정
 
 ## 14. 참고 문서

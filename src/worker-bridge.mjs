@@ -88,14 +88,16 @@ export function deserializeWorkerError(payload) {
 
 // Request/response endpoint of the public PC and Batch workers. Progress is
 // posted only when the request opted in; otherwise `runRequest` gets null.
-export async function attachRpcWorker(runRequest) {
+export async function attachRpcWorker(runRequest, encodeResult) {
   const send = await attachWorkerEndpoint(async request => {
     const { id } = request;
     const emitProgress = request.progress === true
       ? (phase, detail) => send({ id, type: 'progress', phase, ...(detail ? { detail } : {}) })
       : null;
     try {
-      send({ id, type: 'result', value: await runRequest(request, emitProgress) });
+      const value = await runRequest(request, emitProgress);
+      const encoded = encodeResult?.(request, value);
+      send({ id, type: 'result', value: encoded ? encoded.value : value }, encoded?.transfer);
     } catch (error) {
       send({ id, type: 'error', error: serializeWorkerError(error) });
     }

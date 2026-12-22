@@ -533,4 +533,3 @@ pub fn reachable_exact_locked(
     let (starts, start_len) = matching_origin_states(board, p, target_cells, height);
     origin_state_reachable(board, p, &starts[..start_len], height, physics)
 }
-

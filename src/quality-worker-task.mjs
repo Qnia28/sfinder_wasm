@@ -2,22 +2,19 @@ import { createCoverWasmSolver } from './pc-wasm-backend.mjs';
 import { keyedQualityResult, solveQualityAtSizePacked } from './pc-wasm-cover.mjs';
 import { isNodeRuntime } from './worker-bridge.mjs';
 
-// One-shot request (`startQualityWorker`, bench memory worker): the host terminates the Worker after one reply.
-export async function runQualityWorkerTask({ engine, module, payload, limitMs }, send, trace, onHeartbeat = null) {
+// One-shot request: the host terminates the Worker after one reply.
+export async function runQualityWorkerTask({ engine, module, payload, limitMs }, send, onHeartbeat = null) {
   let solver, api, response;
   try {
-    trace?.('worker-payload-ready');
     const { keys, offsets, ids, qualities, count } = payload;
     if (engine === 'cpsat') {
       const { assertCpsatSupported } = await import('./cpsat-size-solver.mjs'); assertCpsatSupported('qualitySolver');
       const started = performance.now(), nodeApi = './vendor/ortools/node/cp-sat.js';
       api = isNodeRuntime ? await import(/* @vite-ignore */ nodeApi) : await import('./vendor/ortools/browser/cp-sat.js');
       const { solveCpsatQualityModel } = await import('./cpsat-quality-model.mjs');
-      trace?.('rows-expand-begin');
       const rows = Array.from({ length: offsets.length - 1 }, (_, r) => {
         const row = []; for (let i = offsets[r]; i < offsets[r + 1]; i++) row.push([ids[i], qualities[i]]); return row;
       });
-      trace?.('rows-expand-end', { rows: rows.length, edges: ids.length });
       const remaining = limitMs === null ? null : limitMs - (performance.now() - started);
       const result = remaining === null || remaining > 0
         ? await solveCpsatQualityModel({ keys, rows, count, seed: seedIdsFor(payload), matrix: payload },
@@ -28,10 +25,8 @@ export async function runQualityWorkerTask({ engine, module, payload, limitMs },
       const instance = await WebAssembly.instantiate(module, {}); solver = createCoverWasmSolver(instance.exports);
       const seedIds = seedIdsFor(payload);
       send({ started: true });
-      trace?.('threshold-native-enter', { wasmBytes:instance.exports.memory.buffer.byteLength });
       const result = solveQualityAtSizePacked(solver, payload, keys.length, count,
         { integrated: engine === 'integrated', seedIds });
-      trace?.('threshold-native-return', { wasmBytes:instance.exports.memory.buffer.byteLength });
       response = { result: result && keyedQualityResult(result, keys) };
     }
   } catch (error) { response = { error: { name: error.name, message: error.message } }; }

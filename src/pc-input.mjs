@@ -1,4 +1,4 @@
-import { decoder } from "tetris-fumen";
+import { decoder } from "./vendor/tetris-fumen/index.mjs";
 import { assembledPageField, scanFumenField, popcount } from "./board.mjs";
 import { expandPattern, parsePattern, PatternExpansionError } from "./pattern.mjs";
 
@@ -36,6 +36,12 @@ export function validateClearHeight(clear = 4) {
   return clear;
 }
 
+export function validateBooleanOption(name, value) {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new RangeError(`option '${name}' must be a boolean, got ${typeof value}`);
+  }
+}
+
 export function decodeSourceFumen(sourceFumen) {
   if (typeof sourceFumen !== "string" || !sourceFumen.trim()) {
     const got = sourceFumen === null ? "null" : typeof sourceFumen === "string" ? "empty string" : typeof sourceFumen;
@@ -64,14 +70,35 @@ export function decodeAndValidate(sourceFumen, clear = 4) {
   return { page, board };
 }
 
-export function withBoardPatternLimitHint(pattern, { board, clear, useHold = true, allowCountMode = false }, run) {
+export function pcCellCounts(board, clear) {
+  const occupiedCells = popcount(board);
+  const remainingCells = clear * 10 - occupiedCells;
+  return { occupiedCells, remainingCells, piecesNeeded: remainingCells / 4 };
+}
+
+export function validatePcBoardAndPatternDepth(board, clear, depth, { allowFilled = false } = {}) {
+  const { remainingCells: empty, piecesNeeded } = pcCellCounts(board, clear);
+  if (empty <= 0 && !allowFilled) {
+    throw new RangeError(`Board has no empty cells to complete a ${clear}-line PC: EmptyCount=${empty}`);
+  }
+  if (empty % 4 !== 0) {
+    throw new RangeError(`Empty block in field should be multiples of 4: EmptyCount=${empty}`);
+  }
+  if (depth < piecesNeeded) {
+    throw new RangeError(`Should specify equal to or more than ${piecesNeeded} pieces: CurrentPieces=${depth}`);
+  }
+  return piecesNeeded;
+}
+
+export function withPcPattern(pattern, { board, clear, useHold, allowCountMode = false }, run) {
+  const { depth } = parsePattern(pattern);
+  const piecesNeeded = validatePcBoardAndPatternDepth(board, clear, depth);
   try {
-    return run();
+    return run(piecesNeeded, depth);
   } catch (error) {
     if (!(error instanceof PatternExpansionError)) throw error;
-    const empty = clear * 10 - popcount(board);
-    const needed = Math.floor(empty / 4) + (useHold ? 1 : 0);
-    if (empty <= 0 || empty % 4 !== 0 || parsePattern(pattern).depth <= needed) throw error;
+    const needed = piecesNeeded + (useHold ? 1 : 0);
+    if (depth <= needed) throw error;
     const hint = `this ${clear}-line board needs at most ${needed} pieces${useHold ? ' with Hold' : ''}; shorten the pattern${allowCountMode ? " or use outputMode: 'count'" : ''}`;
     throw new PatternExpansionError(error.limit, hint);
   }
@@ -79,18 +106,11 @@ export function withBoardPatternLimitHint(pattern, { board, clear, useHold = tru
 
 export function pcGeometry(sourceFumen, clear = 4) {
   const { page, board } = decodeAndValidate(sourceFumen, clear);
-  const occupiedCells = popcount(board);
-  const remainingCells = clear * 10 - occupiedCells;
-  if (remainingCells <= 0 || remainingCells % 4 !== 0) {
+  const counts = pcCellCounts(board, clear);
+  if (counts.remainingCells <= 0 || counts.remainingCells % 4 !== 0) {
     throw new Error(`current board cannot complete a ${clear}-line PC`);
   }
-  return {
-    page,
-    board,
-    occupiedCells,
-    remainingCells,
-    piecesNeeded: remainingCells / 4,
-  };
+  return { page, board, ...counts };
 }
 
 export function exactQueue(pattern, expectedLength, requestName = "single-queue solve") {

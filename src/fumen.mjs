@@ -1,4 +1,4 @@
-import {decoder,encoder,Field} from 'tetris-fumen';
+import {decoder,encoder,Field} from './vendor/tetris-fumen/index.mjs';
 import { RUST_PIECE_ORDER } from './pc-wasm-abi.mjs';
 
 export function solutionPage(initialBoard,solution,comment='',height=4){

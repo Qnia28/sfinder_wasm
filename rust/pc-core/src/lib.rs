@@ -1,10 +1,10 @@
 mod best_language;
 mod board;
+pub mod cover;
 mod dag;
 mod geometry;
 mod hashing;
 mod legal;
-pub mod cover;
 mod movement;
 pub mod order_language;
 mod pattern;
@@ -29,13 +29,13 @@ pub use hashing::{FastBuildHasher, FastHasher, FastMap, FastSet};
 pub use legal::LegalTables;
 #[cfg(test)]
 use legal::PackedBoards;
-#[cfg(test)]
-use movement::{raw_kicks, reachable_placements_bfs, valid_anchor_masks};
 pub use movement::{
     CELLS, Placement, reachable_exact_locked, reachable_placements,
     reachable_placements_with_physics, tspin_kind_exact,
 };
 use movement::{MAX_X, MAX_Y, place_bits, reachable_placements_into_filtered};
+#[cfg(test)]
+use movement::{raw_kicks, reachable_placements_bfs, valid_anchor_masks};
 pub use pattern::PatternRunError;
 pub use piece::{Physics, Piece};
 use queue_trie::{LanguageCoverageScratch, QueueTrie, QueueTrieScratch};
@@ -83,11 +83,8 @@ pub(crate) fn piece_fits_last_4(board: u64, p: Piece, height: u8) -> bool {
     let max_x = &MAX_X[p as usize];
     let max_y = &MAX_Y[p as usize];
     let h = height as u32;
-    (0..4).any(|o| {
-        pattern == shapes[o]
-            && min_x <= max_x[o] as u32
-            && min_y + (max_y[o] as u32) < h
-    })
+    (0..4)
+        .any(|o| pattern == shapes[o] && min_x <= max_x[o] as u32 && min_y + (max_y[o] as u32) < h)
 }
 
 #[derive(Clone)]
@@ -198,6 +195,8 @@ pub struct PcSolver {
     pub(crate) probability_dags: FastMap<pattern::ProbabilityKey, pattern::ProbabilityGeometry>,
     #[cfg(any(test, feature = "research"))]
     pattern_dag_limits: (usize, usize),
+    #[cfg(any(test, feature = "research"))]
+    pub pattern_stats: pattern::PatternStats,
     height: u8,
     prune: bool,
     // Shared between solvers of different heights; see `share_legal_from`.
@@ -257,11 +256,14 @@ impl PcSolver {
             probability_dags: FastMap::default(),
             #[cfg(any(test, feature = "research"))]
             pattern_dag_limits: pattern::DEFAULT_DAG_LIMITS,
+            #[cfg(any(test, feature = "research"))]
+            pattern_stats: Default::default(),
             probe_node_limit: u64::MAX,
             probe_exhausted: false,
         }
     }
-    pub fn set_prune(&mut self, v: bool) {
+    #[cfg(test)]
+    fn set_prune(&mut self, v: bool) {
         if self.prune != v {
             self.prune = v;
             self.clear_placement_cache();
@@ -340,19 +342,6 @@ impl PcSolver {
         self.trim_cache_between_requests();
     }
 
-    pub fn reset_stats(&mut self) {
-        self.reconstruction_visits = 0;
-        self.reconstruction_skipped = 0;
-        self.probability_paths = 0;
-        self.probability_language_nodes = 0;
-        self.probability_fallback = false;
-        self.nodes = 0;
-        self.memo_hits = 0;
-        self.placement_cache_hits = 0;
-        self.placement_cache_misses = 0;
-        self.placement_cache_evictions = 0;
-        self.legal_rejects = 0
-    }
     fn compute_placement_set(&mut self, board: u64, p: Piece) -> PlacementSet {
         self.placement_cache_misses += 1;
         let height = self.height;
@@ -572,26 +561,16 @@ impl PcSolver {
             })
     }
 
-    // Fast zero-allocation lookup when exactly one tetromino remains.
-    // Returns Some(pl_opt) when the finish oracle/fast-path handles it directly,
-    // or None when the caller must fall back to placement_set() (e.g. 2..=4L without LGB2).
     #[inline]
-    pub(crate) fn finish_placement_direct(&self, board: u64, p: Piece) -> Option<Option<Placement>> {
-        if let Some(result) = self.tail_finish_placement(board, p) {
-            return Some(result);
-        }
-        Some(self.generic_finish_placement(board, p))
+    pub(crate) fn finish_placement_direct(&self, board: u64, p: Piece) -> Option<Placement> {
+        // An oracle miss is conclusive; only an unavailable oracle needs a search.
+        self.tail_finish_placement(board, p)
+            .unwrap_or_else(|| self.generic_finish_placement(board, p))
     }
 
-    // When exactly one tetromino remains, LGB2 contains the exact finishing
-    // lock state.  Enumeration therefore keeps the same final geometry while
-    // avoiding a full movement search.  LGB1 transparently falls back to the
-    // normal placement cache.
     fn placement_set_for_remaining(&mut self, board: u64, p: Piece, remaining: u8) -> PlacementSet {
-        if remaining == 1
-            && let Some(result) = self.finish_placement_direct(board, p)
-        {
-            return match result {
+        if remaining == 1 {
+            return match self.finish_placement_direct(board, p) {
                 Some(pl) => PlacementSet {
                     placements: Rc::from([pl]),
                 },
@@ -711,15 +690,14 @@ impl PcSolver {
             self.cache_budget,
         ) as u64;
     }
-
-    // Existence-only pattern batch for 5..=6-line compatibility mode. It
-    // shares the same multiset geometry DAG and queue-trie Hold projection as
-    // full pattern enumeration, but skips solution-colour reconstruction.
-    // This is the hot path for chance/solve-rate queries.
 }
 
-pub use queue_codec::{decode_queue_array, decode_queue_bits, encode_queue_ascii};
-pub use reverse::{geometric_predecessor_pairs, geometric_predecessors};
+pub use queue_codec::decode_queue_array;
+#[cfg(test)]
+use queue_codec::encode_queue_ascii;
+pub use reverse::geometric_predecessor_pairs;
+#[cfg(test)]
+use reverse::geometric_predecessors;
 
 #[cfg(test)]
 mod tests;

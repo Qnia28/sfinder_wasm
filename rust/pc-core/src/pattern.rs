@@ -9,7 +9,47 @@ pub enum PatternRunError {
     DagLimitExceeded,
 }
 
+#[cfg(any(test, feature = "research"))]
+#[derive(Default, Debug)]
+pub struct PatternStats {
+    pub builds: u64,
+    pub nodes_built: usize,
+    pub edges_built: usize,
+    pub peak_nodes: usize,
+    pub peak_edges: usize,
+    pub nodes_compacted: usize,
+    pub edges_compacted: usize,
+    pub stage7_pruned: usize,
+    pub stage7_boards: usize,
+    pub path_rebuilds: usize,
+    pub language_exceeded_roots: usize,
+    pub layers: [LayerStats; 16],
+}
+
+#[cfg(any(test, feature = "research"))]
+#[derive(Default, Debug)]
+pub struct LayerStats {
+    pub states: usize,
+    pub boards: usize,
+    pub edges: usize,
+    pub candidates: usize,
+}
+
+#[cfg(any(test, feature = "research"))]
+impl PatternStats {
+    fn layer(&mut self, remaining: u8, states: usize, nodes: usize, edges: usize) {
+        let layer = &mut self.layers[remaining as usize];
+        layer.states = states;
+        layer.edges = edges - self.edges_built;
+        self.nodes_built = nodes;
+        self.edges_built = edges;
+        self.peak_nodes = self.peak_nodes.max(nodes);
+        self.peak_edges = self.peak_edges.max(edges);
+    }
+}
+
 // Compact 16-byte layer entry (zero padding) for board-sorted BFS layers.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct LayerNode {
     board: u64,
@@ -20,11 +60,13 @@ struct LayerNode {
 // Reusable 4-byte-per-slot open-addressing index over `next_layer` (6x smaller
 // than `FastMap<MultisetState, u32>` and reused across layers to avoid WASM32
 // allocator fragmentation).
+#[cfg(test)]
 struct LayerStateTable {
     slots: Vec<u32>,
     mask: usize,
 }
 
+#[cfg(test)]
 impl LayerStateTable {
     fn new() -> Self {
         Self {
@@ -198,25 +240,22 @@ impl PcSolver {
     }
 
     #[inline]
-    fn can_finish_last_piece(&mut self, board: u64, piece: Piece) -> bool {
-        let full = full_board(self.height);
+    fn can_finish_last_piece(&self, board: u64, piece: Piece) -> bool {
         if let Some(can) = self.stage9_can_finish_exact(board, piece) {
             can
-        } else if let Some(opt_pl) = self.finish_placement_direct(board, piece) {
-            opt_pl.is_some_and(|pl| pl.board == full)
         } else {
-            self.placement_set(board, piece)
-                .placements
-                .iter()
-                .any(|pl| pl.board == full)
+            self.finish_placement_direct(board, piece)
+                .is_some_and(|pl| pl.board == full_board(self.height))
         }
     }
-
 }
 
 #[path = "pattern_dag.rs"]
 mod dag;
-#[path = "pattern_probability.rs"]
-mod probability;
 #[path = "pattern_enumerate.rs"]
 mod enumerate;
+#[cfg(test)]
+#[path = "pattern_dag_legacy.rs"]
+mod legacy;
+#[path = "pattern_probability.rs"]
+mod probability;

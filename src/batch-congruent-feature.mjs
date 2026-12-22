@@ -3,42 +3,83 @@ import { createPatternPrefixSource, validateMaxBatchPrefixes } from './pattern-p
 import { normalizeCoverMode } from './batch-orders.mjs';
 import { MAX_PATTERN_CASES, PatternExpansionError } from './pattern.mjs';
 import { CongruentLimitError, validateCongruentLimit } from './batch-wasm-backend.mjs';
-import { encoder } from "tetris-fumen";
+import { encoder } from "./vendor/tetris-fumen/index.mjs";
 import { coverTargets } from "./batch-cover.mjs";
 import {
   batchReachability, validateMirror, solutionFromOps, createCongruentQueuePrefixes,
   findCongruentSolutions,
 } from "./batch-setup.mjs";
 import { fieldMasks } from "./batch-geometry.mjs";
+import { popcount } from "./board.mjs";
 import { solutionPage } from "./fumen.mjs";
-import { expandPattern, expandPatternCasesInternal, normalizeFinderPattern } from "./pattern.mjs";
-import { decodeSourceFumen, validateClearHeight } from "./pc-input.mjs";
+import { expandPattern, expandPatternCasesInternal, normalizeFinderPattern, parsePattern } from "./pattern.mjs";
+import { decodeSourceFumen, validateBooleanOption, validateClearHeight } from "./pc-input.mjs";
 
-export async function calculateCongruent({
+export async function calculateCongruent(input, context, ready, encode) {
+  validateBooleanOption("useHold", input.useHold);
+  validateBooleanOption("blueGarbage", input.blueGarbage);
+  return generateCongruent(input, context, ready, encode);
+}
+
+function prepareCongruentPages(pages, clear, blueGarbage, depth) {
+  const feasible = [];
+  let maxFill = 0;
+  let firstBadFill, shortest;
+  for (const [i, page] of pages.entries()) {
+    let { base, fill } = fieldMasks(page, clear);
+    if (blueGarbage) {
+      fill |= base;
+      base = 0n;
+    }
+    const fillCells = popcount(fill);
+    maxFill = Math.max(maxFill, fillCells);
+    const pageNumber = (page.index ?? i) + 1;
+    if (fillCells % 4 !== 0) {
+      firstBadFill ??= { pageNumber, fillCells };
+      continue;
+    }
+    const piecesNeeded = fillCells / 4;
+    if (depth < piecesNeeded) {
+      if (!shortest || piecesNeeded < shortest.piecesNeeded) shortest = { pageNumber, piecesNeeded };
+      continue;
+    }
+    feasible.push({ base, fill });
+  }
+  if (feasible.length) return { preparedPages: feasible, maxFill };
+
+  const prefix = pages.length > 1 ? `Fumen page ${(shortest ?? firstBadFill).pageNumber}: ` : "";
+  if (shortest) {
+    throw new RangeError(
+      `${prefix}Should specify equal to or more than ${shortest.piecesNeeded} pieces: CurrentPieces=${depth}`,
+    );
+  }
+  throw new RangeError(`${prefix}Fill block in field should be multiples of 4: FillCount=${firstBadFill.fillCells}`);
+}
+
+async function generateCongruent({
   sourceFumen,
   pattern,
   clear = 4,
   blueGarbage = false,
   useHold = true,
-  _keepVariants = false,
   maxSolutions = 20000,
 }, context, ready, encode) {
-  validateCongruentLimit(maxSolutions);
-  validateClearHeight(clear);
-  const pages = context?.pages ?? decodeSourceFumen(sourceFumen);
-  const finderPattern = normalizeFinderPattern(pattern);
+  let { preparedPages, finderPattern } = context ?? {};
+  if (!preparedPages) {
+    validateCongruentLimit(maxSolutions);
+    validateClearHeight(clear);
+    const pages = decodeSourceFumen(sourceFumen);
+    const { depth } = parsePattern(pattern);
+    finderPattern = normalizeFinderPattern(pattern);
+    preparedPages = prepareCongruentPages(pages, clear, blueGarbage, depth).preparedPages;
+  }
   const queues = context?.queues ?? expandPattern(finderPattern);
   const reachability = await batchReachability(clear, "tetrio");
   ready?.();
   const out = [];
   const getQueuePrefixes = createCongruentQueuePrefixes(queues);
   reachability.withSession(() => {
-  for (const page of pages) {
-    let { base, fill } = fieldMasks(page, clear);
-    if (blueGarbage) {
-      fill |= base;
-      base = 0n;
-    }
+  for (const { base, fill } of preparedPages) {
     const remaining = maxSolutions - out.length;
     let solutions;
     try {
@@ -46,11 +87,9 @@ export async function calculateCongruent({
         base,
         fill,
         queues,
-        height: clear,
         reachability,
         useHold,
         maxSolutions: remaining > 0 ? remaining : 1,
-        keepVariants: _keepVariants,
         getQueuePrefixes,
       });
     } catch (error) {
@@ -61,14 +100,7 @@ export async function calculateCongruent({
       if (solutions.length > 0) throw new CongruentLimitError(maxSolutions);
       continue;
     }
-    for (const solution of solutions) {
-      if (_keepVariants) {
-        out.push({ ...solution, base });
-      } else {
-        const { variants, ...publicSolution } = solution;
-        out.push({ ...publicSolution, base });
-      }
-    }
+    for (const solution of solutions) out.push({ ...solution, base });
   }
   });
   if (!out.length) throw new Error("no congruent solutions");
@@ -94,28 +126,31 @@ export async function calculateCongruentCover({
   maxSolutions = 20000, maxBatchPrefixes = 65536,
 }, ready, encode) {
   validateMirror(mirror);
+  validateBooleanOption("useHold", useHold);
+  validateBooleanOption("blueGarbage", blueGarbage);
   if (!['variants','coverage','count'].includes(outputMode)) throw new RangeError(`unsupported congruent-cover outputMode '${outputMode}'`);
   validateClearHeight(clear);
   mode = normalizeCoverMode(mode);
-  if (outputMode === 'count') validateMaxBatchPrefixes(maxBatchPrefixes);
-  let pages, queues;
+  const context = { encode: outputMode === 'variants' };
   if (outputMode === 'count') {
-    pages = decodeSourceFumen(sourceFumen);
-    let take=0;
-    for(const page of pages){
-      const masks=fieldMasks(page,clear);let bits=masks.fill|(blueGarbage?masks.base:0n),cells=0;
-      for(;bits;bits&=bits-1n)cells++;
-      take=Math.max(take,Math.floor(cells/4)+(useHold?1:0));
-    }
-    const source=createPatternPrefixSource(normalizeFinderPattern(pattern),take),unique=new Set();
-    for(const entry of source.prefixes()){
+    validateCongruentLimit(maxSolutions);
+    validateMaxBatchPrefixes(maxBatchPrefixes);
+    const pages = decodeSourceFumen(sourceFumen);
+    const { depth } = parsePattern(pattern);
+    context.finderPattern = normalizeFinderPattern(pattern);
+    const { preparedPages, maxFill } = prepareCongruentPages(pages, clear, blueGarbage, depth);
+    context.preparedPages = preparedPages;
+    const take = Math.floor(maxFill / 4) + (useHold ? 1 : 0);
+    const source = createPatternPrefixSource(context.finderPattern, take);
+    const unique = new Set();
+    for (const entry of source.prefixes()) {
       unique.add(entry.queue);
-      if(unique.size>MAX_PATTERN_CASES)throw new PatternExpansionError(MAX_PATTERN_CASES);
+      if (unique.size > MAX_PATTERN_CASES) throw new PatternExpansionError(MAX_PATTERN_CASES);
     }
-    queues=[...unique];
+    context.queues = [...unique];
   }
-  const congruent = await calculateCongruent({sourceFumen,pattern,clear,blueGarbage,useHold,maxSolutions},
-    {pages,queues,encode:outputMode==='variants'}, ready);
+  const congruent = await generateCongruent(
+    { sourceFumen, pattern, clear, blueGarbage, useHold, maxSolutions }, context, ready);
   // Setup uses TETRIO; the subsequent cover must derive its own Jstris orders.
   const targets=congruent.solutions.map(({base,operations,comment,key})=>({base,operations,comment,key}));
   if(outputMode==='count'){

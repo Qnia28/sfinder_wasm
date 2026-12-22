@@ -28,7 +28,7 @@ Static, unrelated Fumen pages continue to be analyzed as separate targets.
 
 For queues longer than the packed WASM limit (21 pieces), Cover stages only the prefix needed by the largest accelerated target, plus one piece when Hold is enabled. The result maps back to the original cases, including duplicates.
 
-Even the tallest supported target has only 60 cells, so every 2–6-line target fits within 15 operations and uses `batch_wasm.wasm`. The internal JavaScript order search does not add support for larger targets.
+Even the tallest supported target has only 60 cells, so every 2–6-line target fits within 15 operations and uses `batch_wasm.wasm`.
 
 The exact reverse-reachability graph uses compact integer state IDs, a fixed
 visited bitset, a fixed stack, and precomputed SRS-origin cells/bounds rather

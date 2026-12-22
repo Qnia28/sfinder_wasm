@@ -1,7 +1,11 @@
 # Fumen processing
 
-Fumen input and output use the public API of `tetris-fumen` 1.1.3. The decoder
-reads the complete source, including trailing pages. For Batch coverage,
+Fumen input and output use a [bundled ES module copy](../src/vendor/tetris-fumen/index.mjs)
+of `tetris-fumen` 1.1.3. It reads encoded values with a cursor instead of
+shifting the remaining array and initializes empty fields with a single array
+fill. See [third-party notices](../THIRD_PARTY_NOTICES.md) for the source and license.
+
+The decoder reads the complete source, including trailing pages. For Batch coverage,
 `mirror: true` includes mirrored targets; Fumen page flags are decoded separately.
 
 ## Request-local input reuse

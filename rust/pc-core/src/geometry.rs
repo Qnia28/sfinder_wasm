@@ -228,7 +228,8 @@ impl<P: Projection> Walk<'_, P> {
                     let last_mask = self.full_orig & !(self.initial_board | colour.occupied());
                     debug_assert_eq!(last_mask.count_ones(), 4);
                     let final_colour = colour.with_piece_mask(lp, last_mask);
-                    self.projection.finish(final_colour, final_queue, &mut self.out);
+                    self.projection
+                        .finish(final_colour, final_queue, &mut self.out);
                 }
             } else {
                 self.visit(GeometryState {

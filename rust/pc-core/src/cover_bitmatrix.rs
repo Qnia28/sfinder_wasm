@@ -118,7 +118,11 @@ pub(super) fn gain_uncovered_nz(coverage: &[u64], uncovered: &[u64], nz_words: &
 }
 
 #[inline]
-pub(super) fn covers_all_uncovered_nz(coverage: &[u64], uncovered: &[u64], nz_words: &[usize]) -> bool {
+pub(super) fn covers_all_uncovered_nz(
+    coverage: &[u64],
+    uncovered: &[u64],
+    nz_words: &[usize],
+) -> bool {
     for &w in nz_words {
         let u = uncovered[w];
         if (coverage[w] & u) != u {
@@ -185,6 +189,7 @@ pub(super) fn lower_bound_prunes(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn available_lower_bound_prunes(
     uncovered: &[u64],
     nz_words: &[usize],
@@ -333,7 +338,10 @@ impl MinimalRowScratch {
     }
 }
 
-pub(super) fn minimal_active_id_rows(normalized: &[Vec<(u32, u32)>], solution_count: usize) -> Vec<Vec<u32>> {
+pub(super) fn minimal_active_id_rows(
+    normalized: &[Vec<(u32, u32)>],
+    solution_count: usize,
+) -> Vec<Vec<u32>> {
     let id_rows: Vec<Vec<u32>> = normalized
         .iter()
         .map(|row| row.iter().map(|&(id, _)| id).collect())
@@ -354,7 +362,10 @@ pub(super) struct StaticCoverModel {
 }
 
 impl StaticCoverModel {
-    pub(super) fn from_case_candidates(mut case_candidates: Vec<Vec<u32>>, solution_count: usize) -> Self {
+    pub(super) fn from_case_candidates(
+        mut case_candidates: Vec<Vec<u32>>,
+        solution_count: usize,
+    ) -> Self {
         // Stable sort by row length preserves original active index tie-break.
         case_candidates.sort_by_key(Vec::len);
         let active_count = case_candidates.len();
@@ -427,7 +438,6 @@ pub(super) fn greedy_cover(full: &[u64], solution_coverage: &FlatBitMatrix) -> O
     }
     Some(selected)
 }
-
 
 #[inline]
 pub(super) fn words_subset(a: &[u64], b: &[u64]) -> bool {
@@ -515,7 +525,6 @@ pub(super) fn normalize_quality_cases(
     }
     Some(normalized)
 }
-
 
 #[inline]
 pub(super) fn available_candidate(id: usize, selected: &[bool], excluded: &[bool]) -> bool {

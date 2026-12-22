@@ -114,7 +114,7 @@ pub unsafe extern "C" fn solver_share_legal(dst: *mut WasmSolver, src: *const Wa
 mod tests {
     use super::*;
     use crate::{enumeration::solver_can_pc_pattern_many, stats::solver_probability_session};
-    use pc_core::encode_queue_ascii;
+    use pc_core::Piece;
 
     #[test]
     fn release_scratch_frees_every_result_buffer() {
@@ -165,8 +165,8 @@ mod tests {
         let ptr = &raw mut solver;
         // A single stage-0 board (empty).
         let legal_pack = b"LGB1\x01\x00\x01\x00\x00\x00\x00";
-        let queue = encode_queue_ascii("OOOOO").unwrap();
         let len = 5;
+        let queue = (0..len).fold(0u64, |bits, _| (bits << 3) | Piece::O as u64);
         let stats = |s: &WasmSolver| {
             [
                 s.core.nodes,

@@ -1,9 +1,43 @@
 use super::*;
-use crate::dag::EXIST_STATIC_EDGE_COUNT;
+#[path = "pattern_compact.rs"]
+mod compact;
+#[path = "pattern_layer.rs"]
+mod layer;
+use layer::{Layer, LayerIndex, Stage7, pair};
+#[cfg(test)]
+#[path = "pattern_dag_tests.rs"]
+mod tests;
 
-#[inline]
-fn check_edge_limit(len: usize, max_edges: usize) -> Option<()> {
-    (len < max_edges).then_some(())
+struct Builder<E> {
+    nodes: Vec<FlatDagNode>,
+    edges: Vec<E>,
+    max_nodes: usize,
+    max_edges: usize,
+    next: Layer,
+    index: LayerIndex,
+    #[cfg(any(test, feature = "research"))]
+    peak_edges: usize,
+}
+
+#[derive(Default)]
+struct Expansion {
+    sets: [Option<PlacementSet>; 7],
+    // Per piece, (next board index, placement index) in first-encounter order.
+    moves: [Vec<(u32, usize)>; 7],
+    stage7: Stage7,
+}
+
+trait PatternEdge: Copy {
+    const EXISTENCE: bool;
+    fn placement(next: u32, pl: Placement, height: u8) -> Self;
+    fn tail<const CHECK: bool>(
+        build: &mut Builder<Self>,
+        solver: &mut PcSolver,
+        expansion: &mut Expansion,
+        board: u64,
+        counts: u32,
+        remaining: u8,
+    ) -> Option<()>;
 }
 
 impl PcSolver {
@@ -12,544 +46,448 @@ impl PcSolver {
         start_board: u64,
         roots: &FastSet<u32>,
     ) -> Option<(FlatDag, Vec<u32>, Vec<u32>)> {
-        let (max_nodes, max_edges) = self.pattern_dag_limits();
-        if roots.len() > max_nodes {
-            return None;
+        let mut dag = FlatDag::default();
+        let mut entries = self.build_layers(start_board, roots, &mut dag.nodes, &mut dag.edges)?;
+        dag.productive.resize(dag.nodes.len(), 0);
+        entries.retain(|&(root, _)| flat_dag_productive(&mut dag, root));
+        let (mut ids, counts): (Vec<_>, _) = entries.into_iter().unzip();
+        dag.compact(&mut ids);
+        #[cfg(any(test, feature = "research"))]
+        {
+            self.pattern_stats.nodes_compacted = dag.nodes.len();
+            self.pattern_stats.edges_compacted = dag.edges.len();
         }
-        let mut nodes = Vec::with_capacity(roots.len());
-        let mut edges = Vec::new();
-        let mut cur_layer: Vec<LayerNode> = Vec::with_capacity(roots.len());
-        let mut next_layer: Vec<LayerNode> = Vec::new();
-        let mut next_table = LayerStateTable::new();
-        let mut root_entries: Vec<(u32, u32)> = Vec::with_capacity(roots.len());
-        for &remaining_counts in roots {
-            let id = nodes.len() as u32;
-            nodes.push(FlatDagNode::default());
-            cur_layer.push(LayerNode {
-                board: start_board,
-                remaining_counts,
-                node_id: id,
-            });
-            root_entries.push((id, remaining_counts));
-        }
-
-        // Layer-by-layer BFS sorted by `board`: identical boards are adjacent,
-        // replacing the layer-wide placement HashMap with a 7-slot stack array
-        // and reusing one compact 4-byte-slot LayerStateTable across layers.
-        let full = full_board(self.height);
-        let total_cells = self.height as u32 * 10;
-
-        while !cur_layer.is_empty() {
-            if cur_layer.len() > 1 {
-                cur_layer.sort_unstable_by_key(|item| item.board);
-            }
-            let remaining = Self::multiset_total(cur_layer[0].remaining_counts);
-            next_layer.clear();
-            if remaining > 2 {
-                next_table.clear();
-            }
-            let mut prev_board = u64::MAX;
-            let mut board_sets: [Option<PlacementSet>; 7] = Default::default();
-
-            for &item in &cur_layer {
-                debug_assert_eq!(Self::multiset_total(item.remaining_counts), remaining);
-                self.nodes += 1;
-                if item.board != prev_board {
-                    prev_board = item.board;
-                    board_sets = Default::default();
-                }
-                let edge_start = edges.len();
-                for piece in Piece::ALL {
-                    if Self::multiset_count(item.remaining_counts, piece) == 0 {
-                        continue;
-                    }
-                    let next_counts = Self::multiset_dec(item.remaining_counts, piece);
-                    if remaining == 1 {
-                        if let Some(opt_pl) = self.finish_placement_direct(item.board, piece) {
-                            if let Some(pl) = opt_pl
-                                && pl.board == full
-                            {
-                                check_edge_limit(edges.len(), max_edges)?;
-                                edges.push(DagEdge::new(
-                                    TERMINAL_NODE,
-                                    piece,
-                                    pl.orientation,
-                                    pl.x,
-                                    pl.y,
-                                    7,
-                                    pl.raw_board,
-                                    self.height,
-                                ));
-                            }
-                            continue;
-                        }
-                        let set = self.placement_set_for_board(
-                            item.board,
-                            piece,
-                            &mut board_sets,
-                            true,
-                        );
-                        for &pl in set.placements.iter() {
-                            if pl.board == full {
-                                check_edge_limit(edges.len(), max_edges)?;
-                                edges.push(DagEdge::new(
-                                    TERMINAL_NODE,
-                                    piece,
-                                    pl.orientation,
-                                    pl.x,
-                                    pl.y,
-                                    7,
-                                    pl.raw_board,
-                                    self.height,
-                                ));
-                            }
-                        }
-                        continue;
-                    }
-                    if remaining == 2 {
-                        let next_idx = (next_counts.trailing_zeros() >> 2) as u8;
-                        let next_mask = 1u8 << next_idx;
-                        if !self.stage8_pair_allows(item.board, piece, next_mask, 2) {
-                            continue;
-                        }
-                        let lp = Piece::ALL[next_idx as usize];
-                        let set = self.placement_set_for_board(
-                            item.board,
-                            piece,
-                            &mut board_sets,
-                            false,
-                        );
-                        for &pl in set.placements.iter() {
-                            if pl.board == full || total_cells - pl.board.count_ones() != 4 {
-                                continue;
-                            }
-                            if !piece_fits_last_4(pl.board, lp, self.height) {
-                                continue;
-                            }
-                            if self.can_finish_last_piece(pl.board, lp) {
-                                // 2-step terminal leaf: skip creating Stage-9 DAG nodes; the
-                                // final piece uniquely fills the remaining 4 empty original cells.
-                                check_edge_limit(edges.len(), max_edges)?;
-                                edges.push(DagEdge::new(
-                                    terminal_last_piece_node(lp),
-                                    piece,
-                                    pl.orientation,
-                                    pl.x,
-                                    pl.y,
-                                    7,
-                                    pl.raw_board,
-                                    self.height,
-                                ));
-                            }
-                        }
-                        continue;
-                    }
-                    let set =
-                        self.placement_set_for_board(item.board, piece, &mut board_sets, true);
-                    let expected_cells = (remaining - 1) as u32 * 4;
-                    for &pl in set.placements.iter() {
-                        if pl.board == full {
-                            continue;
-                        }
-                        let remaining_cells = total_cells - pl.board.count_ones();
-                        if remaining_cells != expected_cells {
-                            continue;
-                        }
-                        if remaining == 3 && !self.stage8_allows_counts(pl.board, next_counts) {
-                            continue;
-                        }
-                        let child = next_table.get_or_insert(
-                            pl.board,
-                            next_counts,
-                            &mut next_layer,
-                            &mut nodes,
-                            max_nodes,
-                        )?;
-                        check_edge_limit(edges.len(), max_edges)?;
-                        edges.push(DagEdge::new(
-                            child,
-                            piece,
-                            pl.orientation,
-                            pl.x,
-                            pl.y,
-                            7,
-                            pl.raw_board,
-                            self.height,
-                        ));
-                    }
-                }
-                nodes[item.node_id as usize] = FlatDagNode {
-                    edge_start: edge_start as u32,
-                    edge_len: (edges.len() - edge_start) as u32,
-                };
-            }
-            drop(board_sets);
-            std::mem::swap(&mut cur_layer, &mut next_layer);
-        }
-        drop(cur_layer);
-        drop(next_layer);
-        drop(next_table);
-
-        let mut dag = FlatDag {
-            productive: vec![0u8; nodes.len()],
-            nodes,
-            edges,
-        };
-        for &(root, _) in &root_entries {
-            flat_dag_productive(&mut dag, root);
-        }
-        let mut root_ids = Vec::with_capacity(root_entries.len());
-        let mut root_counts = Vec::with_capacity(root_entries.len());
-        for (root, counts) in root_entries {
-            if dag.productive[root as usize] == 2 {
-                root_ids.push(root);
-                root_counts.push(counts);
-            }
-        }
-        Some((dag, root_ids, root_counts))
+        Some((dag, ids, counts))
     }
 
-    // Compact existence-only order DAG for Chance and Saves. Uses 8-byte
-    // deduplicated edges, board-sorted layers with stack-allocated per-board
-    // caches, and resolves Stage 8 directly into 77 static terminal nodes.
     pub(crate) fn build_existence_dag(
         &mut self,
         start_board: u64,
         roots: &FastSet<u32>,
     ) -> Option<(ExistDag, Vec<u32>, Vec<u32>)> {
-        let (max_nodes, max_edges) = self.pattern_dag_limits();
-        if EXIST_STATIC_NODE_COUNT as usize + roots.len() > max_nodes
-            || EXIST_STATIC_EDGE_COUNT > max_edges
-        {
-            return None;
-        }
         let (mut nodes, mut edges) = ExistDag::init_static_nodes();
-        let mut cur_layer: Vec<LayerNode> = Vec::with_capacity(roots.len());
-        let mut next_layer: Vec<LayerNode> = Vec::new();
-        let mut next_table = LayerStateTable::new();
-        let mut root_entries: Vec<(u32, u32)> = Vec::with_capacity(roots.len());
-        for &remaining_counts in roots {
-            let id = nodes.len() as u32;
-            nodes.push(FlatDagNode::default());
-            cur_layer.push(LayerNode {
-                board: start_board,
-                remaining_counts,
-                node_id: id,
-            });
-            root_entries.push((id, remaining_counts));
-        }
-
-        let can_cache_stage7 = self.height == 4 && self.stage8_oracle_entries() > 0;
-        let full = full_board(self.height);
-        let total_cells = self.height as u32 * 10;
-
-        while !cur_layer.is_empty() {
-            if cur_layer.len() > 1 {
-                cur_layer.sort_unstable_by_key(|item| item.board);
-            }
-            let remaining = Self::multiset_total(cur_layer[0].remaining_counts);
-            next_layer.clear();
-            if remaining > 2 {
-                next_table.clear();
-            }
-            let mut prev_board = u64::MAX;
-            let mut board_sets: [Option<PlacementSet>; 7] = Default::default();
-            let mut stage7_pairs: [Option<[u8; 7]>; 7] = Default::default();
-
-            for &item in &cur_layer {
-                debug_assert_eq!(Self::multiset_total(item.remaining_counts), remaining);
-                self.nodes += 1;
-                if item.board != prev_board {
-                    prev_board = item.board;
-                    board_sets = Default::default();
-                    if remaining == 3 {
-                        stage7_pairs = Default::default();
-                    }
-                }
-                let edge_start = edges.len();
-
-                if remaining == 1 {
-                    let p_idx = (item.remaining_counts.trailing_zeros() >> 2) as usize;
-                    let piece = Piece::ALL[p_idx];
-                    if self.can_finish_last_piece(item.board, piece) {
-                        check_edge_limit(edges.len(), max_edges)?;
-                        edges.push(ExistEdge {
-                            next: TERMINAL_NODE,
-                            piece,
-                        });
-                    }
-                } else if remaining == 2
-                    && let Some(&masks) = self.stage8_pair_masks_exact(item.board)
-                {
-                    let a = (item.remaining_counts.trailing_zeros() >> 2) as usize;
-                    let rest = item.remaining_counts - (1u32 << (a * 4));
-                    let b = (rest.trailing_zeros() >> 2) as usize;
-                    if (masks[a] & (1u8 << b)) != 0 {
-                        check_edge_limit(edges.len(), max_edges)?;
-                        edges.push(ExistEdge {
-                            next: exist_leaf_single(b),
-                            piece: Piece::ALL[a],
-                        });
-                    }
-                    if a != b && (masks[b] & (1u8 << a)) != 0 {
-                        check_edge_limit(edges.len(), max_edges)?;
-                        edges.push(ExistEdge {
-                            next: exist_leaf_single(a),
-                            piece: Piece::ALL[b],
-                        });
-                    }
-                } else if remaining == 2 {
-                    // Direct Stage-8 resolution when no LGB2 pair mask applies (5..=6L
-                    // or no legal pack): test final-piece finish inline without
-                    // creating Stage-9 DAG nodes or polluting the persistent cache.
-                    for piece in Piece::ALL {
-                        if Self::multiset_count(item.remaining_counts, piece) == 0 {
-                            continue;
-                        }
-                        let next_counts = Self::multiset_dec(item.remaining_counts, piece);
-                        let lp_idx = (next_counts.trailing_zeros() >> 2) as usize;
-                        let lp = Piece::ALL[lp_idx];
-                        let set = self.placement_set_for_board(
-                            item.board,
-                            piece,
-                            &mut board_sets,
-                            false,
-                        );
-                        for &pl in set.placements.iter() {
-                            if pl.board == full || total_cells - pl.board.count_ones() != 4 {
-                                continue;
-                            }
-                            if !piece_fits_last_4(pl.board, lp, self.height) {
-                                continue;
-                            }
-                            if self.can_finish_last_piece(pl.board, lp) {
-                                check_edge_limit(edges.len(), max_edges)?;
-                                edges.push(ExistEdge {
-                                    next: exist_leaf_single(lp_idx),
-                                    piece,
-                                });
-                                break;
-                            }
-                        }
-                    }
-                } else if remaining == 3 {
-                    for piece in Piece::ALL {
-                        if Self::multiset_count(item.remaining_counts, piece) == 0 {
-                            continue;
-                        }
-                        let next_counts = Self::multiset_dec(item.remaining_counts, piece);
-                        let a = (next_counts.trailing_zeros() >> 2) as usize;
-                        let rest = next_counts - (1u32 << (a * 4));
-                        let b = (rest.trailing_zeros() >> 2) as usize;
-
-                        if can_cache_stage7 {
-                            let union_masks = if let Some(cached) = stage7_pairs[piece as usize] {
-                                cached
-                            } else {
-                                let set = self.placement_set_for_board(
-                                    item.board,
-                                    piece,
-                                    &mut board_sets,
-                                    true,
-                                );
-                                let mut u = [0u8; 7];
-                                let mut all_resolved = true;
-                                for &pl in set.placements.iter() {
-                                    if pl.board == full
-                                        || total_cells - pl.board.count_ones() != 8
-                                    {
-                                        continue;
-                                    }
-                                    if let Some(masks) = self.stage8_pair_masks_exact(pl.board) {
-                                        for k in 0..7 {
-                                            u[k] |= masks[k];
-                                        }
-                                    } else {
-                                        all_resolved = false;
-                                        break;
-                                    }
-                                }
-                                if all_resolved {
-                                    stage7_pairs[piece as usize] = Some(u);
-                                    u
-                                } else {
-                                    self.push_stage7_fallback_edges(
-                                        &set,
-                                        piece,
-                                        (a, b),
-                                        next_counts,
-                                        full,
-                                        total_cells,
-                                        &mut next_table,
-                                        &mut next_layer,
-                                        &mut nodes,
-                                        &mut edges,
-                                    )?;
-                                    continue;
-                                }
-                            };
-                            let allow_ab = (union_masks[a] & (1u8 << b)) != 0;
-                            let allow_ba = a != b && (union_masks[b] & (1u8 << a)) != 0;
-                            push_exist_pair_leaf(
-                                &mut edges, piece, a, b, allow_ab, allow_ba, max_edges,
-                            )?;
-                            continue;
-                        }
-
-                        let set =
-                            self.placement_set_for_board(item.board, piece, &mut board_sets, true);
-                        self.push_stage7_fallback_edges(
-                            &set,
-                            piece,
-                            (a, b),
-                            next_counts,
-                            full,
-                            total_cells,
-                            &mut next_table,
-                            &mut next_layer,
-                            &mut nodes,
-                            &mut edges,
-                        )?;
-                    }
-                } else {
-                    let expected_cells = (remaining - 1) as u32 * 4;
-                    for piece in Piece::ALL {
-                        if Self::multiset_count(item.remaining_counts, piece) == 0 {
-                            continue;
-                        }
-                        let next_counts = Self::multiset_dec(item.remaining_counts, piece);
-                        let set =
-                            self.placement_set_for_board(item.board, piece, &mut board_sets, true);
-                        let piece_edge_start = edges.len();
-                        for &pl in set.placements.iter() {
-                            if pl.board == full {
-                                continue;
-                            }
-                            if total_cells - pl.board.count_ones() != expected_cells {
-                                continue;
-                            }
-                            let child = next_table.get_or_insert(
-                                pl.board,
-                                next_counts,
-                                &mut next_layer,
-                                &mut nodes,
-                                max_nodes,
-                            )?;
-                            if !edges[piece_edge_start..].iter().any(|e| e.next == child) {
-                                check_edge_limit(edges.len(), max_edges)?;
-                                edges.push(ExistEdge { next: child, piece });
-                            }
-                        }
-                    }
-                }
-
-                nodes[item.node_id as usize] = FlatDagNode {
-                    edge_start: edge_start as u32,
-                    edge_len: (edges.len() - edge_start) as u32,
-                };
-            }
-            drop(board_sets);
-            std::mem::swap(&mut cur_layer, &mut next_layer);
-        }
-        drop(cur_layer);
-        drop(next_layer);
-        drop(next_table);
-
-        let mut productive = vec![0u8; nodes.len()];
+        let mut entries = self.build_layers(start_board, roots, &mut nodes, &mut edges)?;
+        let mut productive = vec![0; nodes.len()];
         productive[..EXIST_STATIC_NODE_COUNT as usize].fill(2);
         let mut dag = ExistDag {
-            productive,
             nodes,
             edges,
+            productive,
         };
-        for &(root, _) in &root_entries {
-            exist_dag_productive(&mut dag, root);
+        entries.retain(|&(root, _)| exist_dag_productive(&mut dag, root));
+        let (mut ids, counts): (Vec<_>, _) = entries.into_iter().unzip();
+        dag.compact(&mut ids);
+        #[cfg(any(test, feature = "research"))]
+        {
+            self.pattern_stats.nodes_compacted = dag.nodes.len();
+            self.pattern_stats.edges_compacted = dag.edges.len();
         }
-        let mut root_ids = Vec::with_capacity(root_entries.len());
-        let mut root_counts = Vec::with_capacity(root_entries.len());
-        for (root, counts) in root_entries {
-            if dag.productive[root as usize] == 2 {
-                root_ids.push(root);
-                root_counts.push(counts);
-            }
-        }
-        Some((dag, root_ids, root_counts))
+        Some((dag, ids, counts))
     }
 
-    // Stage-7 placements for `piece` when the Stage-8 pair masks are not all
-    // known. Resolved placements fold into one pair leaf for the last pieces
-    // `(a, b)`; the rest become child nodes. A leaf allowing every order
-    // replaces this piece's child edges.
-    #[allow(clippy::too_many_arguments)]
-    fn push_stage7_fallback_edges(
-        &self,
-        set: &PlacementSet,
-        piece: Piece,
-        (a, b): (usize, usize),
-        next_counts: u32,
-        full: u64,
-        total_cells: u32,
-        next_table: &mut LayerStateTable,
-        next_layer: &mut Vec<LayerNode>,
+    fn build_layers<E: PatternEdge>(
+        &mut self,
+        start_board: u64,
+        roots: &FastSet<u32>,
         nodes: &mut Vec<FlatDagNode>,
-        edges: &mut Vec<ExistEdge>,
-    ) -> Option<()> {
+        edges: &mut Vec<E>,
+    ) -> Option<Vec<(u32, u32)>> {
         let (max_nodes, max_edges) = self.pattern_dag_limits();
-        let piece_edge_start = edges.len();
-        let mut allow_ab = false;
-        let mut allow_ba = false;
-        for &pl in set.placements.iter() {
-            if pl.board == full || total_cells - pl.board.count_ones() != 8 {
-                continue;
-            }
-            if let Some(masks) = self.stage8_pair_masks_exact(pl.board) {
-                allow_ab |= (masks[a] & (1u8 << b)) != 0;
-                if a != b {
-                    allow_ba |= (masks[b] & (1u8 << a)) != 0;
-                }
-                if allow_ab && (a == b || allow_ba) {
-                    break;
-                }
-                continue;
-            }
-            let child =
-                next_table.get_or_insert(pl.board, next_counts, next_layer, nodes, max_nodes)?;
-            if !edges[piece_edge_start..].iter().any(|e| e.next == child) {
-                check_edge_limit(edges.len(), max_edges)?;
-                edges.push(ExistEdge { next: child, piece });
-            }
+        #[cfg(any(test, feature = "research"))]
+        let max_nodes = if E::EXISTENCE {
+            max_nodes.min(crate::dag::EXIST_TERMINAL_SLOT as usize)
+        } else {
+            max_nodes
+        };
+        #[cfg(any(test, feature = "research"))]
+        {
+            self.pattern_stats = PatternStats {
+                builds: self.pattern_stats.builds + 1,
+                edges_built: edges.len(),
+                ..Default::default()
+            };
         }
-        if allow_ab && (a == b || allow_ba) {
-            edges.truncate(piece_edge_start);
+        if nodes.len() + roots.len() > max_nodes || edges.len() > max_edges {
+            return None;
         }
-        push_exist_pair_leaf(edges, piece, a, b, allow_ab, allow_ba, max_edges)
+        let mut cur = Layer {
+            boards: vec![start_board],
+            offsets: vec![0, roots.len() as u32],
+            states: Vec::with_capacity(roots.len()),
+            stage7: Vec::new(),
+        };
+        let mut entries = Vec::with_capacity(roots.len());
+        for &counts in roots {
+            let id = nodes.len() as u32;
+            nodes.push(FlatDagNode::default());
+            cur.states.push((counts, id));
+            entries.push((id, counts));
+        }
+        let mut build = Builder {
+            #[cfg(any(test, feature = "research"))]
+            peak_edges: edges.len(),
+            nodes: std::mem::take(nodes),
+            edges: std::mem::take(edges),
+            max_nodes,
+            max_edges,
+            next: Layer::default(),
+            index: LayerIndex::default(),
+        };
+        let mut expansion = Expansion::default();
+        while let Some(&(counts, _)) = cur.states.first() {
+            let remaining = Self::multiset_total(counts);
+            build.index.begin(&mut build.next, build.nodes.len());
+            self.nodes += cur.states.len() as u64;
+            for (bi, &board) in cur.boards.iter().enumerate() {
+                let states = &cur.states[cur.offsets[bi] as usize..cur.offsets[bi + 1] as usize];
+                if states.is_empty() {
+                    continue;
+                }
+                #[cfg(any(test, feature = "research"))]
+                {
+                    self.pattern_stats.layers[remaining as usize].boards += 1;
+                }
+                expansion.sets = Default::default();
+                let max_new = if remaining >= 4 {
+                    build.prepare(self, &mut expansion, board, states, remaining)
+                } else {
+                    if remaining == 3 && E::EXISTENCE {
+                        expansion.stage7 = cur
+                            .stage7
+                            .get_mut(bi)
+                            .map(std::mem::take)
+                            .unwrap_or_default();
+                    }
+                    // At most four orientations per cell and one shared leaf per piece.
+                    remaining as usize * (4 * 10 * MAX_HEIGHT as usize + 1)
+                };
+                for &(counts, id) in states {
+                    let start = build.edges.len();
+                    let ok = if max_new <= max_edges - start
+                        && max_new <= max_nodes - build.nodes.len()
+                    {
+                        build.expand::<false>(self, &mut expansion, board, counts, remaining)
+                    } else {
+                        build.expand::<true>(self, &mut expansion, board, counts, remaining)
+                    };
+                    #[cfg(any(test, feature = "research"))]
+                    {
+                        let stats = &mut self.pattern_stats;
+                        stats.peak_nodes = stats.peak_nodes.max(build.nodes.len());
+                        stats.peak_edges = build.peak_edges;
+                        if ok.is_none() {
+                            stats.nodes_built = build.nodes.len();
+                            stats.edges_built = build.edges.len();
+                        }
+                    }
+                    ok?;
+                    build.nodes[id as usize] = FlatDagNode {
+                        edge_start: start as u32,
+                        edge_len: (build.edges.len() - start) as u32,
+                    };
+                }
+            }
+            #[cfg(any(test, feature = "research"))]
+            {
+                let stats = &mut self.pattern_stats;
+                stats.layer(
+                    remaining,
+                    cur.states.len(),
+                    build.nodes.len(),
+                    build.edges.len(),
+                );
+                stats.layers[remaining as usize].candidates = cur.boards.len();
+                if remaining == 4 {
+                    stats.stage7_boards = build.next.stage7.len();
+                    stats.layers[3].candidates = stats.stage7_boards;
+                }
+            }
+            if remaining == 4 && !E::EXISTENCE {
+                build.next.stage7 = Vec::new();
+            }
+            cur.stage7 = Vec::new();
+            build.index.group(&mut build.next);
+            std::mem::swap(&mut cur, &mut build.next);
+        }
+        *nodes = build.nodes;
+        *edges = build.edges;
+        Some(entries)
     }
 }
 
-#[inline]
-fn push_exist_pair_leaf(
-    edges: &mut Vec<ExistEdge>,
-    piece: Piece,
-    a: usize,
-    b: usize,
-    allow_ab: bool,
-    allow_ba: bool,
-    max_edges: usize,
-) -> Option<()> {
-    let next = if allow_ab && (a == b || allow_ba) {
-        if a == b {
-            exist_leaf_pair_ordered(a, a)
-        } else {
-            exist_leaf_pair_both(a, b)
+impl<E: PatternEdge> Builder<E> {
+    fn prepare(
+        &mut self,
+        solver: &mut PcSolver,
+        expansion: &mut Expansion,
+        board: u64,
+        states: &[(u32, u32)],
+        remaining: u8,
+    ) -> usize {
+        // OR preserves nonzero nibbles even when the counts themselves differ.
+        let present = states.iter().fold(0, |mask, &(counts, _)| mask | counts);
+        let occupied = solver.height as u32 * 10 - u32::from(remaining - 1) * 4;
+        let mut bound = 0;
+        for piece in Piece::ALL {
+            if PcSolver::multiset_count(present, piece) == 0 {
+                continue;
+            }
+            let moves = &mut expansion.moves[piece as usize];
+            moves.clear();
+            let set = solver.placement_set(board, piece);
+            for (i, pl) in set.placements.iter().enumerate() {
+                if pl.board.count_ones() != occupied {
+                    continue;
+                }
+                if E::EXISTENCE
+                    && moves
+                        .iter()
+                        .any(|&(_, j)| set.placements[j].board == pl.board)
+                {
+                    continue;
+                }
+                let bi = self.index.board(&mut self.next, pl.board, remaining == 4);
+                moves.push((bi, i));
+            }
+            bound += moves.len();
+            expansion.sets[piece as usize] = Some(set);
         }
-    } else if allow_ab {
-        exist_leaf_pair_ordered(a, b)
-    } else if allow_ba {
-        exist_leaf_pair_ordered(b, a)
-    } else {
-        return Some(());
-    };
-    check_edge_limit(edges.len(), max_edges)?;
-    edges.push(ExistEdge { next, piece });
-    Some(())
+        bound
+    }
+
+    #[inline]
+    fn expand<const CHECK: bool>(
+        &mut self,
+        solver: &mut PcSolver,
+        expansion: &mut Expansion,
+        board: u64,
+        counts: u32,
+        remaining: u8,
+    ) -> Option<()> {
+        if remaining <= 3 {
+            return E::tail::<CHECK>(self, solver, expansion, board, counts, remaining);
+        }
+        for piece in Piece::ALL {
+            if PcSolver::multiset_count(counts, piece) == 0 {
+                continue;
+            }
+            let next_counts = PcSolver::multiset_dec(counts, piece);
+            let set = expansion.sets[piece as usize].as_ref().unwrap();
+            for &(bi, i) in &expansion.moves[piece as usize] {
+                let pl = set.placements[i];
+                if remaining == 4
+                    && !self.next.stage7[bi as usize].allows(solver, pl.board, next_counts)
+                {
+                    #[cfg(any(test, feature = "research"))]
+                    {
+                        solver.pattern_stats.stage7_pruned += 1;
+                    }
+                    continue;
+                }
+                let child = self.child::<CHECK>(bi, next_counts)?;
+                self.push::<CHECK>(E::placement(child, pl, solver.height))?;
+            }
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn child<const CHECK: bool>(&mut self, bi: u32, counts: u32) -> Option<u32> {
+        self.index
+            .child::<CHECK>(&mut self.next, &mut self.nodes, self.max_nodes, bi, counts)
+    }
+
+    #[inline]
+    fn push<const CHECK: bool>(&mut self, edge: E) -> Option<()> {
+        if CHECK && self.edges.len() >= self.max_edges {
+            return None;
+        }
+        self.edges.push(edge);
+        #[cfg(any(test, feature = "research"))]
+        {
+            self.peak_edges = self.peak_edges.max(self.edges.len());
+        }
+        Some(())
+    }
+}
+
+impl PatternEdge for DagEdge {
+    const EXISTENCE: bool = false;
+
+    fn placement(next: u32, pl: Placement, height: u8) -> Self {
+        Self::new(
+            next,
+            pl.piece,
+            pl.orientation,
+            pl.x,
+            pl.y,
+            7,
+            pl.raw_board,
+            height,
+        )
+    }
+
+    fn tail<const CHECK: bool>(
+        build: &mut Builder<Self>,
+        solver: &mut PcSolver,
+        expansion: &mut Expansion,
+        board: u64,
+        counts: u32,
+        remaining: u8,
+    ) -> Option<()> {
+        let full = full_board(solver.height);
+        for piece in Piece::ALL {
+            if PcSolver::multiset_count(counts, piece) == 0 {
+                continue;
+            }
+            if remaining == 1 {
+                if let Some(pl) = solver.finish_placement_direct(board, piece)
+                    && pl.board == full
+                {
+                    build.push::<CHECK>(Self::placement(TERMINAL_NODE, pl, solver.height))?;
+                }
+                continue;
+            }
+            let rest = PcSolver::multiset_dec(counts, piece);
+            let first = rest.trailing_zeros() >> 2;
+            if remaining == 2 && !solver.stage8_pair_allows(board, piece, 1 << first, 2) {
+                continue;
+            }
+            let set =
+                solver.placement_set_for_board(board, piece, &mut expansion.sets, remaining != 2);
+            for &pl in set.placements.iter() {
+                if solver.height as u32 * 10 - pl.board.count_ones() != u32::from(remaining - 1) * 4
+                {
+                    continue;
+                }
+                let next = match remaining {
+                    2 => {
+                        let last = Piece::ALL[first as usize];
+                        if !piece_fits_last_4(pl.board, last, solver.height)
+                            || !solver.can_finish_last_piece(pl.board, last)
+                        {
+                            continue;
+                        }
+                        terminal_last_piece_node(last)
+                    }
+                    _ => {
+                        if !solver.stage8_allows_counts(pl.board, rest) {
+                            continue;
+                        }
+                        let bi = build.index.board(&mut build.next, pl.board, false);
+                        build.child::<CHECK>(bi, rest)?
+                    }
+                };
+                build.push::<CHECK>(Self::placement(next, pl, solver.height))?;
+            }
+        }
+        Some(())
+    }
+}
+
+impl PatternEdge for ExistEdge {
+    const EXISTENCE: bool = true;
+
+    fn placement(next: u32, pl: Placement, _: u8) -> Self {
+        Self::new(next, pl.piece)
+    }
+
+    fn tail<const CHECK: bool>(
+        build: &mut Builder<Self>,
+        solver: &mut PcSolver,
+        expansion: &mut Expansion,
+        board: u64,
+        counts: u32,
+        remaining: u8,
+    ) -> Option<()> {
+        if remaining == 1 {
+            let piece = Piece::ALL[(counts.trailing_zeros() >> 2) as usize];
+            if solver.can_finish_last_piece(board, piece) {
+                build.push::<CHECK>(Self::new(TERMINAL_NODE, piece))?;
+            }
+            return Some(());
+        }
+        for piece in Piece::ALL {
+            if PcSolver::multiset_count(counts, piece) == 0 {
+                continue;
+            }
+            let rest = PcSolver::multiset_dec(counts, piece);
+            if remaining == 2 {
+                let last = (rest.trailing_zeros() >> 2) as usize;
+                let allowed = if let Some(masks) = solver.stage8_pair_masks_exact(board) {
+                    masks[piece as usize] & (1 << last) != 0
+                } else {
+                    let lp = Piece::ALL[last];
+                    let set =
+                        solver.placement_set_for_board(board, piece, &mut expansion.sets, false);
+                    set.placements.iter().any(|pl| {
+                        solver.height as u32 * 10 - pl.board.count_ones() == 4
+                            && piece_fits_last_4(pl.board, lp, solver.height)
+                            && solver.can_finish_last_piece(pl.board, lp)
+                    })
+                };
+                if allowed {
+                    build.push::<CHECK>(Self::new(exist_leaf_single(last), piece))?;
+                }
+                continue;
+            }
+            let (a, b) = pair(rest);
+            let (ab, ba) = if let Some(masks) = expansion.stage7.masks(solver, board, piece) {
+                (masks[a] & (1 << b) != 0, a != b && masks[b] & (1 << a) != 0)
+            } else {
+                let set = solver.placement_set_for_board(board, piece, &mut expansion.sets, true);
+                build.partial_pairs::<CHECK>(solver, &set, piece, rest, (a, b))?
+            };
+            let leaf = match (ab, ba) {
+                (true, true) => exist_leaf_pair_both(a, b),
+                (true, false) => exist_leaf_pair_ordered(a, b),
+                (false, true) => exist_leaf_pair_ordered(b, a),
+                (false, false) => continue,
+            };
+            build.push::<CHECK>(Self::new(leaf, piece))?;
+        }
+        Some(())
+    }
+}
+
+impl Builder<ExistEdge> {
+    fn partial_pairs<const CHECK: bool>(
+        &mut self,
+        solver: &PcSolver,
+        set: &PlacementSet,
+        piece: Piece,
+        rest: u32,
+        (a, b): (usize, usize),
+    ) -> Option<(bool, bool)> {
+        let occupied = solver.height as u32 * 10 - 8;
+        let mut ab = false;
+        let mut ba = false;
+        // Decide before appending: a later complete pair subsumes all unknown
+        // children, which must never count against either construction limit.
+        for pl in set.placements.iter() {
+            if pl.board.count_ones() == occupied
+                && let Some(masks) = solver.stage8_pair_masks_exact(pl.board)
+            {
+                ab |= masks[a] & (1 << b) != 0;
+                ba |= a != b && masks[b] & (1 << a) != 0;
+                if ab && (a == b || ba) {
+                    return Some((ab, ba));
+                }
+            }
+        }
+        let start = self.edges.len();
+        for pl in set.placements.iter() {
+            if pl.board.count_ones() != occupied
+                || solver.stage8_pair_masks_exact(pl.board).is_some()
+            {
+                continue;
+            }
+            let bi = self.index.board(&mut self.next, pl.board, false);
+            let child = self.child::<CHECK>(bi, rest)?;
+            if !self.edges[start..].iter().any(|edge| edge.next() == child) {
+                self.push::<CHECK>(ExistEdge::new(child, piece))?;
+            }
+        }
+        Some((ab, ba))
+    }
 }

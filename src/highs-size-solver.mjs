@@ -32,9 +32,11 @@ export function buildSizeCoverLp(rawCases, solutionCount) {
   return parts.join("\n");
 }
 
-export async function solveSizeWithHighs(rawCases, solutionCount, solverOptions = {}) {
+export async function solveSizeWithHighs(rawCases, solutionCount, { signal = null, ...solverOptions } = {}) {
+  signal?.throwIfAborted();
   if (rawCases.length === 0) return { count: 0, selected: [], result: null };
   const highs = await loadHighs();
+  signal?.throwIfAborted();
   const lp = buildSizeCoverLp(rawCases, solutionCount);
   const result = highs.solve(lp, {
     output_flag: false,
@@ -56,6 +58,7 @@ export async function solveSizeWithHighs(rawCases, solutionCount, solverOptions 
 }
 
 export async function solveKernelSizeWithHighs(kernel, options = {}) {
+  options.signal?.throwIfAborted();
   if (!kernel.cases.length) {
     return { count: kernel.forced.length, selected: kernel.forced, kernel, result: null, backend: "kernel" };
   }

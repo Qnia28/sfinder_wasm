@@ -1,8 +1,8 @@
-import { boardFromFumenPage, popcount } from "./board.mjs";
+import { boardFromFumenPage } from "./board.mjs";
 import { combineWithIntro, solutionPage } from "./fumen.mjs";
 import { extractCoverOptions } from "./cover-policy.mjs";
 import { expandPatternCasesInternal } from "./pattern.mjs";
-import { decodeAndValidate, decodeSourceFumen, validateClearHeight } from "./pc-input.mjs";
+import { decodeAndValidate, decodeSourceFumen, pcCellCounts, validateBooleanOption, validateClearHeight } from "./pc-input.mjs";
 import { calculatePerSaveMinimalsFromBoardAsync } from "./per-save-minimals-core.mjs";
 
 export class PerSaveMinimalsInputError extends Error {
@@ -24,7 +24,13 @@ export async function calculatePerSaveMinimalsFeature(input) {
   } = input;
   const context = decodeAndValidate(sourceFumen, clear);
   const calculation = await calculatePerSaveMinimalsAsync({
-    ...input,
+    sizeSolver: input.sizeSolver,
+    quality: input.quality,
+    qualitySolver: input.qualitySolver,
+    qualityTuning: input.qualityTuning,
+    telemetry: input.telemetry,
+    signal: input.signal,
+    emitProgress: input.emitProgress,
     sourceFumen,
     pattern,
     solver,
@@ -72,6 +78,7 @@ export async function calculatePerSaveMinimalsAsync(input, context) {
     sourceFumen, pattern, solver, useHold = true, clear = 4,
     smallExactMaxCandidates = 48, includeCoverage = true, qualityWorkers = 'auto',
   } = input;
+  validateBooleanOption("useHold", useHold);
   const coverOptions = extractCoverOptions(input);
   if (!context) validateClearHeight(clear);
   const geometry = perSaveInputGeometry({ sourceFumen, clear }, context);
@@ -111,10 +118,8 @@ function firstPiecePhase(emit) {
 
 export function perSaveInputGeometry({ sourceFumen, clear }, context) {
   const page = context?.page ?? decodeSourceFumen(sourceFumen)[0];
-  if (!page) throw new PerSaveMinimalsInputError('empty fumen');
   const board = context?.board ?? boardFromFumenPage(page, clear);
-  const occupiedCells = popcount(board);
-  const remainingCells = clear * 10 - occupiedCells;
+  const { occupiedCells, remainingCells, piecesNeeded } = pcCellCounts(board, clear);
   if (remainingCells <= 0) {
     throw new PerSaveMinimalsInputError(
       `per-save minimals requires unfilled target cells: clear=${clear}, occupiedCells=${occupiedCells}`,
@@ -126,7 +131,6 @@ export function perSaveInputGeometry({ sourceFumen, clear }, context) {
       `remainingCells=${remainingCells} is not divisible by 4`,
     );
   }
-  const piecesNeeded = remainingCells / 4;
   const expectedQueueLength = piecesNeeded + 1;
   return { page, board, occupiedCells, remainingCells, piecesNeeded, expectedQueueLength };
 }

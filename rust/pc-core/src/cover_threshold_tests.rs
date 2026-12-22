@@ -208,8 +208,9 @@ fn lazy_threshold_preparation_skips_unvisited_levels_and_validates_locks_first()
     let seed = [1];
     let mut full_prefix = Vec::new();
     THRESHOLD_DATA_BUILDS.with(|count| count.set(0));
-    let expected = fixed_quality_internal(&rows, 2, 1, &seed, &[], None, Some(&mut full_prefix), false)
-        .unwrap();
+    let expected =
+        fixed_quality_internal(&rows, 2, 1, &seed, &[], None, Some(&mut full_prefix), false)
+            .unwrap();
     assert_eq!(THRESHOLD_DATA_BUILDS.with(|count| count.get()), 31);
     assert_eq!(full_prefix.len(), 31);
     let BoundedCoverResult::Proven(witness) = expected else {

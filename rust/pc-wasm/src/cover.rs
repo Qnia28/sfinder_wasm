@@ -1,16 +1,13 @@
 use crate::{raw_input_slice, state::WasmSolver};
 use pc_core::cover::{
-    BoundedCoverResult, CoverResult, solve_cover_size, solve_cover_optimal,
-    cover_kernel_csr, solve_quality_threshold_bounded,
-    solve_quality_threshold_bounded_with_options,
-    solve_quality_integrated_bounded,
-    solve_quality_integrated_dominance_bounded,
-    solve_quality_threshold_with_locked_prefix, refine_cover_quality_csr,
+    BoundedCoverResult, CoverResult, cover_kernel_csr, refine_cover_quality_csr,
+    solve_cover_optimal, solve_cover_size_bounded, solve_quality_integrated_bounded,
+    solve_quality_integrated_dominance_bounded, solve_quality_threshold_bounded,
+    solve_quality_threshold_bounded_with_options, solve_quality_threshold_with_locked_prefix,
 };
 #[cfg(feature = "research")]
 use pc_core::cover::{
-    solve_quality_integrated_partitioned_bounded,
-    solve_quality_threshold_progress_bounded,
+    solve_quality_integrated_partitioned_bounded, solve_quality_threshold_progress_bounded,
 };
 
 const COVER_ERROR: u32 = u32::MAX;
@@ -24,11 +21,9 @@ pub const COVER_FLAG_RECORD_PROVEN_PREFIX: u32 = 1 << 3;
 #[cfg(feature = "research")]
 pub const COVER_FLAG_PARTITIONED: u32 = 1 << 4;
 
-const COVER_FLAGS_INTEGRATED_DOMINANCE: u32 =
-    COVER_FLAG_INTEGRATED | COVER_FLAG_DOMINANCE;
+const COVER_FLAGS_INTEGRATED_DOMINANCE: u32 = COVER_FLAG_INTEGRATED | COVER_FLAG_DOMINANCE;
 #[cfg(feature = "research")]
-const COVER_FLAGS_INTEGRATED_PARTITIONED: u32 =
-    COVER_FLAG_INTEGRATED | COVER_FLAG_PARTITIONED;
+const COVER_FLAGS_INTEGRATED_PARTITIONED: u32 = COVER_FLAG_INTEGRATED | COVER_FLAG_PARTITIONED;
 
 unsafe fn raw_cover_csr<'a>(
     offsets_ptr: *const u32,
@@ -58,8 +53,15 @@ unsafe fn raw_cover_cases(
     entry_count: u32,
     solution_count: u32,
 ) -> Option<Vec<Vec<(u32, u32)>>> {
-    let (offsets, ids) =
-        unsafe { raw_cover_csr(offsets_ptr, case_count, ids_ptr, entry_count, solution_count)? };
+    let (offsets, ids) = unsafe {
+        raw_cover_csr(
+            offsets_ptr,
+            case_count,
+            ids_ptr,
+            entry_count,
+            solution_count,
+        )?
+    };
     let qualities = if quality_ptr.is_null() {
         None
     } else {
@@ -103,6 +105,8 @@ fn store_bounded_result(solver: &mut WasmSolver, outcome: BoundedCoverResult) ->
     }
 }
 
+type DecodedCoverInput<'a> = (&'a mut WasmSolver, Vec<Vec<(u32, u32)>>, &'a [u32]);
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn prepare_seeded_cover_call<'a>(
     ptr: *mut WasmSolver,
@@ -115,7 +119,7 @@ unsafe fn prepare_seeded_cover_call<'a>(
     cover_size: u32,
     seed_ptr: *const u32,
     seed_count: u32,
-) -> Option<(&'a mut WasmSolver, Vec<Vec<(u32, u32)>>, &'a [u32])> {
+) -> Option<DecodedCoverInput<'a>> {
     if ptr.is_null() || seed_count != cover_size {
         return None;
     }
@@ -150,14 +154,18 @@ pub unsafe extern "C" fn solver_cover_kernelize(
     if ptr.is_null() {
         return COVER_ERROR;
     }
-    let Some((offsets, ids)) =
-        (unsafe { raw_cover_csr(offsets_ptr, case_count, ids_ptr, entry_count, solution_count) })
-    else {
+    let Some((offsets, ids)) = (unsafe {
+        raw_cover_csr(
+            offsets_ptr,
+            case_count,
+            ids_ptr,
+            entry_count,
+            solution_count,
+        )
+    }) else {
         return COVER_ERROR;
     };
-    let Some(kernel) =
-        cover_kernel_csr(offsets, ids, solution_count as usize)
-    else {
+    let Some(kernel) = cover_kernel_csr(offsets, ids, solution_count as usize) else {
         return COVER_ERROR;
     };
     let solver = unsafe { &mut *ptr };
@@ -165,9 +173,7 @@ pub unsafe extern "C" fn solver_cover_kernelize(
     solver.cover_kernel_ids.clear();
     solver.cover_kernel_solution_ids = kernel.solution_ids;
     solver.cover_kernel_forced = kernel.forced;
-    solver
-        .cover_kernel_offsets
-        .reserve(kernel.cases.len() + 1);
+    solver.cover_kernel_offsets.reserve(kernel.cases.len() + 1);
     solver.cover_kernel_offsets.push(0);
     for row in kernel.cases {
         solver.cover_kernel_ids.extend(row);
@@ -180,42 +186,76 @@ pub unsafe extern "C" fn solver_cover_kernelize(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_kernel_case_count(ptr: *const WasmSolver) -> u32 {
-    if ptr.is_null() { 0 } else { unsafe { (&*ptr).cover_kernel_offsets.len().saturating_sub(1) as u32 } }
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { (&*ptr).cover_kernel_offsets.len().saturating_sub(1) as u32 }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_kernel_entry_count(ptr: *const WasmSolver) -> u32 {
-    if ptr.is_null() { 0 } else { unsafe { (&*ptr).cover_kernel_ids.len() as u32 } }
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { (&*ptr).cover_kernel_ids.len() as u32 }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_kernel_solution_count(ptr: *const WasmSolver) -> u32 {
-    if ptr.is_null() { 0 } else { unsafe { (&*ptr).cover_kernel_solution_ids.len() as u32 } }
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { (&*ptr).cover_kernel_solution_ids.len() as u32 }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_kernel_forced_count(ptr: *const WasmSolver) -> u32 {
-    if ptr.is_null() { 0 } else { unsafe { (&*ptr).cover_kernel_forced.len() as u32 } }
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { (&*ptr).cover_kernel_forced.len() as u32 }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_kernel_offsets_ptr(ptr: *const WasmSolver) -> *const u32 {
-    if ptr.is_null() { core::ptr::null() } else { unsafe { (&*ptr).cover_kernel_offsets.as_ptr() } }
+    if ptr.is_null() {
+        core::ptr::null()
+    } else {
+        unsafe { (&*ptr).cover_kernel_offsets.as_ptr() }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_kernel_ids_ptr(ptr: *const WasmSolver) -> *const u32 {
-    if ptr.is_null() { core::ptr::null() } else { unsafe { (&*ptr).cover_kernel_ids.as_ptr() } }
+    if ptr.is_null() {
+        core::ptr::null()
+    } else {
+        unsafe { (&*ptr).cover_kernel_ids.as_ptr() }
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn solver_cover_kernel_solution_ids_ptr(ptr: *const WasmSolver) -> *const u32 {
-    if ptr.is_null() { core::ptr::null() } else { unsafe { (&*ptr).cover_kernel_solution_ids.as_ptr() } }
+pub unsafe extern "C" fn solver_cover_kernel_solution_ids_ptr(
+    ptr: *const WasmSolver,
+) -> *const u32 {
+    if ptr.is_null() {
+        core::ptr::null()
+    } else {
+        unsafe { (&*ptr).cover_kernel_solution_ids.as_ptr() }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_kernel_forced_ptr(ptr: *const WasmSolver) -> *const u32 {
-    if ptr.is_null() { core::ptr::null() } else { unsafe { (&*ptr).cover_kernel_forced.as_ptr() } }
+    if ptr.is_null() {
+        core::ptr::null()
+    } else {
+        unsafe { (&*ptr).cover_kernel_forced.as_ptr() }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -226,6 +266,29 @@ pub unsafe extern "C" fn solver_cover_size(
     ids_ptr: *const u32,
     entry_count: u32,
     solution_count: u32,
+) -> u32 {
+    unsafe {
+        solver_cover_size_bounded(
+            ptr,
+            offsets_ptr,
+            case_count,
+            ids_ptr,
+            entry_count,
+            solution_count,
+            0,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solver_cover_size_bounded(
+    ptr: *mut WasmSolver,
+    offsets_ptr: *const u32,
+    case_count: u32,
+    ids_ptr: *const u32,
+    entry_count: u32,
+    solution_count: u32,
+    state_budget: u32,
 ) -> u32 {
     if ptr.is_null() {
         return COVER_ERROR;
@@ -244,10 +307,11 @@ pub unsafe extern "C" fn solver_cover_size(
     };
     let solver = unsafe { &mut *ptr };
     reset_cover_outputs(solver);
-    let Some(result) = solve_cover_size(&cases, solution_count as usize) else {
+    let budget = (state_budget != 0).then_some(u64::from(state_budget));
+    let Some(result) = solve_cover_size_bounded(&cases, solution_count as usize, budget) else {
         return COVER_ERROR;
     };
-    store_cover_result(solver, result)
+    store_bounded_result(solver, result)
 }
 
 #[unsafe(no_mangle)]
@@ -264,7 +328,14 @@ pub unsafe extern "C" fn solver_cover_optimal(
         return COVER_ERROR;
     }
     let Some(cases) = (unsafe {
-        raw_cover_cases(offsets_ptr, case_count, ids_ptr, quality_ptr, entry_count, solution_count)
+        raw_cover_cases(
+            offsets_ptr,
+            case_count,
+            ids_ptr,
+            quality_ptr,
+            entry_count,
+            solution_count,
+        )
     }) else {
         return COVER_ERROR;
     };
@@ -370,13 +441,9 @@ pub unsafe extern "C" fn solver_cover_quality_at_size(
             budget,
             true,
         ),
-        FixedCountSearch::Integrated => solve_quality_integrated_bounded(
-            &cases,
-            solution_count,
-            cover_size,
-            seed,
-            budget,
-        ),
+        FixedCountSearch::Integrated => {
+            solve_quality_integrated_bounded(&cases, solution_count, cover_size, seed, budget)
+        }
         FixedCountSearch::Dominance => solve_quality_integrated_dominance_bounded(
             &cases,
             solution_count,
@@ -385,15 +452,13 @@ pub unsafe extern "C" fn solver_cover_quality_at_size(
             budget,
         ),
         #[cfg(feature = "research")]
-        FixedCountSearch::Partitioned => {
-            solve_quality_integrated_partitioned_bounded(
-                &cases,
-                solution_count,
-                cover_size,
-                seed,
-                budget,
-            )
-        }
+        FixedCountSearch::Partitioned => solve_quality_integrated_partitioned_bounded(
+            &cases,
+            solution_count,
+            cover_size,
+            seed,
+            budget,
+        ),
         #[cfg(feature = "research")]
         FixedCountSearch::Progress => solve_quality_threshold_progress_bounded(
             &cases,
@@ -416,7 +481,11 @@ pub unsafe extern "C" fn solver_cover_quality_at_size(
 #[cfg(feature = "research")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_proven_prefix_len(ptr: *const WasmSolver) -> u32 {
-    if ptr.is_null() { 0 } else { unsafe { &*ptr }.cover_proven_prefix.len() as u32 }
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { &*ptr }.cover_proven_prefix.len() as u32
+    }
 }
 
 #[cfg(feature = "research")]
@@ -446,7 +515,11 @@ pub unsafe extern "C" fn solver_cover_selected(ptr: *mut WasmSolver, index: u32)
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_quality_len(ptr: *mut WasmSolver) -> u32 {
-    if ptr.is_null() { 0 } else { unsafe { &*ptr }.cover_quality.len() as u32 }
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { &*ptr }.cover_quality.len() as u32
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -463,7 +536,11 @@ pub unsafe extern "C" fn solver_cover_quality(ptr: *mut WasmSolver, index: u32) 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_cover_searched_states(ptr: *mut WasmSolver) -> u64 {
-    if ptr.is_null() { 0 } else { unsafe { &*ptr }.cover_searched_states }
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { &*ptr }.cover_searched_states
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,9 +560,15 @@ pub unsafe extern "C" fn solver_cover_refine_2x2(
     if ptr.is_null() {
         return COVER_ERROR;
     }
-    let Some((offsets, ids)) =
-        (unsafe { raw_cover_csr(offsets_ptr, case_count, ids_ptr, entry_count, solution_count) })
-    else {
+    let Some((offsets, ids)) = (unsafe {
+        raw_cover_csr(
+            offsets_ptr,
+            case_count,
+            ids_ptr,
+            entry_count,
+            solution_count,
+        )
+    }) else {
         return COVER_ERROR;
     };
     let Some(qualities) = (unsafe { raw_input_slice(quality_ptr, entry_count as usize) }) else {
@@ -580,7 +663,15 @@ mod tests {
                 )
             };
             assert_eq!(
-                solver_cover_optimal(ptr, offsets.as_ptr(), 1, ids.as_ptr(), qualities.as_ptr(), 1, 1),
+                solver_cover_optimal(
+                    ptr,
+                    offsets.as_ptr(),
+                    1,
+                    ids.as_ptr(),
+                    qualities.as_ptr(),
+                    1,
+                    1
+                ),
                 1
             );
             assert_eq!(solver_cover_selected(ptr, 0), 0);
@@ -701,11 +792,7 @@ mod tests {
             for (next_flags, budget, expected) in [
                 (0, 0, 2),
                 (COVER_FLAG_ANY_TIE, 0, 2),
-                (
-                    COVER_FLAG_RECORD_PROVEN_PREFIX,
-                    1,
-                    COVER_BUDGET_EXCEEDED,
-                ),
+                (COVER_FLAG_RECORD_PROVEN_PREFIX, 1, COVER_BUDGET_EXCEEDED),
             ] {
                 assert_eq!(
                     call_at_count(ptr, &SEED, &[], 0, COVER_FLAG_RECORD_PROVEN_PREFIX),

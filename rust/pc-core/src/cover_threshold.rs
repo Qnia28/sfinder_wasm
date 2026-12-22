@@ -172,7 +172,9 @@ impl SequentialThresholdSearch<'_> {
             }
             if (2..=4).contains(&slots) {
                 let odd_bonus = (slots % 2) as u32 * single;
-                let pair_target = needed.saturating_sub(odd_bonus).div_ceil((slots / 2) as u32);
+                let pair_target = needed
+                    .saturating_sub(odd_bonus)
+                    .div_ceil((slots / 2) as u32);
                 if single < pair_target {
                     let pair = exact_pair_gain_bound(
                         data,
@@ -466,18 +468,6 @@ impl SequentialThresholdSearch<'_> {
     }
 
     fn run_body(&mut self, covered: &[u64]) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.searched_states.is_multiple_of(1_000_000)
-            && std::env::var_os("SFINDER_QUALITY_TRACE").is_some()
-        {
-            eprintln!(
-                "quality-bnb states={} depth={} current={} best={}",
-                self.searched_states,
-                self.selected_ids.len(),
-                self.states[self.current_index].good,
-                self.best_current
-            );
-        }
         let depth = self.selected_ids.len();
         if depth > self.cover_size {
             return;
@@ -580,9 +570,8 @@ impl SequentialThresholdSearch<'_> {
                 self.branches_scratch.push((id, qg, pg));
             }
         }
-        self.branches_scratch[b_start..].sort_unstable_by(|a, b| {
-            b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0))
-        });
+        self.branches_scratch[b_start..]
+            .sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
 
         let b_end = self.branches_scratch.len();
         let excl_start = self.excluded_scratch.len();
@@ -838,7 +827,10 @@ pub(super) fn fixed_quality_internal(
         }
         while active_views.len() <= current_index {
             let idx = active_views.len();
-            active_views.push(ActiveGroupView::build(&threshold_data[idx], &active_candidate));
+            active_views.push(ActiveGroupView::build(
+                &threshold_data[idx],
+                &active_candidate,
+            ));
         }
         let level = run_threshold_level(
             ThresholdLevel {
@@ -1177,7 +1169,8 @@ pub fn solve_quality_threshold_progress_bounded(
     Some((result, prefix))
 }
 
-pub fn solve_quality_threshold(
+#[cfg(test)]
+pub(super) fn solve_quality_threshold(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
     cover_size: usize,
@@ -1221,4 +1214,3 @@ pub fn solve_quality_threshold_with_locked_prefix(
         BoundedCoverResult::BudgetExceeded(_) => unreachable!(),
     }
 }
-

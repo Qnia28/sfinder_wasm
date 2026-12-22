@@ -9,7 +9,7 @@ const send = await attachWorkerEndpoint(request => {
   if (!request.persistent) {
     let heartbeatSeq = 0;
     const onHeartbeat = event => send({ heartbeat: { seq: ++heartbeatSeq, ...event } });
-    void runQualityWorkerTask(request, send, undefined, onHeartbeat).then(send);
+    void runQualityWorkerTask(request, send, onHeartbeat).then(send);
     return;
   }
   // Instantiation stays outside the job's error reply: a failure surfaces as a Worker error.

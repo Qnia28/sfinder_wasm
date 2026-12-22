@@ -1,7 +1,7 @@
 import { boardFromFumenPage } from "./board.mjs";
 import { encodePages } from "./fumen.mjs";
-import { decodeAndValidate, decodeSourceFumen, withBoardPatternLimitHint } from "./pc-input.mjs";
-import { expandPatternCases, expandWorkerPatternCases, normalizeFinderPattern } from "./pattern.mjs";
+import { decodeAndValidate, decodeSourceFumen, validateBooleanOption, withPcPattern } from "./pc-input.mjs";
+import { expandPattern, expandPatternCases, normalizeFinderPattern } from "./pattern.mjs";
 import { mapQueuesCached } from "./pc-enumeration-engine.mjs";
 import { PC_ROUTING_PROFILES, shouldUsePatternBackend } from "./pc-routing-policy.mjs";
 import { compareStableKeys } from "./pc-wasm-abi.mjs";
@@ -18,8 +18,9 @@ export function calculatePathFeature({
   emitProgress,
 }) {
   const { board } = decodeAndValidate(sourceFumen, clear);
-  const calculation = withBoardPatternLimitHint(pattern, { board, clear, useHold }, () =>
-    calculatePath({ sourceFumen, pattern, solver, useHold, height: clear, board }, expandWorkerPatternCases));
+  validateBooleanOption("useHold", useHold);
+  const queues = withPcPattern(pattern, { board, clear, useHold }, () => expandPattern(pattern));
+  const calculation = calculatePathFromQueues({ board, height: clear, queues, solver, useHold });
   emitProgress?.('encode');
   return {
     normalizedPattern: normalizeFinderPattern(pattern),
@@ -39,32 +40,40 @@ export function calculatePath({
   useHold = true,
   height = 4,
   board = null,
+  fourLinePatternMinCases,
+  tallPatternMinCases,
+}, expandCases = expandPatternCases) {
+  validateBooleanOption("useHold", useHold);
+  const initialBoard = board ?? boardFromFumenPage(decodeSourceFumen(sourceFumen)[0], height);
+  const cases = withPcPattern(pattern, { board: initialBoard, clear: height, useHold }, () => expandCases(pattern));
+  const queues = cases.map((entry) => entry.queue);
+  return calculatePathFromQueues({
+    board: initialBoard, height, queues, cases, solver, useHold, fourLinePatternMinCases, tallPatternMinCases,
+  });
+}
+
+function calculatePathFromQueues({
+  board, height, queues, cases, solver, useHold,
   fourLinePatternMinCases = PATH_FOUR_LINE_PATTERN_MIN_CASES,
   tallPatternMinCases = PATH_TALL_PATTERN_MIN_CASES,
-}, expandCases = expandPatternCases) {
-  const initialBoard = board ?? boardFromFumenPage(decodeSourceFumen(sourceFumen)[0], height);
-  const cases = expandCases(pattern);
-  const queues = cases.map((entry) => entry.queue);
+}) {
   const usePattern = shouldUsePatternBackend({
     profile: "path",
     height: solver.height,
-    caseCount: cases.length,
-    available: typeof solver.enumeratePcPath === "function",
+    caseCount: queues.length,
     fourLinePatternMinCases,
     tallPatternMinCases,
   });
-  const packed = usePattern ? solver.enumeratePcPath(initialBoard, queues, useHold) : null;
-  const scalarMethod = typeof solver.enumeratePcGeometry === "function" ? "enumeratePcGeometry" : "enumeratePc";
-  const ordered = packed
-    ? collectCompactPatternPath(packed)
-    : collectScalarPath(mapQueuesCached(queues, (queue) => solver[scalarMethod](initialBoard, queue, useHold)));
+  const ordered = usePattern
+    ? collectCompactPatternPath(solver.enumeratePcPath(board, queues, useHold))
+    : collectScalarPath(mapQueuesCached(queues, (queue) => solver.enumeratePcGeometry(board, queue, useHold)));
 
   return {
-    board: initialBoard,
+    board,
     height,
     cases,
-    total: cases.length,
-    enumerationBackend: packed ? "pattern" : "scalar",
+    total: queues.length,
+    enumerationBackend: usePattern ? "pattern" : "scalar",
     solutions: ordered.map((entry) => entry.solution),
     coverageCounts: ordered.map((entry) => entry.coverageCount),
   };

@@ -136,12 +136,25 @@ impl PcSolver {
         self.can_pc_validated_packed(board, qbits, queue.len() as u8, use_hold)
     }
 
-    pub fn can_pc_packed(&mut self, board: u64, qbits: u64, qlen: u8, use_hold: bool) -> bool {
+    #[cfg(test)]
+    pub(super) fn can_pc_packed(
+        &mut self,
+        board: u64,
+        qbits: u64,
+        qlen: u8,
+        use_hold: bool,
+    ) -> bool {
         Self::valid_packed_queue(qbits, qlen)
             && self.can_pc_validated_packed(board, qbits, qlen, use_hold)
     }
 
-    fn can_pc_validated_packed(&mut self, board: u64, qbits: u64, qlen: u8, use_hold: bool) -> bool {
+    fn can_pc_validated_packed(
+        &mut self,
+        board: u64,
+        qbits: u64,
+        qlen: u8,
+        use_hold: bool,
+    ) -> bool {
         self.trim_cache_between_requests();
         if self.height <= 4 {
             let mut dead: FastSet<u64> = FastSet::default();
@@ -243,7 +256,8 @@ impl PcSolver {
             return ok;
         }
         if remaining == 2 {
-            let next_mask = Self::next_piece_mask_packed(next_qbits, next_qlen, next_hold, use_hold);
+            let next_mask =
+                Self::next_piece_mask_packed(next_qbits, next_qlen, next_hold, use_hold);
             if let Some(ok) = self.stage8_pair_exact(b, piece, next_mask) {
                 return ok;
             }
@@ -531,30 +545,30 @@ impl PcSolver {
                 }
                 if use_hold {
                     if st.hold == 7 {
-                        if let Some(&next_piece) = queue.get(idx + 1) {
-                            if self.stage8_pair_allows(
+                        if let Some(&next_piece) = queue.get(idx + 1)
+                            && self.stage8_pair_allows(
                                 st.board,
                                 next_piece,
                                 Self::next_piece_mask(queue, st.idx + 2, cur as u8, use_hold),
                                 remaining,
-                            ) {
-                                let set = self
-                                    .placement_set_for_remaining(st.board, next_piece, remaining);
-                                for &pl in set.placements.iter() {
-                                    self.push_structural_transition::<K>(
-                                        st,
-                                        next_piece,
-                                        st.idx + 2,
-                                        cur as u8,
-                                        pl,
-                                        queue,
-                                        req,
-                                        &mut state_ids,
-                                        &mut states,
-                                        &mut nodes,
-                                        &mut edges,
-                                    );
-                                }
+                            )
+                        {
+                            let set =
+                                self.placement_set_for_remaining(st.board, next_piece, remaining);
+                            for &pl in set.placements.iter() {
+                                self.push_structural_transition::<K>(
+                                    st,
+                                    next_piece,
+                                    st.idx + 2,
+                                    cur as u8,
+                                    pl,
+                                    queue,
+                                    req,
+                                    &mut state_ids,
+                                    &mut states,
+                                    &mut nodes,
+                                    &mut edges,
+                                );
                             }
                         }
                     } else {
@@ -634,7 +648,7 @@ impl PcSolver {
         queue: &[Piece],
         use_hold: bool,
     ) -> FastMap<CompactSolution, Vec<u64>> {
-        let Some((dag, root, _req, initial_cleared)) =
+        let Some((dag, root, _, initial_cleared)) =
             self.build_structural_dag(initial, queue, use_hold)
         else {
             return FastMap::default();
@@ -672,13 +686,13 @@ impl PcSolver {
     ) -> FastMap<CompactSolution, u32> {
         self.best_language_nodes = 0;
         self.best_language_fallback = false;
-        let Some((dag, root, _req, cleared)) = self.build_structural_dag(initial, queue, use_hold)
+        let Some((dag, root, req, cleared)) = self.build_structural_dag(initial, queue, use_hold)
         else {
             return FastMap::default();
         };
         let compressed = self.best_engine == 1
             || (self.best_engine == 0
-                && _req >= 6
+                && req >= 6
                 && crate::order_language::OrderLanguage::path_count(&dag, &[root]) >= 100_000);
         if compressed {
             if let Some((counts, nodes)) = crate::best_language::collect(
@@ -728,7 +742,7 @@ impl PcSolver {
         queue: &[Piece],
         use_hold: bool,
     ) -> Vec<Solution> {
-        let Some((dag, root, _req, cleared)) = self.build_structural_dag(initial, queue, use_hold)
+        let Some((dag, root, _, cleared)) = self.build_structural_dag(initial, queue, use_hold)
         else {
             return Vec::new();
         };

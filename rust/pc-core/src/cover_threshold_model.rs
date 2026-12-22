@@ -136,7 +136,9 @@ impl QualityThresholdData {
     }
 }
 
-pub(super) fn compress_weighted_rows(normalized: &[Vec<(u32, u32)>]) -> Vec<(Vec<(u32, u32)>, u32)> {
+pub(super) fn compress_weighted_rows(
+    normalized: &[Vec<(u32, u32)>],
+) -> Vec<(Vec<(u32, u32)>, u32)> {
     let mut map: FastMap<&[(u32, u32)], usize> = FastMap::default();
     map.reserve(normalized.len());
     let mut out: Vec<(Vec<(u32, u32)>, u32)> = Vec::with_capacity(normalized.len());
@@ -426,7 +428,6 @@ impl QualityThresholdState {
         }
     }
 }
-
 
 pub(super) fn full_base_coverage(
     cases: &[Vec<(u32, u32)>],
@@ -1005,4 +1006,3 @@ pub(super) fn optimistic_lex_completion_into(
     out.sort_unstable();
     true
 }
-

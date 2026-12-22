@@ -211,7 +211,6 @@ pub(crate) fn valid_orders_for_tiling(
     height: u8,
     physics: Physics,
 ) -> Vec<u64> {
-    crate::diagnostics::add(12, 1);
     #[cfg(feature = "research")]
     let forced = queue_cache.order_engine;
     #[cfg(not(feature = "research"))]
@@ -221,17 +220,16 @@ pub(crate) fn valid_orders_for_tiling(
     } else {
         forced
     };
-    if engine >= 3 {
-        if let Some(orders) =
+    if engine >= 3
+        && let Some(orders) =
             valid_orders_frontier(base, operations, queue_cache, height, physics, engine == 4)
-        {
-            return orders;
-        }
-        #[cfg(feature = "research")]
-        {
-            queue_cache.order_fallback = true;
-        }
-        crate::diagnostics::add(11, 1);
+    {
+        return orders;
+    }
+
+    #[cfg(feature = "research")]
+    if engine >= 3 {
+        queue_cache.order_fallback = true;
     }
     valid_orders_boolean(base, operations, queue_cache, height, physics)
 }
@@ -363,7 +361,6 @@ fn valid_orders_frontier(
         0,
         0,
     )?;
-    crate::diagnostics::add(15, collector.language.children.len() as u64);
     if suffix {
         Some(collector.language.words(root))
     } else {
@@ -529,7 +526,6 @@ impl CongruentSearch {
         packed_counts: u32,
         extra_neighbors: &impl Fn(u64) -> u64,
     ) -> bool {
-        crate::diagnostics::add(0, 1);
         if rem == 0 {
             let mut key = [0u64; 7];
             for op in operations.iter() {
@@ -559,11 +555,9 @@ impl CongruentSearch {
         }
         let key = (rem, packed_counts);
         if self.negative.contains(&key) {
-            crate::diagnostics::add(3, 1);
             return false;
         }
         if !components_divisible_by_four(rem, extra_neighbors) {
-            crate::diagnostics::add(2, 1);
             return false;
         }
         let mut best_cell = 0;
@@ -621,9 +615,6 @@ impl CongruentSearch {
                 );
                 operations.pop();
                 self.restore(checkpoint);
-            }
-            if self.roots.active.iter().all(|&word| word == 0) {
-                crate::diagnostics::add(1, 1);
             }
             self.roots.restore(root_checkpoint);
             counts[piece] -= 1;
@@ -776,7 +767,6 @@ struct ScalarCongruentSearch {
 
 impl ScalarCongruentSearch {
     fn recurse(&mut self, rem: u64, operations: &mut Vec<BatchOperation>, counts: &mut [u8; 7]) {
-        crate::diagnostics::add(0, 1);
         if !self.multiset_roots.iter().any(|&root| {
             counts
                 .iter()

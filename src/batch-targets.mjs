@@ -113,12 +113,8 @@ function requiredHistoryHeight(pages, targetHeight) {
 function unfoldOperationSequence(pages, targetHeight) {
   const requiredHeight = requiredHistoryHeight(pages, targetHeight);
   for (let height = requiredHeight; height <= MAX_BATCH_HISTORY_HEIGHT; height += 1) {
-    try {
-      const target = unfoldAtHeight(pages, height);
-      if (target) return target;
-    } catch (error) {
-      if (!(error instanceof Error) || !/Fumen operation exceeds/.test(error.message)) throw error;
-    }
+    const target = unfoldAtHeight(pages, height);
+    if (target) return target;
   }
   throw new Error(`Fumen operation history exceeds ${MAX_BATCH_HISTORY_HEIGHT}-line batch domain`);
 }
@@ -126,7 +122,7 @@ function unfoldOperationSequence(pages, targetHeight) {
 function staticPageTargets(page, height) {
   const { base, operationSets } = coloredOperationSets(page, height, { assembleOperation: true });
   if (!operationSets.length) throw new Error(`Fumen page ${(page.index ?? 0) + 1} has no valid colored-piece partition`);
-  return operationSets.map((operations) => ({ base, operations, sourcePage: page }));
+  return operationSets.map((operations) => ({ base, operations }));
 }
 
 export function decodedCoverTargets(pages, height) {

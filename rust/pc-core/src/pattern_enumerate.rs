@@ -25,12 +25,7 @@ impl PcSolver {
         if roots.is_empty() {
             return Ok(Vec::new());
         }
-        let mut cleared = 0;
-        for y in 0..self.height {
-            if row(initial, y) == FULL_ROW {
-                cleared |= 1 << y;
-            }
-        }
+        let cleared = crate::dag::full_row_mask(initial, self.height);
         let (dag, roots, _) = self
             .build_multiset_dag(start_board, &roots)
             .ok_or(PatternRunError::DagLimitExceeded)?;
@@ -51,15 +46,31 @@ impl PcSolver {
             return Ok(out);
         }
         self.geometry_fallback = true;
-        // An exhausted representation budget cannot turn unknown coverage into false.
-        drop(dag);
-        drop(trie);
-        self.enumerate_pc_pattern_packed(initial, qbits, qlens, use_hold)
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|row| (row.solution.masks, row.cases.len() as u32))
-                    .collect()
-            })
+        #[cfg(any(test, feature = "research"))]
+        let builds = self.pattern_stats.builds;
+        let mut solutions = Vec::new();
+        let mut offsets = vec![0];
+        self.enumerate_pc_pattern_from_dag_into(
+            initial,
+            (empty / 4) as u8,
+            use_hold,
+            dag,
+            roots,
+            || Some(trie),
+            &mut solutions,
+            &mut offsets,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )?;
+        #[cfg(any(test, feature = "research"))]
+        {
+            self.pattern_stats.path_rebuilds = (self.pattern_stats.builds - builds) as usize;
+        }
+        Ok(solutions
+            .into_iter()
+            .zip(offsets.windows(2))
+            .map(|(solution, pair)| (solution.masks, pair[1] - pair[0]))
+            .collect())
     }
 
     // Pattern-level broad 4..=6-line compatibility enumeration streamed directly
@@ -105,16 +116,40 @@ impl PcSolver {
             return Ok(());
         }
 
-        let mut initial_cleared = 0u8;
-        for y in 0..self.height {
-            if row(initial, y) == FULL_ROW {
-                initial_cleared |= 1 << y;
-            }
-        }
         let (dag, root_ids, _) = self
             .build_multiset_dag(start_board, &roots)
             .ok_or(PatternRunError::DagLimitExceeded)?;
+        self.enumerate_pc_pattern_from_dag_into(
+            initial,
+            req,
+            use_hold,
+            dag,
+            root_ids,
+            || QueueTrie::new(qbits, qlens),
+            out_solutions,
+            out_offsets,
+            out_case_ids,
+            out_order_counts,
+        )
+    }
 
+    // Path already owns its trie. Normal CSR enumeration can still defer
+    // allocating it until the graph has been released.
+    #[allow(clippy::too_many_arguments)]
+    fn enumerate_pc_pattern_from_dag_into(
+        &mut self,
+        initial: u64,
+        req: u8,
+        use_hold: bool,
+        dag: FlatDag,
+        root_ids: Vec<u32>,
+        trie: impl FnOnce() -> Option<QueueTrie>,
+        out_solutions: &mut Vec<Solution>,
+        out_offsets: &mut Vec<u32>,
+        out_case_ids: &mut Vec<u32>,
+        out_order_counts: &mut Vec<u32>,
+    ) -> Result<(), PatternRunError> {
+        let initial_cleared = crate::dag::full_row_mask(initial, self.height);
         let mut compact: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
         let root_path_counts =
             crate::order_language::OrderLanguage::path_counts_for_roots(&dag, &root_ids);
@@ -142,7 +177,7 @@ impl PcSolver {
             return Ok(());
         }
 
-        let queue_trie = QueueTrie::new(qbits, qlens).ok_or(PatternRunError::InvalidInput)?;
+        let queue_trie = trie().ok_or(PatternRunError::InvalidInput)?;
         let mut queue_scratch = QueueTrieScratch::new(queue_trie.node_count());
 
         // Deduplicate per-solution order lists into one flat CSR and map every
@@ -259,8 +294,7 @@ impl PcSolver {
                     let parent_len = f_end - f_start;
                     let mut parent_copy = [0u32; 64];
                     if parent_len <= parent_copy.len() {
-                        parent_copy[..parent_len]
-                            .copy_from_slice(&frontier_arena[f_start..f_end]);
+                        parent_copy[..parent_len].copy_from_slice(&frontier_arena[f_start..f_end]);
                         queue_trie.advance_frontier_into(
                             &parent_copy[..parent_len],
                             p,
@@ -348,11 +382,12 @@ impl PcSolver {
                 for &oid in order_ids {
                     let (start, len) = order_intervals[oid as usize];
                     for &(lo, hi) in &interval_arena[start as usize..(start + len) as usize] {
-                        for d in lo as usize..hi as usize {
-                            if dfs_counts[d] == 0 {
-                                touched_dfs.push(d as u32);
+                        let counts = &mut dfs_counts[lo as usize..hi as usize];
+                        for (offset, count) in counts.iter_mut().enumerate() {
+                            if *count == 0 {
+                                touched_dfs.push(lo + offset as u32);
                             }
-                            dfs_counts[d] = dfs_counts[d].saturating_add(1);
+                            *count = count.saturating_add(1);
                         }
                     }
                 }
@@ -361,9 +396,7 @@ impl PcSolver {
                     let c = dfs_counts[d as usize];
                     dfs_counts[d as usize] = 0;
                     let case = queue_trie.perm[d as usize];
-                    if (case as usize) < qbits.len() {
-                        row_buf.push((case, c));
-                    }
+                    row_buf.push((case, c));
                 }
             } else {
                 for &oid in order_ids {
@@ -374,14 +407,13 @@ impl PcSolver {
                     }
                 }
                 let mut acc = 0i32;
-                for d in min_lo as usize..max_hi as usize {
-                    acc += diff[d];
-                    diff[d] = 0;
+                let range = min_lo as usize..max_hi as usize;
+                let cases = &queue_trie.perm[range.clone()];
+                for (delta, &case) in diff[range].iter_mut().zip(cases) {
+                    acc += *delta;
+                    *delta = 0;
                     if acc > 0 {
-                        let case = queue_trie.perm[d];
-                        if (case as usize) < qbits.len() {
-                            row_buf.push((case, acc as u32));
-                        }
+                        row_buf.push((case, acc as u32));
                     }
                 }
                 diff[max_hi as usize] = 0;
@@ -439,4 +471,24 @@ impl PcSolver {
         }
         Ok(out)
     }
+}
+
+#[test]
+fn exhausted_path_projection_reuses_graph_and_preserves_duplicate_cases() {
+    let mut solver = PcSolver::new(2);
+    let board = full_board(2) ^ 0x3f ^ (0x3f << 10);
+    let bits =
+        ["OII", "OOO", "OII", "III"].map(|q| crate::queue_codec::encode_queue_ascii(q).unwrap());
+    let expected = solver
+        .enumerate_pc_path_packed(board, &bits, &[3; 4], true)
+        .unwrap();
+    assert!(expected.iter().any(|row| row.1 == 2));
+    solver.geometry_state_budget = 0;
+    let actual = solver
+        .enumerate_pc_path_packed(board, &bits, &[3; 4], true)
+        .unwrap();
+    assert!(solver.geometry_fallback);
+    assert_eq!(actual, expected);
+    assert_eq!(solver.pattern_stats.builds, 2);
+    assert_eq!(solver.pattern_stats.path_rebuilds, 0);
 }

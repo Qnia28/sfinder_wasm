@@ -15,7 +15,7 @@ Application / Worker Client
         |      +-- feature modules (path, chance, saves, minimals, per-save-minimals, pc-solve)
         |      +-- exact minimum-cover stack (cover-pipeline.mjs, cover-size-solver.mjs)
         |             +-- Rust/WASM exact solvers & 2↔2 refiner
-        |             +-- lazy OR-Tools 9.15 CP-SAT (wide kernels, disposable Worker)
+        |             +-- lazy OR-Tools 9.15 CP-SAT (wide kernels & Rust 2M-state handoffs, disposable Worker)
         |             +-- lazy HiGHS 1.15.1 MIP (explicit or OR-Tools capability fallback)
         |
         +-- Batch worker (src/batch-worker-runtime.mjs)
@@ -28,11 +28,11 @@ Application / Worker Client
 `rust/pc-core` is organized into focused submodules with acyclic dependencies:
 
 - **Board & legal placement:** `board.rs`, `piece.rs`, `legal.rs`, `hashing.rs`, `queue_codec.rs`, `reverse.rs`, and `movement.rs` (facade over `movement_exact.rs`, `movement_stride10.rs`, `movement_anchor.rs`).
-- **Single-queue & DAG search:** `single_queue.rs` (concrete queue existence, enumeration, best, per-save), `dag.rs` (shared `FlatDag` with 2-step terminal leaf compression, `ExistDag`, reconstruction), `queue_trie.rs` (prefix-sharing Queue/Hold trie with DFS-preorder intervals), `order_language.rs`, and `geometry.rs`.
-- **Pattern engine:** `pattern.rs` (facade + `LayerNode` + reusable 4B/slot `LayerStateTable`) split into `pattern_dag.rs` (board-sorted layer BFS with 7-slot stack placement cache), `pattern_probability.rs` (`can_pc_pattern_many_packed`, `save_outcomes_pattern_packed`), and `pattern_enumerate.rs` (direct CSR streaming via `enumerate_pc_pattern_csr_into`).
+- **Single-queue & DAG search:** `single_queue.rs` (concrete queue existence, enumeration, best, per-save), `dag.rs` (shared `FlatDag` with 2-step terminal leaf compression, `ExistDag`, reconstruction), `queue_trie.rs` (prefix-sharing Queue/Hold trie with DFS-preorder intervals), `order_language.rs`, `best_language.rs` (successful order suffixes per geometry for preferred solutions), and `geometry.rs`.
+- **Pattern engine:** `pattern.rs` exposes the API, builds multiset roots and sets DAG limits. `pattern_dag.rs` groups states by board for breadth-first expansion, reuses placements and prunes impossible endings. `pattern_layer.rs` provides `Layer`, a reusable `LayerIndex` with 4-byte hash slots and a lazy `Stage7` cache. `pattern_compact.rs` compacts the graph. `pattern_probability.rs` handles existence and save outcomes; `pattern_enumerate.rs` streams results into CSR buffers.
 - **Minimum cover:** `cover.rs` (facade) split into `cover_kernel.rs` (cover kernelization), `cover_refine.rs` (2↔2 quality refinement), `cover_bitmatrix.rs` (`FlatBitMatrix`, normalization, lower bounds, dominance mask), `cover_size.rs`, `cover_integrated.rs`, `cover_threshold_model.rs`, and `cover_threshold.rs`.
 
-`rust/pc-wasm` mirrors that separation: `lib.rs` (facade), `state.rs`, `runtime.rs` (including `solver_release_scratch`), `enumeration.rs`, `cover.rs` (one flags-based `solver_cover_quality_at_size` entry), and `stats.rs`.
+`rust/pc-wasm` mirrors that separation: `lib.rs` (facade), `state.rs`, `runtime.rs` (including `solver_release_scratch`), `enumeration.rs`, `cover.rs` (including `solver_cover_size_bounded` and the flags-based `solver_cover_quality_at_size`), and `stats.rs`.
 
 ## JavaScript runtime & shared modules
 
@@ -54,7 +54,7 @@ Uses the generic structural solver with `u128` stride-10 movement and `column_ru
 
 ### Pattern DAG & CSR streaming
 1. Concrete pattern expansion enforces a 1,000,000-case safety cap before materialization.
-2. Board-sorted layer BFS builds the multiset/existence DAG using a 112B per-board stack cache and reusable 4B/slot `LayerStateTable`, avoiding per-layer HashMap growth.
+2. Each `Layer` groups remaining piece counts by board so states can share placements. `LayerIndex` deduplicates the next layer by board and counts. Where available, stage-7 and stage-8 checks prune impossible three- and two-piece endings. After construction, `pattern_compact.rs` removes nodes that cannot reach a PC and compacts the node and edge arrays in place.
 3. Terminal 1-piece steps use 2-step `FlatDag` leaf compression to cut reconstruction work.
 4. Playable orders are projected across concrete queues with a prefix-sharing Queue/Hold trie.
 5. Pattern enumeration streams directly into flat CSR buffers; JS copies the views and calls `solver_release_scratch` in `finally`. Cover wrappers use the same release boundary. Output vectors are temporary; legal tables, solver caches and resident fixed-K session inputs are separate.
@@ -71,7 +71,7 @@ The PC and Batch entry files share the [v2 request handler](API_REFERENCE.md#wor
 
 ## Cover size and placement quality
 
-1. **Size:** Rust kernelization removes forced and redundant structure. `sizeSolver: 'auto'` uses CP-SAT when the residual kernel has at least 200 cases, 112 solutions and 2200 entries (HiGHS if CP-SAT is unsupported), otherwise Rust. A solved kernel bypasses the solver.
+1. **Size:** Rust removes forced and redundant structure. A solved kernel needs no further search. `sizeSolver: 'auto'` sends residual kernels with at least 200 cases, 112 solutions and 2,200 entries directly to CP-SAT. Other kernels start in Rust. If Rust cannot prove the minimum size K within 2,000,000 states, CP-SAT takes over the same kernel. Both routes use HiGHS when the runtime lacks CP-SAT support. Explicit `'rust'` keeps searching without a state limit and stops growing its memo table at about 512 MiB.
 2. **Quality:** at fixed K, optimize the sorted vector of best playable-order counts across cases. Bounded mode tries dominance pruning, integrated search and threshold search before local 2↔2 refinement. Hard kernels skip the bounded proof attempts. In optimal mode, a Rust probe can finish the proof; otherwise the automatic solver can hand off to CP-SAT. The [option and telemetry reference](API_REFERENCE.md#minimals) describes the budgets and how to identify the actual solver.
 3. **Per-save minimals:** eligible single queues use `per_save_best`; broad patterns share compact enumeration across saves. The [quality scheduler](../src/quality-scheduler.mjs) serves both Minimals APIs. See [worker allocation](PER_SAVE_MINIMALS.md#quality-workers) for queue order, limits and recovery.
 
@@ -113,5 +113,5 @@ The Rust engine separates row clears (`clear_map.rs`), mode rules (`mode.rs`), p
 
 - **2–6 lines (≤15 operations, ≤21-piece queues):** dedicated Rust/WASM search (`batch_wasm.wasm`) handles locked reachability (`Jstris 180` for cover, `TETRIO 180` for congruent), line-clear/mode tracking (with 64-bit clear masks above 10 operations), and queue/Hold coverage in one call.
 - **Long queues (≤15 operations, >21 pieces):** Cover sends WASM the prefix needed by the largest accelerated target, plus one piece for Hold when enabled. It maps the result back to every original queue, including duplicates.
-- **Target size:** a 2–6-line target has at most 60 cells (15 pieces), so every supported target uses `batch_wasm.wasm`. The internal JS order search does not extend the public limit.
+- **Target size:** a 2–6-line target has at most 60 cells (15 pieces), so every supported target uses `batch_wasm.wasm`.
 - **Cover-percent:** delegates PC existence to the shared PC existence path, truncating >21-piece queues to the board's needed prefix with preserved weights.

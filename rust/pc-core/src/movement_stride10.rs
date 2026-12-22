@@ -179,14 +179,8 @@ const INSIDE10_LARGE: [[[u128; 4]; 7]; 2] = {
 };
 
 const ALL_8ROWS: u128 = (1u128 << 80) - 1;
-const COL0_8ROWS: u128 = 1
-    | (1 << 10)
-    | (1 << 20)
-    | (1 << 30)
-    | (1 << 40)
-    | (1 << 50)
-    | (1 << 60)
-    | (1 << 70);
+const COL0_8ROWS: u128 =
+    1 | (1 << 10) | (1 << 20) | (1 << 30) | (1 << 40) | (1 << 50) | (1 << 60) | (1 << 70);
 const NOT_COL0_8ROWS: u128 = ALL_8ROWS & !COL0_8ROWS;
 const NOT_COL9_8ROWS: u128 = ALL_8ROWS & !(COL0_8ROWS << 9);
 
@@ -221,7 +215,6 @@ const XY_LUT_60: [(i8, i8); 60] = {
     }
     table
 };
-
 
 #[inline]
 fn apply_kick_list_u64(
@@ -308,10 +301,8 @@ pub(crate) fn reachable_placements_small_into(
 
     if p == Piece::O {
         let o0 = offs[0];
-        let blocked = (occupied >> o0[0])
-            | (occupied >> o0[1])
-            | (occupied >> o0[2])
-            | (occupied >> o0[3]);
+        let blocked =
+            (occupied >> o0[0]) | (occupied >> o0[1]) | (occupied >> o0[2]) | (occupied >> o0[3]);
         let valid0 = bounds[0] & !blocked;
         if (valid0 & inside[0]) == 0 {
             return;
@@ -323,8 +314,7 @@ pub(crate) fn reachable_placements_small_into(
         reach |= (reach >> 10) & valid0;
         reach |= (reach >> 10) & valid0;
         if (valid0 & !reach) != 0 {
-            let mut frontier = (((reach & NOT_COL9_6ROWS) << 1)
-                | ((reach & NOT_COL0_6ROWS) >> 1))
+            let mut frontier = (((reach & NOT_COL9_6ROWS) << 1) | ((reach & NOT_COL0_6ROWS) >> 1))
                 & valid0
                 & !reach;
             while frontier != 0 {
@@ -354,10 +344,8 @@ pub(crate) fn reachable_placements_small_into(
     };
     for o in 0..unique_orientations {
         let oo = offs[o];
-        let blocked = (occupied >> oo[0])
-            | (occupied >> oo[1])
-            | (occupied >> oo[2])
-            | (occupied >> oo[3]);
+        let blocked =
+            (occupied >> oo[0]) | (occupied >> oo[1]) | (occupied >> oo[2]) | (occupied >> oo[3]);
         valid[o] = bounds[o] & !blocked;
     }
     if unique_orientations == 2 {
@@ -412,11 +400,10 @@ pub(crate) fn reachable_placements_small_into(
             for o in 0..4usize {
                 let f = frontier[o];
                 if f != 0 {
-                    next[o] |= (((f & NOT_COL9_6ROWS) << 1)
-                        | ((f & NOT_COL0_6ROWS) >> 1)
-                        | (f >> 10))
-                        & valid[o]
-                        & !reach[o];
+                    next[o] |=
+                        (((f & NOT_COL9_6ROWS) << 1) | ((f & NOT_COL0_6ROWS) >> 1) | (f >> 10))
+                            & valid[o]
+                            & !reach[o];
                 }
             }
             for o in 0..4usize {
@@ -569,10 +556,8 @@ pub(crate) fn reachable_placements_large_into(
 
     if p == Piece::O {
         let o0 = offs[0];
-        let blocked = (occupied >> o0[0])
-            | (occupied >> o0[1])
-            | (occupied >> o0[2])
-            | (occupied >> o0[3]);
+        let blocked =
+            (occupied >> o0[0]) | (occupied >> o0[1]) | (occupied >> o0[2]) | (occupied >> o0[3]);
         let valid0 = bounds[0] & !blocked;
         if (valid0 & inside[0]) == 0 {
             return;
@@ -587,8 +572,7 @@ pub(crate) fn reachable_placements_large_into(
             reach |= (reach >> 10) & valid0;
         }
         if (valid0 & !reach) != 0 {
-            let mut frontier = (((reach & NOT_COL9_8ROWS) << 1)
-                | ((reach & NOT_COL0_8ROWS) >> 1))
+            let mut frontier = (((reach & NOT_COL9_8ROWS) << 1) | ((reach & NOT_COL0_8ROWS) >> 1))
                 & valid0
                 & !reach;
             while frontier != 0 {
@@ -617,10 +601,8 @@ pub(crate) fn reachable_placements_large_into(
     };
     for o in 0..unique_orientations {
         let oo = offs[o];
-        let blocked = (occupied >> oo[0])
-            | (occupied >> oo[1])
-            | (occupied >> oo[2])
-            | (occupied >> oo[3]);
+        let blocked =
+            (occupied >> oo[0]) | (occupied >> oo[1]) | (occupied >> oo[2]) | (occupied >> oo[3]);
         valid[o] = bounds[o] & !blocked;
     }
     if unique_orientations == 2 {
@@ -679,11 +661,10 @@ pub(crate) fn reachable_placements_large_into(
             for o in 0..4usize {
                 let f = frontier[o];
                 if f != 0 {
-                    next[o] |= (((f & NOT_COL9_8ROWS) << 1)
-                        | ((f & NOT_COL0_8ROWS) >> 1)
-                        | (f >> 10))
-                        & valid[o]
-                        & !reach[o];
+                    next[o] |=
+                        (((f & NOT_COL9_8ROWS) << 1) | ((f & NOT_COL0_8ROWS) >> 1) | (f >> 10))
+                            & valid[o]
+                            & !reach[o];
                 }
             }
             for o in 0..4usize {
@@ -751,4 +732,3 @@ pub(crate) fn reachable_placements_large_into(
     emit_locks_u64_filtered_large(board, p, 2, height, l2, out, &mut keep);
     emit_locks_u64_filtered_large(board, p, 3, height, l3, out, &mut keep);
 }
-

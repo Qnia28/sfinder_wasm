@@ -50,10 +50,7 @@ pub fn cover_kernel_csr(
 /// Exact cover kernelization. Quality is intentionally
 /// ignored, so callers must restore the original candidate universe before any
 /// human-quality optimization.
-pub fn cover_kernel(
-    raw_cases: &[Vec<u32>],
-    solution_count: usize,
-) -> Option<CoverKernel> {
+pub fn cover_kernel(raw_cases: &[Vec<u32>], solution_count: usize) -> Option<CoverKernel> {
     if raw_cases.is_empty() {
         return Some(CoverKernel {
             cases: Vec::new(),
@@ -214,7 +211,11 @@ fn cover_kernel_prepared(
             let a_cov = &coverage[a * case_words..(a + 1) * case_words];
             for &b_u32 in &active_cases[pivot_case].1 {
                 let b = b_u32 as usize;
-                if a == b || !active_solutions[b] || remove[b] || coverage_counts[a] > coverage_counts[b] {
+                if a == b
+                    || !active_solutions[b]
+                    || remove[b]
+                    || coverage_counts[a] > coverage_counts[b]
+                {
                     continue;
                 }
                 if words_subset(a_cov, &coverage[b * case_words..(b + 1) * case_words])

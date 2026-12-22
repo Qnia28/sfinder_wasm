@@ -32,7 +32,7 @@ export function registerNumericCoverage(coverage, prepared, packed) {
 }
 
 export const numericPrepared = coverage => matrices.get(coverage);
-export const numericPacked = rows => packedRows.get(rows);
+export const numericPacked = rows => packedRows.get(rows) ?? packedRows.get(rows?.rawCases);
 
 // Production CSR callers (Rust enumeration and validated filter tasks) emit unique candidate IDs per row.
 export function createNumericCoverageFromCsr({
@@ -282,7 +282,8 @@ function compactGroupLayout({ solCounts, rowCases, caseLengths }, keys, cases, o
 }
 
 export function packNumericIdRows(rawCases, { filterEmpty = false } = {}) {
-  if (!filterEmpty && numericPacked(rawCases)) return { ...numericPacked(rawCases), cases: rawCases };
+  const packed = !filterEmpty && numericPacked(rawCases);
+  if (packed) return { ...packed, cases: rawCases };
   const cases = filterEmpty ? rawCases.filter((row) => row?.length) : rawCases;
   let entryCount = 0;
   for (const row of cases) entryCount += row.length;
@@ -321,8 +322,8 @@ export function packNumericQualityRows(rawCases, solutionCount, { filterEmpty = 
   return { cases, caseCount: cases.length, entryCount, offsets, ids, qualities };
 }
 
-export function coverageUniverse(coverage) {
-  if (numericPrepared(coverage)) return numericPrepared(coverage);
+export function coverageUniverse(coverage, prepared = numericPrepared(coverage)) {
+  if (prepared) return prepared;
   const rawCases = [];
   const keySet = new Set();
   for (const [caseId, solutions] of coverage) {
@@ -337,7 +338,8 @@ export function coverageUniverse(coverage) {
 }
 
 export function packCoverageRows(rawCases, keyIndex, qualityFor = null) {
-  if (numericPacked(rawCases)) return { ...numericPacked(rawCases), qualities: qualityFor === null ? null : numericPacked(rawCases).qualities };
+  const packed = numericPacked(rawCases);
+  if (packed) return { ...packed, qualities: qualityFor === null ? null : packed.qualities };
   let entryCount = 0;
   for (const row of rawCases) entryCount += row.row.length;
   const offsets = new Uint32Array(rawCases.length + 1);
@@ -484,17 +486,9 @@ export function orderMinimalKeysByCoverage(keys, coverage, countForKey) {
 
 export function prepareCoverageMatrix(coverage, qualityFor = null) {
   assertQualityProvider(qualityFor);
-  if (qualityFor !== null && numericPrepared(coverage)) return numericPrepared(coverage);
-  const rawCases = [];
-  const keySet = new Set();
-  for (const [caseId, solutions] of coverage) {
-    if (!solutions?.size) continue;
-    const row = [...solutions];
-    for (const key of row) keySet.add(key);
-    rawCases.push({ caseId, row });
-  }
-  const keys = [...keySet].sort();
-  const keyIndex = new Map(keys.map((key, index) => [key, index]));
+  const prepared = qualityFor === null ? null : numericPrepared(coverage);
+  if (prepared) return prepared;
+  const { rawCases, keys, keyIndex } = coverageUniverse(coverage, null);
   const cases = new Array(rawCases.length);
   const sizeCases = new Array(rawCases.length);
   let entryCount = 0;

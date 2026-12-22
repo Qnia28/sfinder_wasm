@@ -9,14 +9,14 @@ use crate::board::{FULL_ROW, board_mask, normalize_after_placement};
 const _: () = assert!(MAX_HEIGHT == 6 && 4 * 60 <= 4 * 64);
 use crate::{Physics, Piece};
 
+use super::Placement;
 #[cfg(test)]
 use super::collides;
 use super::stride10::{reachable_placements_large_into, reachable_placements_small_into};
-use super::Placement;
 #[cfg(test)]
 use super::{
-    ANCHOR_STRIDE, CELLS, HALF, I_CCW, I_CW, JLSTZ_CCW, JLSTZ_CW, MAX_X, MAX_Y,
-    TETRIO_HALF, TETRIO_I_CCW, TETRIO_I_CW, place_bits,
+    ANCHOR_STRIDE, CELLS, HALF, I_CCW, I_CW, JLSTZ_CCW, JLSTZ_CW, MAX_X, MAX_Y, TETRIO_HALF,
+    TETRIO_I_CCW, TETRIO_I_CW, place_bits,
 };
 
 #[cfg(test)]
@@ -171,7 +171,6 @@ fn add_rotation_frontier(
     }
     out
 }
-
 
 pub(crate) fn reachable_placements_into_filtered(
     board: u64,

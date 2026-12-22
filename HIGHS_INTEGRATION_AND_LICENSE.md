@@ -9,12 +9,13 @@ Minimals always finds the exact minimum number of solutions K. After cover
 kernelization, the production solver can prove the remaining cover size with:
 
 - the Rust/WASM cover-size solver; or
-- optimized OR-Tools 9.15 CP-SAT for wide residual kernels; or
+- optimized OR-Tools 9.15 CP-SAT for wide residual kernels or kernels that
+  Rust could not solve within Auto's 2,000,000-state budget; or
 - HiGHS 1.15.1 MIP selected explicitly or as Auto's CP-SAT capability fallback.
 
-`sizeSolver` (lowercase option key; value is case-insensitive) accepts `'auto'`, `'rust'`, `'highs'`, or `'cpsat'`. `'auto'` chooses Rust or CP-SAT using
-the exact residual kernel. When a wide `'auto'` kernel needs CP-SAT but JSPI,
-`SharedArrayBuffer`, or browser cross-origin isolation is unavailable, it automatically falls back to HiGHS.
+`sizeSolver` accepts `'auto'`, `'rust'`, `'highs'`, or `'cpsat'` (case-insensitive values).
+When JSPI, `SharedArrayBuffer`, or browser cross-origin isolation is unavailable,
+`'auto'` uses HiGHS in place of CP-SAT for both wide kernels and handoffs from Rust.
 HiGHS is lazy-loaded; deploy its assets for `'auto'`'s fallback even if most users
 can run CP-SAT.
 

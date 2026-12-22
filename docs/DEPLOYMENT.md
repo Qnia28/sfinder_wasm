@@ -2,9 +2,10 @@
 
 ## Install
 
-Run `npm ci` in the sfinder-wasm directory to install the pinned JavaScript
-dependency, `tetris-fumen`. The solver binaries and legal-board data are bundled.
-Java, Python and a Rust toolchain are not required.
+Extract the distribution ZIP. The Fumen codec is bundled as ES modules under
+`src/vendor/tetris-fumen/`, alongside the solver modules. The ZIP also includes
+the solver binaries and legal-board data. No npm install, Java, Python or Rust
+toolchain is required.
 
 ## Browser applications
 
@@ -26,8 +27,10 @@ Cross-Origin-Embedder-Policy: require-corp
 ```
 
 Assets must be same-origin or satisfy that embedder policy. When JSPI,
-SharedArrayBuffer or cross-origin isolation is unavailable, `sizeSolver: 'auto'` falls back to HiGHS for wide kernels;
-explicit `sizeSolver: 'cpsat'` reports an unsupported-environment error.
+SharedArrayBuffer or cross-origin isolation is unavailable, `sizeSolver: 'auto'`
+uses HiGHS in place of CP-SAT for wide kernels and for kernels Rust could not
+solve within 2,000,000 states. Explicit `sizeSolver: 'cpsat'` reports an
+unsupported-environment error.
 See [ORTools setup](../ORTOOLS_INTEGRATION_AND_LICENSE.md).
 
 ## Node applications

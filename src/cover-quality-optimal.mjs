@@ -12,16 +12,15 @@ import { assertQualityProvider } from './pc-wasm-abi.mjs';
 // null means no product deadline.
 export const CPSAT_QUALITY_LIMIT_MS = null;
 // Auto uses the bounded structural probe before scheduling the exact engines.
-// Keep the research policy outside options so deferred Worker jobs never carry it.
-export async function solveOptimalQualityAsync(coverage, options, triage) {
+export async function solveOptimalQualityAsync(coverage, options) {
   const mode = normalizeQualitySolver(options.qualitySolver);
   if (!options.telemetry) {
-    return runOptimalQuality(coverage, options, triage, mode);
+    return runOptimalQuality(coverage, options, mode);
   }
   const started = performance.now();
   const telemetry = createOptimalTelemetry(options);
   let initialQueueMs = 0;
-  const result = await runOptimalQuality(coverage, { ...options, measurement: telemetry }, triage, mode,
+  const result = await runOptimalQuality(coverage, { ...options, measurement: telemetry }, mode,
     ms => { initialQueueMs = ms; });
   const finish = value => {
     if (value.qualityTrivial) telemetry.winner = value.qualityTrivial === 'empty' ? 'empty' : 'trivial';
@@ -34,21 +33,17 @@ export async function solveOptimalQualityAsync(coverage, options, triage) {
   return result.qualityPending ? { qualityPending: result.qualityPending.then(finish) } : finish(result);
 }
 
-async function runOptimalQuality(coverage, options, triage, mode, recordInitialQueue) {
+async function runOptimalQuality(coverage, options, mode, recordInitialQueue) {
   const { solver, qualityFor, size, sizeKeys, signal = null, emitProgress } = options;
   const trace = options.qualityTrace;
   const emit = (name, details = {}) => trace?.({ name, ...details });
-  if (triage?.reportExperimental && mode !== 'auto' && mode !== 'rust') {
-    throw new Error('experimental triage only supports Auto/Rust policy');
-  }
   signal?.throwIfAborted();
   const cpLimitMs = options.cpsatLimitMs === undefined ? CPSAT_QUALITY_LIMIT_MS : options.cpsatLimitMs;
   if (cpLimitMs !== null && (!Number.isFinite(cpLimitMs) || cpLimitMs <= 0)) throw new Error('invalid CP time limit');
   const batch = options.qualityBatch;
-  const scheduleThreshold = (structure, run) => {
+  const scheduleThreshold = run => {
     const submittedAt = recordInitialQueue && performance.now();
-    return batch.submit({ hardKernel: options.hardKernel, unforcedSlots: structure?.unforcedSlots ?? 0,
-      entries: structure?.entries ?? 0, run: (startRust, activeSignal) => {
+    return batch.submit({ run: (startRust, activeSignal) => {
       recordInitialQueue?.(performance.now() - submittedAt);
       return run(startRust, activeSignal);
     } });
@@ -56,12 +51,12 @@ async function runOptimalQuality(coverage, options, triage, mode, recordInitialQ
   if (mode === 'rust' || (mode === 'auto' && (!(solver instanceof WasmPcSolver) || !isCpsatSupported()))) {
     // Auto accepts any optimal tie; explicit Rust keeps lexicographically smallest IDs.
     const anyTie = mode === 'auto';
-    if (!batch) return solveOptimalQuality(coverage, { ...options, anyTie }, triage);
-    return solveOptimalQuality(coverage, { ...options, anyTie, deferThreshold: (_context, resume, structure) =>
-      scheduleThreshold(structure, startRust => startRust ? resume(seedKeys => {
+    if (!batch) return solveOptimalQuality(coverage, { ...options, anyTie });
+    return solveOptimalQuality(coverage, { ...options, anyTie, deferThreshold: (_context, resume) =>
+      scheduleThreshold(startRust => startRust ? resume(seedKeys => {
         const payload = prepareQualitySolverInput(coverage, qualityFor, size.count, seedKeys);
         return startRust({ ...payload, anyTie, transferOwnership: options.transferThresholdMatrix }).promise;
-      }) : resume()) }, triage);
+      }) : resume()) });
   }
   const format = (result, engine, probe = null, cpStarted = false) => {
     const probeStates = probe?.searchedStates ?? 0;
@@ -76,7 +71,7 @@ async function runOptimalQuality(coverage, options, triage, mode, recordInitialQ
   };
   if (mode !== 'auto') {
     const { result: trivial, structure } = inspectTrivialQuality(coverage, size.count, qualityFor);
-    if (trivial) return formatTrivialQuality(trivial, options, structure, triage);
+    if (trivial) return formatTrivialQuality(trivial, options, structure);
     const telemetry = options.measurement;
     if (telemetry) telemetry.matrix = structure;
     const finishExplicit = (result, started, cpStarted = false) => {
@@ -93,7 +88,7 @@ async function runOptimalQuality(coverage, options, triage, mode, recordInitialQ
       return { ...format(result, mode, null, cpStarted), qualityStructure: structure };
     };
     if (batch && mode === 'threshold') {
-      return scheduleThreshold(structure, async (startRust, activeSignal) => {
+      return scheduleThreshold(async (startRust, activeSignal) => {
         const started = telemetry && performance.now();
         if (!startRust) {
           const { result } = await solveExplicitQuality(coverage, { ...options, signal: activeSignal }, { mode, cpLimitMs, emit });
@@ -110,7 +105,7 @@ async function runOptimalQuality(coverage, options, triage, mode, recordInitialQ
     return finishExplicit(result, started, cpStarted);
   }
   return solveOptimalQuality(coverage, { ...options, deferThreshold: (context, _resume, structure) =>
-    scheduleAuto(context, structure) }, triage);
+    scheduleAuto(context, structure) });
 
   function scheduleAuto(context, structure) {
     const probe = context.integratedProbe;
@@ -248,37 +243,35 @@ function formatOptimalQualityResult(result, options, {
   }, options);
 }
 
-function formatTrivialQuality(result, options, structure, triage) {
-  const { diagnostics } = describeOptimalProbe(options, structure, triage);
+function formatTrivialQuality(result, options, structure) {
+  describeOptimalProbe(options, structure);
   return { ...formatOptimalQualityResult(result, options, {
     resolvedQualitySolver: 'trivial', qualityOutcome: 'trivial',
-  }), ...diagnostics };
+  }), qualityStructure: structure };
 }
 
-export function solveOptimalQuality(coverage, options, triage) {
+export function solveOptimalQuality(coverage, options) {
   const { result: trivial, structure } = inspectTrivialQuality(coverage, options.size.count, options.qualityFor);
-  if (trivial) return formatTrivialQuality(trivial, options, structure, triage);
-  const { decision, diagnostics } = describeOptimalProbe(options, structure, triage);
+  if (trivial) return formatTrivialQuality(trivial, options, structure);
+  const decision = describeOptimalProbe(options, structure);
   const attachStructure = result => result.qualityPending
-    ? { qualityPending: result.qualityPending.then(value => ({ ...value, ...diagnostics })) }
-    : { ...result, ...diagnostics };
-  const result = solveInspectedQuality(coverage, options, decision, diagnostics.experimentalTriage, structure);
+    ? { qualityPending: result.qualityPending.then(value => ({ ...value, qualityStructure: structure })) }
+    : { ...result, qualityStructure: structure };
+  const result = solveInspectedQuality(coverage, options, decision, structure);
   return result?.then ? result.then(attachStructure) : attachStructure(result);
 }
 
-function describeOptimalProbe(options, structure, triage) {
-  const decideProbe = triage?.decideProbe ?? decideOptimalProbe;
+function describeOptimalProbe(options, structure) {
   const tuning = { ...DEFAULT_OPTIMAL_PROBE_TUNING, ...options.qualityTuning };
-  const decision = options.triageDecision ?? decideProbe(options.hardKernel, structure, tuning, tuning.probeBudget);
+  const decision = options.triageDecision ?? decideOptimalProbe(options.hardKernel, structure, tuning, tuning.probeBudget);
   if (options.measurement && structure) {
     options.measurement.matrix = structure;
   }
   options.qualityTrace?.({ name: 'structure', ...structure, ...decision });
-  return { decision, diagnostics: { qualityStructure: structure,
-    ...(triage?.reportExperimental ? { experimentalTriage: decision } : {}) } };
+  return decision;
 }
 
-function solveInspectedQuality(coverage, options, decision, experimentalTriage, structure) {
+function solveInspectedQuality(coverage, options, decision, structure) {
   const { solver, qualityFor, size, sizeKeys, hardKernel, requestedSizeSolver, kernelStats,
     integratedProbe, deferThreshold } = options;
   const { qualityTrace: trace, measurement: telemetry } = options;
@@ -287,7 +280,6 @@ function solveInspectedQuality(coverage, options, decision, experimentalTriage, 
   const defer = probe => deferThreshold({ size, sizeKeys, hardKernel, requestedSizeSolver,
     kernelStats, integratedProbe: probe,
     triageDecision: decision,
-    ...(experimentalTriage ? { experimentalTriagePolicy: experimentalTriage.policy } : {}),
     qualityTuning: options.qualityTuning,
     telemetry: options.telemetry,
     ...(telemetry ? { measurement: telemetry } : {}) }, execute => threshold(probe, execute), structure);

@@ -1,9 +1,9 @@
-import { calculateChanceCountFromBoard } from './chance-feature.mjs';
-import { encoder } from "tetris-fumen";
+import { countChancePrefixes } from './chance-feature.mjs';
+import { encoder } from "./vendor/tetris-fumen/index.mjs";
 import { calculateTargetCover, calculateTargetCoverCount } from "./batch-cover-feature.mjs";
 import { coverPercentTargets } from "./batch-cover-percent-targets.mjs";
-import { boardMask, MAX_HEIGHT, popcount } from "./board.mjs";
-import { decodeSourceFumen, validateClearHeight } from "./pc-input.mjs";
+import { boardMask, MAX_HEIGHT } from "./board.mjs";
+import { decodeSourceFumen, validateBooleanOption, validateClearHeight, validatePcBoardAndPatternDepth } from "./pc-input.mjs";
 import { pcSolver, solutionFromOps, validateMirror } from "./batch-setup.mjs";
 import { solutionPage } from "./fumen.mjs";
 import { solveQueuesExistence } from "./pc-enumeration-engine.mjs";
@@ -23,6 +23,7 @@ export async function calculateCoverPercent({
   maxBatchPrefixes = 65536,
 }, loadWorkerSolver, ready, encode) {
   validateMirror(mirror);
+  validateBooleanOption("useHold", useHold);
   if (!["queues","count"].includes(outputMode)) throw new RangeError(`unsupported cover-percent outputMode '${outputMode}'`);
   const countOnly = outputMode === "count";
   const coverInput = coverPattern ?? pattern;
@@ -36,9 +37,6 @@ export async function calculateCoverPercent({
     : await calculateTargetCover({ ...coverArgs, outputMode: 'coverage' }, ready);
   const percentQueues = countOnly ? null : expandPattern(percentInput);
   const percentDepth = percentQueues?.[0]?.length ?? parsePattern(percentInput).depth;
-  const maxPercentLen = percentQueues
-    ? percentQueues.reduce((max, queue) => Math.max(max, queue.length), 0)
-    : 0;
   const solver = await (loadWorkerSolver ? loadWorkerSolver() : pcSolver(clear));
   try {
     const byDrawing = new Map();
@@ -49,10 +47,10 @@ export async function calculateCoverPercent({
       const cacheKey = occupied.toString(16);
       let solve = solveCache.get(cacheKey);
       if (solve === undefined) {
-        validatePercentDepth(occupied, clear, percentDepth);
+        const piecesNeeded = validatePcBoardAndPatternDepth(occupied, clear, percentDepth, { allowFilled: true });
         solve = countOnly
-          ? calculateChanceCountFromBoard({board:occupied,pattern:percentInput,clear,solver,useHold,maxBatchPrefixes})
-          : solvePercentQueues({ occupied, clear, percentQueues, maxPercentLen, solver, useHold });
+          ? countChancePrefixes({ board: occupied, pattern: percentInput, piecesNeeded, solver, useHold, maxBatchPrefixes })
+          : solvePercentQueues({ occupied, piecesNeeded, percentQueues, percentDepth, solver, useHold });
         solveCache.set(cacheKey, solve);
       }
       const solution = solutionFromOps(target.operations);
@@ -96,10 +94,9 @@ export async function calculateCoverPercent({
   }
 }
 
-function solvePercentQueues({ occupied, clear, percentQueues, maxPercentLen, solver, useHold }) {
-  const empty = clear * 10 - popcount(occupied);
-  const take = Math.max(0, Math.floor(empty / 4)) + (useHold ? 1 : 0);
-  if (maxPercentLen <= take) {
+function solvePercentQueues({ occupied, piecesNeeded, percentQueues, percentDepth, solver, useHold }) {
+  const take = piecesNeeded + (useHold ? 1 : 0);
+  if (percentDepth <= take) {
     return solveQueuesExistence({
       board: occupied,
       queues: percentQueues,
@@ -119,10 +116,4 @@ function solvePercentQueues({ occupied, clear, percentQueues, maxPercentLen, sol
     if (solved[i]) count += weightsByPrefix.get(prefixes[i]);
   }
   return count;
-}
-
-function validatePercentDepth(occupied, clear, depth) {
-  const empty = clear * 10 - popcount(occupied);
-  if (empty % 4) throw new RangeError(`Empty block in field should be multiples of 4: EmptyCount=${empty}`);
-  if (depth < empty / 4) throw new RangeError(`Should specify equal to or more than ${empty / 4} pieces: CurrentPieces=${depth}`);
 }

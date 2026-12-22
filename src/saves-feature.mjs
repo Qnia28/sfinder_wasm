@@ -1,7 +1,5 @@
-import { visitCaseSolutions } from "./pc-enumeration-engine.mjs";
 import { expandPatternSaveInputs, normalizeFinderPattern } from "./pattern.mjs";
-import { decodeAndValidate, withBoardPatternLimitHint } from "./pc-input.mjs";
-import { popcount } from "./board.mjs";
+import { decodeAndValidate, validateBooleanOption, withPcPattern } from "./pc-input.mjs";
 import { RUST_PIECE_ORDER, TETRIS_DISPLAY_ORDER } from "./pc-wasm-abi.mjs";
 import {
   BASE_MASK_TO_NIBBLES,
@@ -9,7 +7,6 @@ import {
   bagMaskOf,
   drawnMaskOfQueue,
   packQueueCounts,
-  packUsageArray,
   savedCodeSwar,
   singleUnusedPieceIndexSwar,
 } from "./save-swar.mjs";
@@ -18,7 +15,8 @@ import {
   compileSaveOutcomeCodePredicate,
   compileSaveOutcomeMaskExpression,
   parseSaveExpressionSpec,
-  prepareSolutionPieceCounts,
+  savedMultiplicityCode,
+  unusedPieceIndex,
   saveMaskToString,
   saveMultiplicityCodeToString,
   tetrisSortExact,
@@ -98,27 +96,20 @@ function prepareFlatSaveInputs(expanded) {
         const packed = packQueueCounts(queue);
         if (packed >= 0) {
           packedQueueCounts[i] = packed;
-        } else {
-          flatQueueCounts = new Uint16Array(count * 7);
-          for (let prev = 0; prev < i; prev += 1) {
-            const p = packedQueueCounts[prev];
-            const base = prev * 7;
-            for (let oi = 0; oi < 7; oi += 1) flatQueueCounts[base + oi] = (p >>> (oi << 2)) & 15;
-          }
-          const base = i * 7;
-          for (let k = 0; k < len; k += 1) {
-            const code = queue.charCodeAt(k);
-            const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-            if (oi >= 0) flatQueueCounts[base + oi] += 1;
-          }
+          continue;
         }
-      } else {
-        const base = i * 7;
-        for (let k = 0; k < len; k += 1) {
-          const code = queue.charCodeAt(k);
-          const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
-          if (oi >= 0) flatQueueCounts[base + oi] += 1;
+        flatQueueCounts = new Uint16Array(count * 7);
+        for (let prev = 0; prev < i; prev += 1) {
+          const p = packedQueueCounts[prev];
+          const base = prev * 7;
+          for (let oi = 0; oi < 7; oi += 1) flatQueueCounts[base + oi] = (p >>> (oi << 2)) & 15;
         }
+      }
+      const base = i * 7;
+      for (let k = 0; k < len; k += 1) {
+        const code = queue.charCodeAt(k);
+        const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
+        if (oi >= 0) flatQueueCounts[base + oi] += 1;
       }
     }
   }
@@ -132,37 +123,6 @@ function prepareFlatSaveInputs(expanded) {
   };
 }
 
-function materializeSaveCases(expanded) {
-  const cases = new Array(expanded.total);
-  let cursor = 0;
-  for (const branch of expanded.branches) {
-    for (let i = 0; i < branch.queues.length; i += 1) {
-      cases[cursor++] = {
-        caseId: `${branch.branchIndex}:${i}`,
-        queue: branch.queues[i],
-        branchIndex: branch.branchIndex,
-        branchPattern: branch.branchPattern,
-        lastBag: branch.lastBag,
-        observedBag: branch.observedBag,
-      };
-    }
-  }
-  return cases;
-}
-
-function unusedBitFallback(flatQueueCounts, caseIndex, usage) {
-  const base = caseIndex * 7;
-  let saved = -1;
-  let total = 0;
-  for (let oi = 0; oi < 7; oi += 1) {
-    const remaining = flatQueueCounts[base + oi] - usage[oi];
-    if (remaining < 0) throw new Error(`solution uses more ${TETRIS_DISPLAY_ORDER[oi]} pieces than queue provides`);
-    if (remaining) { total += remaining; saved = oi; }
-  }
-  if (total !== 1) throw new Error(`expected exactly one saved piece, got ${total}`);
-  return saved;
-}
-
 function throwPackedUnusedError(qPacked, uPacked) {
   let total = 0;
   for (let oi = 0; oi < 7; oi += 1) {
@@ -172,27 +132,6 @@ function throwPackedUnusedError(qPacked, uPacked) {
     total += remaining;
   }
   throw new Error(`expected exactly one saved piece, got ${total}`);
-}
-
-function savedCodeFallback(flatQueueCounts, baseSavedMask, caseIndex, usage) {
-  const base = caseIndex * 7;
-  let code = 0;
-  for (let oi = 0; oi < 7; oi += 1) {
-    const remaining = flatQueueCounts[base + oi] - usage[oi];
-    if (remaining < 0) throw new Error(`solution uses more ${TETRIS_DISPLAY_ORDER[oi]} pieces than queue provides`);
-    const count = ((baseSavedMask & (1 << oi)) ? 1 : 0) + remaining;
-    if (count > 7) {
-      let exact = "";
-      for (let i = 0; i < 7; i += 1) {
-        const unused = flatQueueCounts[base + i] - usage[i];
-        if (unused < 0) throw new Error(`solution uses more ${TETRIS_DISPLAY_ORDER[i]} pieces than queue provides`);
-        exact += TETRIS_DISPLAY_ORDER[i].repeat(unused + ((baseSavedMask & (1 << i)) ? 1 : 0));
-      }
-      return exact;
-    }
-    code |= count << (oi * 3);
-  }
-  return code;
 }
 
 function savedCodePacked(qPacked, baseSavedMask, uPacked) {
@@ -223,9 +162,12 @@ export function calculateSaves({
   solver,
   useHold = true,
 }) {
+  validateBooleanOption("useHold", useHold);
   const { board } = decodeAndValidate(sourceFumen, clear);
+  const { required, expanded } = withPcPattern(pattern, { board, clear, useHold }, required => ({
+    required, expanded: expandPatternSaveInputs(pattern),
+  }));
   const normalizedPattern = normalizeFinderPattern(pattern);
-  const expanded = withBoardPatternLimitHint(pattern, { board, clear, useHold }, () => expandPatternSaveInputs(pattern));
   const {
     queues,
     baseSavedMasks,
@@ -246,93 +188,52 @@ export function calculateSaves({
   const saveSpecs = allMode ? [] : requested.map(parseSaveExpressionSpec);
   // Placement count uses the ORIGINAL occupied cells, including complete rows,
   // matching save_outcomes_pattern_packed; search normalizes rows separately.
-  const required = (clear * 10 - popcount(board)) / 4;
-  const masks = required > 0 && Number.isInteger(required)
-    && (total === 0 || (allSameLen && commonLen === required + 1)) ? new Uint8Array(total) : null;
+  const masks = total === 0 || (allSameLen && commonLen === required + 1) ? new Uint8Array(total) : null;
   const codePredicates = !masks && !allMode
     ? saveSpecs.map((spec) => compileSaveOutcomeCodePredicate(spec.expression))
     : null;
   const maskFactories = masks ? saveSpecs.map((spec) => compileSaveOutcomeMaskExpression(spec.expression)) : null;
 
-  const packed = solver.saveOutcomesPattern?.(board, queues, useHold);
-  let outcomeLists = null;
-  let outcomeCodes = null;
-  if (packed != null) {
-    if (!masks) outcomeLists = Array.from({ length: total }, () => []);
-    const usage = new Uint8Array(7);
-    for (let offset = 0; offset < packed.length;) {
-      const counts = packed[offset++];
-      const length = packed[offset++];
-      const end = offset + length;
-      let uPacked = 0;
-      for (let oi = 0; oi < 7; oi += 1) {
-        const v = (counts >>> RUST_TO_DISPLAY_SHIFT[oi]) & 15;
-        usage[oi] = v;
-        uPacked |= v << (oi << 2);
-      }
-      const canSwar = packedQueueCounts !== null && (uPacked & 0x08888888) === 0;
-      if (masks) {
-        if (canSwar) {
-          for (; offset < end; offset += 1) {
-            const ci = packed[offset];
-            const q = packedQueueCounts[ci];
-            const oi = singleUnusedPieceIndexSwar(q, uPacked);
-            if (oi < 0) throwPackedUnusedError(q, uPacked);
-            masks[ci] |= 1 << oi;
-          }
-        } else {
-          for (; offset < end; offset += 1) {
-            const ci = packed[offset];
-            masks[ci] |= 1 << unusedBitFallback(flatQueueCounts, ci, usage);
-          }
-        }
-      } else if (canSwar) {
+  const packed = solver.saveOutcomesPattern(board, queues, useHold);
+  const outcomeLists = masks ? null : Array.from({ length: total }, () => []);
+  const usage = new Uint8Array(7);
+  for (let offset = 0; offset < packed.length;) {
+    const counts = packed[offset++];
+    const length = packed[offset++];
+    const end = offset + length;
+    let uPacked = 0;
+    for (let oi = 0; oi < 7; oi += 1) {
+      const v = (counts >>> RUST_TO_DISPLAY_SHIFT[oi]) & 15;
+      usage[oi] = v;
+      uPacked |= v << (oi << 2);
+    }
+    const canSwar = packedQueueCounts !== null && (uPacked & 0x08888888) === 0;
+    if (masks) {
+      if (canSwar) {
         for (; offset < end; offset += 1) {
           const ci = packed[offset];
-          outcomeLists[ci].push(savedCodePacked(packedQueueCounts[ci], baseSavedMasks[ci], uPacked));
+          const q = packedQueueCounts[ci];
+          const oi = singleUnusedPieceIndexSwar(q, uPacked);
+          if (oi < 0) throwPackedUnusedError(q, uPacked);
+          masks[ci] |= 1 << oi;
         }
       } else {
         for (; offset < end; offset += 1) {
           const ci = packed[offset];
-          outcomeLists[ci].push(savedCodeFallback(flatQueueCounts, baseSavedMasks[ci], ci, usage));
+          masks[ci] |= 1 << unusedPieceIndex(flatQueueCounts, ci * 7, usage);
         }
       }
+    } else if (canSwar) {
+      for (; offset < end; offset += 1) {
+        const ci = packed[offset];
+        outcomeLists[ci].push(savedCodePacked(packedQueueCounts[ci], baseSavedMasks[ci], uPacked));
+      }
+    } else {
+      for (; offset < end; offset += 1) {
+        const ci = packed[offset];
+        outcomeLists[ci].push(savedMultiplicityCode(flatQueueCounts, ci * 7, baseSavedMasks[ci], usage));
+      }
     }
-  } else {
-    if (!masks) outcomeCodes = Array.from({ length: total }, () => new Set());
-    const cases = materializeSaveCases(expanded);
-    const usageByKey = new Map();
-    visitCaseSolutions({
-      board,
-      cases,
-      solver,
-      useHold,
-      collectByKey: false,
-      trackCaseSolutions: false,
-      visit: (_entry, caseIndex, solution) => {
-        let info = usageByKey.get(solution.key);
-        if (!info) {
-          const usage = prepareSolutionPieceCounts(solution);
-          info = { usage, uPacked: packUsageArray(usage) };
-          usageByKey.set(solution.key, info);
-        }
-        const canSwar = packedQueueCounts !== null && info.uPacked >= 0;
-        if (masks) {
-          if (canSwar) {
-            const q = packedQueueCounts[caseIndex];
-            const oi = singleUnusedPieceIndexSwar(q, info.uPacked);
-            if (oi < 0) throwPackedUnusedError(q, info.uPacked);
-            masks[caseIndex] |= 1 << oi;
-          } else {
-            masks[caseIndex] |= 1 << unusedBitFallback(flatQueueCounts, caseIndex, info.usage);
-          }
-        } else if (canSwar) {
-          outcomeCodes[caseIndex].add(savedCodePacked(packedQueueCounts[caseIndex], baseSavedMasks[caseIndex], info.uPacked));
-        } else {
-          outcomeCodes[caseIndex].add(savedCodeFallback(flatQueueCounts, baseSavedMasks[caseIndex], caseIndex, info.usage));
-        }
-      },
-    });
   }
 
   const baseResult = { normalizedPattern, pattern, total };
@@ -390,26 +291,13 @@ export function calculateSaves({
           }
         }
       }
-    } else if (outcomeLists) {
+    } else {
       for (let i = 0; i < total; i += 1) {
         const codes = outcomeLists[i];
         if (codes.length) {
           success += 1;
           for (let j = 0; j < codes.length; j += 1) {
             const save = cachedSaveString(codes[j]);
-            counts.set(save, (counts.get(save) ?? 0) + 1);
-          }
-        } else {
-          failedQueues.push(queues[i]);
-        }
-      }
-    } else {
-      for (let i = 0; i < total; i += 1) {
-        const codes = outcomeCodes[i];
-        if (codes.size) {
-          success += 1;
-          for (const code of codes) {
-            const save = cachedSaveString(code);
             counts.set(save, (counts.get(save) ?? 0) + 1);
           }
         } else {
@@ -460,7 +348,7 @@ export function calculateSaves({
   } else {
     const predCount = codePredicates.length;
     for (let i = 0; i < total; i += 1) {
-      const codes = outcomeLists ? outcomeLists[i] : [...outcomeCodes[i]];
+      const codes = outcomeLists[i];
       for (let e = 0; e < predCount; e += 1) {
         if (codePredicates[e](codes, cachedSaveString)) stats[e].success += 1;
         else stats[e].failedQueues.push(queues[i]);

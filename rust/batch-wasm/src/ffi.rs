@@ -93,7 +93,6 @@ pub extern "C" fn batch_engine_add_queue(queue: u64, len: u32) -> u32 {
         let mut ws = cell.borrow_mut();
         ws.queue_generation = ws.queue_generation.wrapping_add(1).max(1);
         ws.queues.push((queue, len as u8));
-        crate::diagnostics::add(13, 1);
         1
     })
 }
@@ -211,7 +210,6 @@ pub extern "C" fn batch_engine_variants_ptr() -> *const u32 {
                 v.pc_mask as u32,
             ]);
         }
-        crate::diagnostics::add(14, bulk.len() as u64);
         ws.bulk = bulk;
         ws.bulk.as_ptr()
     })
@@ -289,7 +287,6 @@ pub extern "C" fn batch_congruent_words_ptr() -> *const u32 {
                 bulk.extend_from_slice(&[order as u32, (order >> 32) as u32]);
             }
         }
-        crate::diagnostics::add(14, bulk.len() as u64);
         ws.bulk = bulk;
         ws.bulk.as_ptr()
     })
@@ -316,7 +313,6 @@ pub extern "C" fn batch_engine_covered_indices_ptr() -> *const u32 {
                 bulk.push(index as u32);
             }
         }
-        crate::diagnostics::add(14, bulk.len() as u64);
         ws.bulk = bulk;
         ws.bulk.as_ptr()
     })

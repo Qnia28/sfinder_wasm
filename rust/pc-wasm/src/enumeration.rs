@@ -179,7 +179,8 @@ pub unsafe extern "C" fn solver_can_pc_many(
     if ptr.is_null() {
         return 0;
     }
-    let Some((qbits, qlens, out)) = (unsafe { raw_queue_batch(qbits_ptr, qlen_ptr, count, out_ptr) })
+    let Some((qbits, qlens, out)) =
+        (unsafe { raw_queue_batch(qbits_ptr, qlen_ptr, count, out_ptr) })
     else {
         return 0;
     };
@@ -201,7 +202,8 @@ pub unsafe extern "C" fn solver_can_pc_pattern_many(
     if ptr.is_null() {
         return 0;
     }
-    let Some((qbits, qlens, out)) = (unsafe { raw_queue_batch(qbits_ptr, qlen_ptr, count, out_ptr) })
+    let Some((qbits, qlens, out)) =
+        (unsafe { raw_queue_batch(qbits_ptr, qlen_ptr, count, out_ptr) })
     else {
         return 0;
     };
@@ -506,14 +508,23 @@ mod tests {
             );
             assert_eq!(out, [42]);
 
-            assert_eq!(solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 1, 0), 1);
+            assert_eq!(
+                solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 1, 0),
+                1
+            );
             assert_eq!(solver.pattern_offsets, [0, 1]);
             assert_eq!(solver.pattern_case_ids.len(), 1);
             assert_eq!(solver.pattern_order_counts.len(), 1);
-            assert_eq!(solver_pattern_offsets_ptr(ptr), solver.pattern_offsets.as_ptr());
+            assert_eq!(
+                solver_pattern_offsets_ptr(ptr),
+                solver.pattern_offsets.as_ptr()
+            );
             assert_eq!(*solver_pattern_cases_ptr(ptr), 0);
             assert_eq!(*solver_pattern_qualities_ptr(ptr), 1);
-            assert_eq!(solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 0, 0), 0);
+            assert_eq!(
+                solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 0, 0),
+                0
+            );
             assert_eq!(solver.pattern_offsets, [0]);
             assert!(solver.pattern_case_ids.is_empty());
             assert!(solver.pattern_order_counts.is_empty());
@@ -523,8 +534,14 @@ mod tests {
             assert!((*ptr).path_coverage_counts.is_empty());
             assert_eq!(solver_copy_solution_words(ptr, core::ptr::null_mut(), 0), 0);
 
-            assert_eq!(solver_save_outcomes_pattern(ptr, board, qbits, qlen, 1, 0), 3);
-            assert_eq!(solver_save_outcomes_pattern(ptr, board, qbits, qlen, 0, 0), 0);
+            assert_eq!(
+                solver_save_outcomes_pattern(ptr, board, qbits, qlen, 1, 0),
+                3
+            );
+            assert_eq!(
+                solver_save_outcomes_pattern(ptr, board, qbits, qlen, 0, 0),
+                0
+            );
             assert!((*ptr).save_outcome_words.is_empty());
         }
     }

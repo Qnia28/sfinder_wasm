@@ -2,22 +2,15 @@ use pc_core::{FastSet, Physics};
 use std::rc::Rc;
 
 use crate::clear_map::{
-    ClearInfo, advance_cleared, advance_cleared_fast, clear_info_table, floor_mask,
-    map_original_mask, mapped_masks, normalize_base,
+    ClearInfo, advance_cleared_fast, clear_info_table, floor_mask, mapped_masks, normalize_base,
 };
+#[cfg(any(test, feature = "research"))]
+use crate::clear_map::{advance_cleared, map_original_mask};
 use crate::common::{
     BatchOperation, BatchVariant, BatchWorkspace, MAX_OPERATIONS, locked_next_board,
 };
 use crate::mode::{Mode, annotate_variant_tspins};
 use crate::queue_cache::QueuePrefixCache;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct TerminalKey {
-    order: u64,
-    ids: u64,
-    clears: u64,
-    depth: u8,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct StructuralKey {
@@ -45,59 +38,40 @@ struct StructuralNode {
     edge_len: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct VariantSeenKey {
-    ids: u64,
-    board: u64,
-    order: u64,
-    clears: u64,
-    remaining: u16,
-    cleared_rows: u8,
-    depth: u8,
-}
-
+#[cfg(any(test, feature = "research"))]
 struct VariantSearch<'a> {
     operations: &'a [BatchOperation],
     height: u8,
     physics: Physics,
     mode: Mode,
-    seen: FastSet<VariantSeenKey>,
-    terminal: FastSet<TerminalKey>,
     variants: Vec<BatchVariant>,
 }
 
+#[cfg(any(test, feature = "research"))]
 #[derive(Clone, Copy)]
 struct VariantSearchState {
     board: u64,
     cleared_rows: u8,
     remaining: u16,
     depth: u8,
-    order: u64,
     ids: u64,
     clears: u64,
     tspins: u32,
     pc_mask: u16,
 }
 
+#[cfg(any(test, feature = "research"))]
 impl VariantSearch<'_> {
     fn recurse(&mut self, st: VariantSearchState) {
         if st.remaining == 0 {
-            let key = TerminalKey {
-                order: st.order,
-                ids: st.ids,
-                clears: st.clears,
-                depth: st.depth,
-            };
-            if self.terminal.insert(key)
-                && self.mode.variant_accepts(
-                    self.operations,
-                    st.ids,
-                    st.clears,
-                    st.tspins,
-                    st.pc_mask,
-                    st.depth,
-                )
-            {
+            if self.mode.variant_accepts(
+                self.operations,
+                st.ids,
+                st.clears,
+                st.tspins,
+                st.pc_mask,
+                st.depth,
+            ) {
                 self.variants.push(BatchVariant {
                     ids: st.ids,
                     clears: st.clears,
@@ -105,19 +79,6 @@ impl VariantSearch<'_> {
                     pc_mask: st.pc_mask,
                 });
             }
-            return;
-        }
-
-        let seen_key = VariantSeenKey {
-            ids: st.ids,
-            board: st.board,
-            order: st.order,
-            clears: st.clears,
-            remaining: st.remaining,
-            cleared_rows: st.cleared_rows,
-            depth: st.depth,
-        };
-        if !self.seen.insert(seen_key) {
             return;
         }
 
@@ -156,7 +117,6 @@ impl VariantSearch<'_> {
                 cleared_rows: next_cleared,
                 remaining: st.remaining & !(1 << id),
                 depth: st.depth + 1,
-                order: st.order | ((op.piece as u64) << shift3),
                 ids: st.ids | ((id as u64) << shift4),
                 clears: st.clears | ((new_lines as u64) << shift3),
                 tspins: st.tspins | ((spin as u32) << shift2),
@@ -166,6 +126,7 @@ impl VariantSearch<'_> {
     }
 }
 
+#[cfg(any(test, feature = "research"))]
 pub(crate) fn run_variant_engine(
     ws: &mut BatchWorkspace,
     base: u64,
@@ -180,8 +141,6 @@ pub(crate) fn run_variant_engine(
         height,
         physics,
         mode,
-        seen: FastSet::default(),
-        terminal: FastSet::default(),
         variants: Vec::new(),
     };
     search.recurse(VariantSearchState {
@@ -189,7 +148,6 @@ pub(crate) fn run_variant_engine(
         cleared_rows,
         remaining: if count == 0 { 0 } else { (1u16 << count) - 1 },
         depth: 0,
-        order: 0,
         ids: 0,
         clears: 0,
         tspins: 0,
@@ -260,14 +218,12 @@ impl DagBuilder<'_> {
                         return id;
                     };
                     if frontier == u32::MAX {
-                        crate::diagnostics::add(16, 1);
                         continue;
                     }
                     frontier as u64
                 } else {
                     let prefix = key.prefix | ((op.piece as u64) << (depth * 3));
                     if !filter.any(prefix, depth as u8 + 1) {
-                        crate::diagnostics::add(16, 1);
                         continue;
                     }
                     prefix
@@ -356,7 +312,6 @@ struct PathCollector<'a> {
     nodes: &'a [StructuralNode],
     edges: &'a [StructuralEdge],
     mode: Mode,
-    terminal: FastSet<TerminalKey>,
     variants: Vec<BatchVariant>,
     queue_cache: QueuePrefixCache,
     covered_bits: Vec<u64>,
@@ -392,20 +347,13 @@ impl PathCollector<'_> {
             if self.coverage_only {
                 return;
             }
-            let key = TerminalKey {
-                order: st.order,
+            // Each outgoing edge has a distinct operation ID, so IDs already identify the path.
+            self.variants.push(BatchVariant {
                 ids: st.ids,
                 clears: st.clears,
-                depth: st.depth,
-            };
-            if self.terminal.insert(key) {
-                self.variants.push(BatchVariant {
-                    ids: st.ids,
-                    clears: st.clears,
-                    tspins: st.tspins,
-                    pc_mask: st.pc_mask,
-                });
-            }
+                tspins: st.tspins,
+                pc_mask: st.pc_mask,
+            });
             return;
         }
 
@@ -419,9 +367,6 @@ impl PathCollector<'_> {
             if self.prefix_prune && queue_live {
                 let bits = self.queue_cache.viable(next_order, st.depth + 1);
                 queue_live = bits.iter().any(|&x| x != 0);
-                if !queue_live {
-                    crate::diagnostics::add(16, 1);
-                }
             }
             self.recurse(
                 edge.next,
@@ -483,12 +428,13 @@ fn run_engine_projection(
     mode: Mode,
     use_hold: bool,
 ) -> bool {
+    if ws.queues.is_empty() && coverage_only {
+        ws.covered.clear();
+        ws.variants.clear();
+        return true;
+    }
+    #[cfg(any(test, feature = "research"))]
     if ws.queues.is_empty() {
-        if coverage_only {
-            ws.covered.clear();
-            ws.variants.clear();
-            return true;
-        }
         return run_variant_engine(ws, base, height, physics, mode);
     }
     let (board, cleared_rows) = normalize_base(base, height);
@@ -535,7 +481,6 @@ fn run_engine_projection(
         {
             ws.research.frontier_fallback = true;
         }
-        crate::diagnostics::add(11, 1);
         return run_engine_projection(
             coverage_only,
             false,
@@ -547,8 +492,6 @@ fn run_engine_projection(
             use_hold,
         );
     }
-    crate::diagnostics::add(8, builder.nodes.len() as u64);
-    crate::diagnostics::add(9, builder.edges.len() as u64);
     let covered_words = ws.queues.len().div_ceil(64);
     let mut collector = PathCollector {
         compressed,
@@ -558,7 +501,6 @@ fn run_engine_projection(
         nodes: &builder.nodes,
         edges: &builder.edges,
         mode,
-        terminal: FastSet::default(),
         variants: Vec::new(),
         queue_cache: builder
             .queue_filter

@@ -1,7 +1,6 @@
-import { popcount } from "./board.mjs";
 import { solveQueuesExistence } from "./pc-enumeration-engine.mjs";
 import { MAX_PATTERN_CASES, PatternExpansionError, parsePattern, expandPattern } from "./pattern.mjs";
-import { decodeAndValidate, withBoardPatternLimitHint } from "./pc-input.mjs";
+import { decodeAndValidate, validateBooleanOption, validatePcBoardAndPatternDepth, withPcPattern } from "./pc-input.mjs";
 import {
   bigIntPercent,
   bigIntToNumeric,
@@ -14,35 +13,32 @@ export function calculateChance(input) {
   if (outputMode === 'count') return calculateChanceCount(input);
   if (outputMode !== 'queues') throw new RangeError(`unsupported chance outputMode '${outputMode}'`);
   const { sourceFumen, pattern, clear = 4, solver, useHold = true } = input;
+  validateBooleanOption("useHold", useHold);
   const { board } = decodeAndValidate(sourceFumen, clear);
-  return withBoardPatternLimitHint(pattern, { board, clear, useHold, allowCountMode: true }, () =>
-    calculateChanceQueues({ board, pattern, clear, solver, useHold }));
+  return withPcPattern(pattern, { board, clear, useHold, allowCountMode: true }, (piecesNeeded, depth) =>
+    calculateChanceQueues({ board, pattern, depth, piecesNeeded, solver, useHold }));
 }
 
-function calculateChanceQueues({ board, pattern, clear, solver, useHold }) {
-  const empty = clear * 10 - popcount(board);
-  const take = Math.max(0, Math.floor(empty / 4)) + (useHold ? 1 : 0);
+function calculateChanceQueues({ board, pattern, depth, piecesNeeded, solver, useHold }) {
+  const take = piecesNeeded + (useHold ? 1 : 0);
   // No suffix can be skipped here; retain the cheaper concrete expansion.
-  if (parsePattern(pattern).depth <= take) {
-    const run = () => {
+  if (depth <= take) {
+    return solver.withProbabilitySession(() => {
       const queues = expandPattern(pattern);
-      const solved = empty % 4 === 0 ? solveQueuesExistence({ board, queues, solver, useHold }) : queues.map(() => false);
+      const solved = solveQueuesExistence({ board, queues, solver, useHold });
       const failedQueues = queues.filter((_, i) => !solved[i]);
       const total = queues.length, success = total - failedQueues.length;
       return { total, success, failed: failedQueues.length, failedQueues, percent: total ? 100 * success / total : 0 };
-    };
-    return solver.withProbabilitySession ? solver.withProbabilitySession(run) : run();
+    });
   }
   const source = createPatternPrefixSource(pattern, take);
   if (source.total > BigInt(MAX_PATTERN_CASES)) throw new PatternExpansionError(MAX_PATTERN_CASES);
-  const run = () => {
+  return solver.withProbabilitySession(() => {
     let success = 0;
     const failedQueues = [], batch = [];
     function flush() {
       if (!batch.length) return;
-      const solved = empty % 4 === 0
-        ? solveQueuesExistence({ board, queues: batch.map(entry => entry.queue), solver, useHold })
-        : batch.map(() => false);
+      const solved = solveQueuesExistence({ board, queues: batch.map(entry => entry.queue), solver, useHold });
       for (let i = 0; i < batch.length; i++) {
         const entry = batch[i];
         if (solved[i]) success += Number(entry.weight);
@@ -54,26 +50,28 @@ function calculateChanceQueues({ board, pattern, clear, solver, useHold }) {
     flush();
     const total = Number(source.total);
     return { total, success, failed: failedQueues.length, failedQueues, percent: total ? 100 * success / total : 0 };
-  };
-  return solver.withProbabilitySession ? solver.withProbabilitySession(run) : run();
+  });
 }
 
 // Count-only keeps branch multiplicity, and expands at most the prefix that a
 // PC can consume. Suffix permutations contribute exact integer weights.
 export function calculateChanceCount({ sourceFumen, pattern, clear = 4, solver, useHold = true, maxBatchPrefixes = 65536 }) {
-  validateMaxBatchPrefixes(maxBatchPrefixes);
   const { board } = decodeAndValidate(sourceFumen, clear);
   return calculateChanceCountFromBoard({ board, pattern, clear, solver, useHold, maxBatchPrefixes });
 }
 
 export function calculateChanceCountFromBoard({ board, pattern, clear = 4, solver, useHold = true, maxBatchPrefixes = 65536 }) {
+  validateBooleanOption("useHold", useHold);
   validateMaxBatchPrefixes(maxBatchPrefixes);
-  const run = () => chanceCountInSession({ board, pattern, clear, solver, useHold, maxBatchPrefixes });
-  return solver.withProbabilitySession ? solver.withProbabilitySession(run) : run();
+  const piecesNeeded = validatePcBoardAndPatternDepth(board, clear, parsePattern(pattern).depth);
+  return countChancePrefixes({ board, pattern, piecesNeeded, solver, useHold, maxBatchPrefixes });
 }
-function chanceCountInSession({ board, pattern, clear, solver, useHold, maxBatchPrefixes }) {
-  const empty = clear * 10 - popcount(board);
-  const take = Math.max(0, Math.floor(empty / 4)) + (useHold ? 1 : 0);
+
+export function countChancePrefixes(input) {
+  return input.solver.withProbabilitySession(() => chanceCountInSession(input));
+}
+function chanceCountInSession({ board, pattern, piecesNeeded, solver, useHold, maxBatchPrefixes }) {
+  const take = piecesNeeded + (useHold ? 1 : 0);
   const source = createPatternPrefixSource(pattern, take);
   // For large suffix spaces, first prove PC with exactly req queue items.
   // A successful order stays playable after appending items (the last held
@@ -110,16 +108,14 @@ function chanceCountInSession({ board, pattern, clear, solver, useHold, maxBatch
     flushExtended();
     batch.clear();
   }
-  if (empty % 4 === 0) {
-    for (const { queue, weight, extend } of source.prefixes(prefixLength)) {
-      const entry = batch.get(queue) ?? { weight: 0n, extensions: [] };
-      entry.weight += weight;
-      if (refineHold) entry.extensions.push(extend);
-      batch.set(queue, entry);
-      if (batch.size >= maxBatchPrefixes) flush();
-    }
-    flush();
+  for (const { queue, weight, extend } of source.prefixes(prefixLength)) {
+    const entry = batch.get(queue) ?? { weight: 0n, extensions: [] };
+    entry.weight += weight;
+    if (refineHold) entry.extensions.push(extend);
+    batch.set(queue, entry);
+    if (batch.size >= maxBatchPrefixes) flush();
   }
+  flush();
   const total = source.total;
   return {
     outputMode: 'count',

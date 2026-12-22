@@ -84,6 +84,7 @@ impl Mode {
         }
     }
 
+    #[cfg(any(test, feature = "research"))]
     pub(crate) fn variant_accepts(
         self,
         operations: &[BatchOperation],

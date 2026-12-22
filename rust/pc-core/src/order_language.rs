@@ -118,8 +118,8 @@ impl OrderLanguage {
         }
         let mut children = [0; 7];
         for edge in dag.edges(id) {
-            let suffix = self.suffix_exist(dag, edge.next, memo)?;
-            let p = edge.piece as usize;
+            let suffix = self.suffix_exist(dag, edge.next(), memo)?;
+            let p = edge.piece() as usize;
             children[p] = self.union(children[p], suffix)?;
         }
         let node = self.node(children)?;
@@ -138,7 +138,7 @@ impl OrderLanguage {
                 return memo[node as usize];
             }
             let count = dag.edges(node).iter().fold(0u64, |sum, edge| {
-                sum.saturating_add(visit(dag, edge.next, memo))
+                sum.saturating_add(visit(dag, edge.next(), memo))
                     .min(1_000_000_000)
             });
             memo[node as usize] = count;
@@ -150,36 +150,22 @@ impl OrderLanguage {
                 .min(1_000_000_000)
         })
     }
-    pub(crate) fn build_exist(
-        dag: &ExistDag,
-        roots: &[u32],
-        node_budget: usize,
-    ) -> Option<(Self, u32)> {
-        let mut language = Self::new(node_budget);
-        let mut memo = vec![u32::MAX; dag.nodes.len()];
-        let mut root = 0;
-        for &id in roots {
-            let suffix = language.suffix_exist(dag, id, &mut memo)?;
-            root = language.union(root, suffix)?;
-        }
-        language.intern = FastMap::default();
-        language.unions = FastMap::default();
-        Some((language, root))
-    }
     pub(crate) fn build_separate_exist(
         dag: &ExistDag,
         roots: &[u32],
         node_budget: usize,
-    ) -> Option<(Self, Vec<u32>)> {
+    ) -> (Self, Vec<Option<u32>>) {
         let mut language = Self::new(node_budget);
         let mut memo = vec![u32::MAX; dag.nodes.len()];
         let mut output = Vec::with_capacity(roots.len());
         for &root in roots {
-            output.push(language.suffix_exist(dag, root, &mut memo)?);
+            // Only completed suffixes enter memo. A budget miss leaves all
+            // previously interned words available to the other roots.
+            output.push(language.suffix_exist(dag, root, &mut memo));
         }
         language.intern = FastMap::default();
         language.unions = FastMap::default();
-        Some((language, output))
+        (language, output)
     }
     pub(crate) fn path_counts_for_roots(dag: &FlatDag, roots: &[u32]) -> Vec<u64> {
         fn visit(dag: &FlatDag, node: u32, memo: &mut [u64]) -> u64 {

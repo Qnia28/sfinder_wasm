@@ -183,9 +183,9 @@ function finishPieceResultNow({
 }
 
 function maybeDirect({ board, cases, solver, useHold, displayOrder, coverOptions }) {
-  if (cases.length !== 1 || typeof solver.perSaveBest !== "function") return null;
+  if (cases.length !== 1) return null;
   const direct = solver.perSaveBest(board, cases[0].queue, useHold);
-  return Array.isArray(direct) ? directSingleQueueResult({ board, cases, direct, displayOrder, coverOptions }) : null;
+  return directSingleQueueResult({ board, cases, direct, displayOrder, coverOptions });
 }
 
 async function compactPerSaveResults({ board, cases, useHold, displayOrder, includeCoverage, coverOptions, directAllowed }) {

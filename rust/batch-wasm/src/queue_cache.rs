@@ -111,7 +111,6 @@ impl QueuePrefixCache {
             let id = self.frontiers.len() as u32;
             self.frontier_index.insert(Rc::clone(&next), id);
             self.frontiers.push(next);
-            crate::diagnostics::add(10, 1);
             self.frontier_bytes += bytes;
             id
         };

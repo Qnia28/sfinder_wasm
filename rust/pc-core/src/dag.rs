@@ -37,6 +37,7 @@ pub(crate) struct DagEdge {
 
 impl DagEdge {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         next: u32,
         piece: Piece,
@@ -104,10 +105,47 @@ impl FlatDag {
     }
 }
 
+pub(crate) const EXIST_TERMINAL_SLOT: u32 = (1 << 29) - 1;
+
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ExistEdge {
-    pub(crate) next: u32,
-    pub(crate) piece: Piece,
+pub(crate) struct ExistEdge(u32);
+
+impl ExistEdge {
+    #[inline]
+    pub(crate) fn new(next: u32, piece: Piece) -> Self {
+        debug_assert!(next < EXIST_TERMINAL_SLOT || next == TERMINAL_NODE);
+        let slot = if next == TERMINAL_NODE {
+            EXIST_TERMINAL_SLOT
+        } else {
+            next
+        };
+        Self((slot << 3) | piece as u32)
+    }
+
+    #[inline]
+    pub(crate) fn next(self) -> u32 {
+        match self.0 >> 3 {
+            EXIST_TERMINAL_SLOT => TERMINAL_NODE,
+            id => id,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn piece(self) -> Piece {
+        Piece::ALL[(self.0 & 7) as usize]
+    }
+}
+
+#[test]
+fn existence_edge_preserves_slot_and_piece() {
+    assert_eq!(size_of::<ExistEdge>(), 4);
+    for piece in Piece::ALL {
+        for id in [0, 35_999_999, EXIST_TERMINAL_SLOT - 1, TERMINAL_NODE] {
+            let edge = ExistEdge::new(id, piece);
+            assert_eq!((edge.next(), edge.piece()), (id, piece));
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -147,10 +185,7 @@ impl ExistDag {
         let mut edges = Vec::with_capacity(EXIST_STATIC_EDGE_COUNT + 512);
         for p in Piece::ALL {
             let start = edges.len() as u32;
-            edges.push(ExistEdge {
-                next: TERMINAL_NODE,
-                piece: p,
-            });
+            edges.push(ExistEdge::new(TERMINAL_NODE, p));
             nodes.push(FlatDagNode {
                 edge_start: start,
                 edge_len: 1,
@@ -159,10 +194,7 @@ impl ExistDag {
         for a in Piece::ALL {
             for b in Piece::ALL {
                 let start = edges.len() as u32;
-                edges.push(ExistEdge {
-                    next: exist_leaf_single(b as usize),
-                    piece: a,
-                });
+                edges.push(ExistEdge::new(exist_leaf_single(b as usize), a));
                 nodes.push(FlatDagNode {
                     edge_start: start,
                     edge_len: 1,
@@ -172,14 +204,8 @@ impl ExistDag {
         for a in 0..7usize {
             for b in (a + 1)..7usize {
                 let start = edges.len() as u32;
-                edges.push(ExistEdge {
-                    next: exist_leaf_single(b),
-                    piece: Piece::ALL[a],
-                });
-                edges.push(ExistEdge {
-                    next: exist_leaf_single(a),
-                    piece: Piece::ALL[b],
-                });
+                edges.push(ExistEdge::new(exist_leaf_single(b), Piece::ALL[a]));
+                edges.push(ExistEdge::new(exist_leaf_single(a), Piece::ALL[b]));
                 nodes.push(FlatDagNode {
                     edge_start: start,
                     edge_len: 2,
@@ -210,7 +236,7 @@ pub(crate) fn exist_dag_productive(dag: &mut ExistDag, node: u32) -> bool {
     let end = start + meta.edge_len as usize;
     let mut productive = false;
     for index in start..end {
-        let next = dag.edges[index].next;
+        let next = dag.edges[index].next();
         let edge_productive = next == TERMINAL_NODE || exist_dag_productive(dag, next);
         productive |= edge_productive;
     }
@@ -226,14 +252,15 @@ pub(crate) fn collect_exist_dag_orders(
     out: &mut FastSet<u64>,
 ) {
     for edge in dag.edges(node) {
-        if edge.next != TERMINAL_NODE && dag.productive[edge.next as usize] != 2 {
+        let next = edge.next();
+        if next != TERMINAL_NODE && dag.productive[next as usize] != 2 {
             continue;
         }
-        let next_order = order_bits | ((edge.piece as u64 + 1) << (depth as u32 * 3));
-        if edge.next == TERMINAL_NODE {
+        let next_order = order_bits | ((edge.piece() as u64 + 1) << (depth as u32 * 3));
+        if next == TERMINAL_NODE {
             out.insert(next_order);
         } else {
-            collect_exist_dag_orders(dag, edge.next, depth + 1, next_order, out);
+            collect_exist_dag_orders(dag, next, depth + 1, next_order, out);
         }
     }
 }
@@ -436,7 +463,16 @@ pub(crate) fn collect_flat_dag_paths_with_memo(
     };
     let full_orig = board_mask(height);
     let init_masked = initial_board & full_orig;
-    walk_flat_dag_paths(height, init_masked, full_orig, dag, node, path, out, &mut memo);
+    walk_flat_dag_paths(
+        height,
+        init_masked,
+        full_orig,
+        dag,
+        node,
+        path,
+        out,
+        &mut memo,
+    );
     // Do not retain request workspaces in the solver.
     memo.seen = FastSet::default();
     memo

@@ -3,7 +3,10 @@ use super::*;
 #[test]
 fn bounded_threshold_prefix_matches_independent_oracle() {
     let mut state = 441u32;
-    let mut next = || { state = state.wrapping_mul(1664525).wrapping_add(1013904223); state };
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        state
+    };
     let mut partial_prefixes = 0;
     for sample in 0..100 {
         let n = 3 + (next() % 5) as usize;
@@ -11,34 +14,71 @@ fn bounded_threshold_prefix_matches_independent_oracle() {
         for _ in 0..(3 + next() % 7) {
             let mut row = Vec::new();
             for id in 0..n as u32 {
-                if next() % 3 != 0 { row.push((id, if sample % 5 == 0 { 1 } else { 1 + next() % 6 })); }
+                if next() % 3 != 0 {
+                    row.push((id, if sample % 5 == 0 { 1 } else { 1 + next() % 6 }));
+                }
             }
-            if row.is_empty() { row.push((next() % n as u32, 1)); }
+            if row.is_empty() {
+                row.push((next() % n as u32, 1));
+            }
             cases.push(row);
         }
-        if sample % 3 == 0 { cases.push(cases[0].clone()); }
-        if sample % 4 == 0 { let (id,q) = cases[0][0]; cases[0].push((id,q.saturating_sub(1).max(1))); }
+        if sample % 3 == 0 {
+            cases.push(cases[0].clone());
+        }
+        if sample % 4 == 0 {
+            let (id, q) = cases[0][0];
+            cases[0].push((id, q.saturating_sub(1).max(1)));
+        }
         let (oracle, seed) = brute_partition_oracle(&cases, n);
-        let normalized = normalize_quality_cases(&cases,n).unwrap();
-        let mut levels: Vec<u32> = normalized.iter().flat_map(|r|r.iter().map(|&(_,q)|q)).collect();
-        levels.sort_unstable(); levels.dedup(); if levels.len()>1 { levels.remove(0); }
-        for budget in [Some(0),Some(1),Some(3),Some(10),Some(30),None] {
-            let plain = solve_quality_threshold_bounded(&cases,n,oracle.selected.len(),&seed,budget).unwrap();
-            let (progress,prefix) = solve_quality_threshold_progress_bounded(&cases,n,oracle.selected.len(),&seed,budget).unwrap();
-            assert_eq!(plain,progress);
-            assert!(prefix.len()<=levels.len());
+        let normalized = normalize_quality_cases(&cases, n).unwrap();
+        let mut levels: Vec<u32> = normalized
+            .iter()
+            .flat_map(|r| r.iter().map(|&(_, q)| q))
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+        if levels.len() > 1 {
+            levels.remove(0);
+        }
+        for budget in [Some(0), Some(1), Some(3), Some(10), Some(30), None] {
+            let plain =
+                solve_quality_threshold_bounded(&cases, n, oracle.selected.len(), &seed, budget)
+                    .unwrap();
+            let (progress, prefix) = solve_quality_threshold_progress_bounded(
+                &cases,
+                n,
+                oracle.selected.len(),
+                &seed,
+                budget,
+            )
+            .unwrap();
+            assert_eq!(plain, progress);
+            assert!(prefix.len() <= levels.len());
             let incumbent = match &progress {
-                BoundedCoverResult::Proven(r) => { assert_eq!(r.selected,oracle.selected); assert_eq!(prefix.len(),levels.len()); r },
-                BoundedCoverResult::BudgetExceeded(r) => { if !prefix.is_empty() { partial_prefixes+=1; } r },
+                BoundedCoverResult::Proven(r) => {
+                    assert_eq!(r.selected, oracle.selected);
+                    assert_eq!(prefix.len(), levels.len());
+                    r
+                }
+                BoundedCoverResult::BudgetExceeded(r) => {
+                    if !prefix.is_empty() {
+                        partial_prefixes += 1;
+                    }
+                    r
+                }
             };
-            for (index,&target) in prefix.iter().enumerate() {
-                let count = |q: &[u32]| q.iter().filter(|&&v| v>=levels[index]).count() as u32;
-                assert_eq!(target,count(&oracle.quality));
-                assert_eq!(target,count(&incumbent.quality));
+            for (index, &target) in prefix.iter().enumerate() {
+                let count = |q: &[u32]| q.iter().filter(|&&v| v >= levels[index]).count() as u32;
+                assert_eq!(target, count(&oracle.quality));
+                assert_eq!(target, count(&incumbent.quality));
             }
         }
     }
-    assert!(partial_prefixes>0,"must exercise budget exits after a proved threshold");
+    assert!(
+        partial_prefixes > 0,
+        "must exercise budget exits after a proved threshold"
+    );
 }
 
 fn brute_partition_oracle(cases: &[Vec<(u32, u32)>], n: usize) -> (CoverResult, Vec<u32>) {
@@ -267,14 +307,7 @@ fn threshold_freezes_and_restores_satisfied_priors_during_branching() {
 fn threshold_skips_perfect_middle_and_final_levels_without_stable_ties() {
     let cases = vec![vec![(0, 4), (1, 4), (2, 3), (3, 2), (4, 1)]; 2];
     let solve = |budget, any_tie| {
-        solve_quality_threshold_bounded_with_options(
-            &cases,
-            5,
-            1,
-            &[1],
-            budget,
-            any_tie,
-        )
+        solve_quality_threshold_bounded_with_options(&cases, 5, 1, &[1], budget, any_tie)
     };
     let seed = CoverResult {
         selected: vec![1],
@@ -285,10 +318,7 @@ fn threshold_skips_perfect_middle_and_final_levels_without_stable_ties() {
         solve(Some(0), true),
         Some(BoundedCoverResult::BudgetExceeded(seed.clone()))
     );
-    assert_eq!(
-        solve(Some(1), true),
-        Some(BoundedCoverResult::Proven(seed))
-    );
+    assert_eq!(solve(Some(1), true), Some(BoundedCoverResult::Proven(seed)));
 
     let Some(BoundedCoverResult::Proven(stable)) = solve(None, false) else {
         panic!("unbounded stable threshold search did not finish");
@@ -313,7 +343,11 @@ fn partitioned_integrated_matches_independent_enumeration_and_valid_bounded_incu
         for _ in 0..(3 + next() % 10) {
             let mut row: Vec<_> = (0..n as u32)
                 .filter_map(|id| {
-                    (next() % 3 == 0).then(|| (id, [1, 1, 7, 23, u32::MAX][next() as usize % 5]))
+                    if next() % 3 == 0 {
+                        Some((id, [1, 1, 7, 23, u32::MAX][next() as usize % 5]))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             if row.is_empty() {
@@ -326,8 +360,7 @@ fn partitioned_integrated_matches_independent_enumeration_and_valid_bounded_incu
         }
         rows.push(rows[0].clone()); // Original row multiplicity affects quality.
         let (expected, seed) = brute_partition_oracle(&rows, n);
-        let historical =
-            solve_quality_integrated(&rows, n, seed.len(), &seed).unwrap();
+        let historical = solve_quality_integrated(&rows, n, seed.len(), &seed).unwrap();
         assert_eq!(historical.selected, expected.selected);
         assert_eq!(historical.quality, expected.quality);
         for histogram_after in [1, u64::MAX] {
@@ -388,8 +421,7 @@ fn partition_excludes_only_earlier_siblings_and_reduces_duplicate_branches() {
     ];
     let historical = solve_quality_integrated(&triangle, 3, 2, &[1, 2]).unwrap();
     let BoundedCoverResult::Proven(partitioned) =
-        solve_quality_integrated_partitioned_bounded(&triangle, 3, 2, &[1, 2], None)
-            .unwrap()
+        solve_quality_integrated_partitioned_bounded(&triangle, 3, 2, &[1, 2], None).unwrap()
     else {
         panic!("unbounded must finish")
     };
@@ -406,8 +438,7 @@ fn partition_excludes_only_earlier_siblings_and_reduces_duplicate_branches() {
         vec![(2, 1), (3, 10)],
     ];
     let BoundedCoverResult::Proven(result) =
-        solve_quality_integrated_partitioned_bounded(&rows, 5, 2, &[1, 3], None)
-            .unwrap()
+        solve_quality_integrated_partitioned_bounded(&rows, 5, 2, &[1, 3], None).unwrap()
     else {
         panic!("unbounded must finish")
     };
@@ -483,6 +514,103 @@ fn cover_kernel_preserves_minimum_size_on_random_small_matrices() {
             expected.selected.len(),
             "K mismatch on sample {sample}"
         );
+    }
+}
+
+// Greedy picks 0 and needs two more candidates. Only 1 and 2 cover every row in two.
+fn size_search_cases(rows: u32) -> Vec<Vec<(u32, u32)>> {
+    (0..rows)
+        .map(|i| {
+            let (a, b) = [(0, 1), (0, 2), (1, 3), (2, 4)][i as usize % 4];
+            vec![(a, 1), (b, 2), (i + 5, 3)]
+        })
+        .collect()
+}
+
+#[test]
+fn size_budget_requires_a_complete_proof() {
+    let cases = size_search_cases(8);
+    let exact = solve_cover_size(&cases, 13).unwrap();
+    assert_eq!(exact.selected, [1, 2]);
+    assert!(exact.searched_states > 5);
+    for limit in [0, 5, exact.searched_states - 1] {
+        assert_eq!(
+            solve_cover_size_bounded(&cases, 13, Some(limit)),
+            Some(BoundedCoverResult::BudgetExceeded(CoverResult {
+                selected: vec![],
+                quality: vec![],
+                searched_states: limit,
+            }))
+        );
+    }
+    assert_eq!(
+        solve_cover_size_bounded(&cases, 13, Some(exact.searched_states)),
+        Some(BoundedCoverResult::Proven(exact))
+    );
+}
+
+#[test]
+fn size_memo_limits_keep_single_and_multiword_proofs_exact() {
+    for rows in [8, 130] {
+        let cases = size_search_cases(rows);
+        let n = rows as usize + 5;
+        let exact = solve_cover_size(&cases, n).unwrap();
+        assert_eq!(exact.selected, [1, 2]);
+        let optimal = solve_cover_optimal(&cases, n).unwrap();
+        for limit in [0, 256, 1024, size::DEFAULT_MAX_SIZE_MEMO_BYTES] {
+            let Some(BoundedCoverResult::Proven(result)) =
+                size::solve_cover_size_with_limits(&cases, n, None, limit)
+            else {
+                panic!("memo cap must not interrupt the proof")
+            };
+            assert_eq!(result.selected, exact.selected);
+            let combined = integrated::solve_cover_optimal_with_limits(
+                &cases,
+                n,
+                QUALITY_HISTOGRAM_SWITCH_COMPLETE_COVERS,
+                limit,
+            )
+            .unwrap();
+            assert_eq!(combined.selected, optimal.selected);
+            assert_eq!(combined.quality, optimal.quality);
+        }
+    }
+}
+
+#[test]
+fn size_memo_growth_counts_both_tables_and_keeps_depth_updates() {
+    let cases = size_search_cases(130);
+    let ids = bitmatrix::minimal_active_id_rows(&cases, 135);
+    let model = bitmatrix::StaticCoverModel::from_case_candidates(ids, 135);
+    assert_eq!(model.full.len(), 3);
+    let greedy = bitmatrix::greedy_cover(&model.full, &model.solution_coverage).unwrap();
+    let slot = size_of::<(Vec<u64>, usize)>() + 1;
+    let growth = 4 * 32 + (4 * slot + 8) + (8 * slot + 8);
+    for (limit, expected) in [(0, 0), (growth - 1, 3), (growth, 4)] {
+        let mut search = size::SizeSearch::new(&model, greedy.clone(), None, limit);
+        // At depth two no further choice can improve the three-candidate bound.
+        for mask in 1..=4 {
+            search.run(&[mask, 0, 0], &mut vec![0, 1]);
+        }
+        assert_eq!(search.best_depth_by_covered.len(), expected);
+        assert_eq!(search.memo_full, expected < 4);
+        if expected == 3 {
+            let key = [1, 0, 0];
+            let before = search
+                .best_depth_by_covered
+                .get_key_value(&key[..])
+                .unwrap();
+            assert_eq!(*before.1, 2);
+            let addr = before.0.as_ptr();
+            search.run(&key, &mut vec![0]);
+            let after = search
+                .best_depth_by_covered
+                .get_key_value(&key[..])
+                .unwrap();
+            assert_eq!(*after.1, 1);
+            assert_eq!(after.0.as_ptr(), addr);
+            assert_eq!(search.best_depth_by_covered.len(), 3);
+        }
     }
 }
 
@@ -810,10 +938,7 @@ fn integrated_dominance_timeout_incumbent_is_not_a_parity_contract() {
         Some(4),
     )
     .unwrap();
-    assert!(matches!(
-        historical,
-        BoundedCoverResult::BudgetExceeded(_)
-    ));
+    assert!(matches!(historical, BoundedCoverResult::BudgetExceeded(_)));
     assert!(matches!(dominance, BoundedCoverResult::BudgetExceeded(_)));
     // No equality assertion by design: only completed dominance searches
     // are a valid replacement for the historical Fast path.
@@ -939,8 +1064,7 @@ fn single_level_fixed_count_matches_brute_force_lex_minimum() {
         let worst_seed = covers.last().expect("a K-cover exists").clone();
 
         for seed in [&size_result.selected, &worst_seed] {
-            let actual =
-                solve_quality_threshold(&cases, solution_count, cover_size, seed).unwrap();
+            let actual = solve_quality_threshold(&cases, solution_count, cover_size, seed).unwrap();
             assert_eq!(actual.selected, expected, "sample {sample}");
             assert_eq!(
                 actual.quality,
@@ -972,8 +1096,7 @@ fn single_level_fully_locked_prefix_resolves_stable_id_tie() {
     ];
     let all_good = cases.len() as u32;
     let result =
-        solve_quality_threshold_with_locked_prefix(&cases, 4, 2, &[1, 2], &[all_good])
-            .unwrap();
+        solve_quality_threshold_with_locked_prefix(&cases, 4, 2, &[1, 2], &[all_good]).unwrap();
     assert_eq!(result.selected, vec![0, 3]);
     assert_eq!(result.quality, vec![3, 3, 3, 3]);
 
@@ -994,8 +1117,7 @@ fn fully_locked_prefix_still_resolves_stable_id_tie() {
         vec![(1, 1), (2, 1)],
         vec![(2, 2), (3, 2)],
     ];
-    let result =
-        solve_quality_threshold_with_locked_prefix(&cases, 4, 2, &[1, 2], &[1]).unwrap();
+    let result = solve_quality_threshold_with_locked_prefix(&cases, 4, 2, &[1, 2], &[1]).unwrap();
     assert_eq!(result.selected, vec![0, 2]);
     assert_eq!(result.quality, vec![1, 1, 2]);
 }
@@ -1228,16 +1350,13 @@ fn cover_dominators_budget_fallback_and_equivalence() {
     // 2) Multi-level dense 1-row matrix exceeding COVER_DOMINATOR_PAIR_BUDGET:
     // 400 identical-coverage candidates -> 400 * 399 = 159,600 > 131,072 pairs => returns None
     // and falls back to on-demand scanning while preserving exact quality optimality.
-    let multi_dense = vec![(0..400u32)
-        .map(|id| (id, 1 + (id % 3)))
-        .collect::<Vec<_>>()];
+    let multi_dense = vec![(0..400u32).map(|id| (id, 1 + (id % 3))).collect::<Vec<_>>()];
     let (cov, pop, pivots) = full_base_coverage(&multi_dense, 400);
     assert!(
         try_compute_cover_dominators(&multi_dense, &cov, &pop, &pivots).is_none(),
         "dense matrix above pair budget must fall back to on-demand scan"
     );
-    let multi_res =
-        solve_quality_threshold_bounded(&multi_dense, 400, 1, &[399], None).unwrap();
+    let multi_res = solve_quality_threshold_bounded(&multi_dense, 400, 1, &[399], None).unwrap();
     assert_eq!(
         multi_res,
         BoundedCoverResult::Proven(CoverResult {

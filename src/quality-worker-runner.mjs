@@ -16,7 +16,6 @@ export function prepareQualitySolverInput(coverage, qualityFor, count, seedKeys)
 }
 
 export function startQualityWorker(engine, payload, { limitMs = null, signal = null, createWorker, onHeartbeat = null } = {}) {
-  if (limitMs !== null && (!Number.isFinite(limitMs) || limitMs <= 0)) throw new Error('invalid quality time limit');
   let worker, spawning, ended = false, rejectPromise, abort, deadline;
   let termination = Promise.resolve();
   const stop = async reason => {

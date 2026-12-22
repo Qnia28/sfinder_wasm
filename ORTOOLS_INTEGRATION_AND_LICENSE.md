@@ -1,11 +1,13 @@
 # ORTools integration and runtime setup
 
-`sizeSolver` (value is case-insensitive) accepts `'auto'`, `'rust'`, `'highs'`, or `'cpsat'`. `'auto'` is the default. After exact Rust kernelization, `'auto'` selects OR-Tools
-iff `cases >= 200`, `candidate solutions >= 112`, and `incidence entries >= 2200`;
-otherwise it selects Rust. A solved residual kernel bypasses all solvers (`diagnostics.size.resolved === 'kernel'`).
-If a wide kernel selects OR-Tools but required runtime capabilities are unavailable,
-`'auto'` falls back to HiGHS. HiGHS also remains explicitly selectable. The selector does
-not change quality hardness classification, bounded search budgets, or the exact K objective.
+`sizeSolver` accepts `'auto'` (default), `'rust'`, `'highs'`, or `'cpsat'`, case-insensitively.
+If Rust kernelization solves the cover, `diagnostics.size.resolved === 'kernel'`.
+Otherwise, `'auto'` sends the residual kernel directly to OR-Tools CP-SAT when it
+has at least 200 cases, 112 candidate solutions and 2,200 incidence entries.
+Smaller kernels start in Rust. If Rust cannot prove K within 2,000,000 states,
+CP-SAT takes over the same kernel. Both automatic routes use HiGHS when the
+runtime lacks CP-SAT support. Solver selection leaves the exact K objective,
+quality hardness classification and bounded quality budgets unchanged.
 
 ## Solver and proof
 
