@@ -518,24 +518,17 @@ fn cover_kernel_preserves_minimum_size_on_random_small_matrices() {
 }
 
 // Greedy picks 0 and needs two more candidates. Only 1 and 2 cover every row in two.
-fn size_search_cases(rows: u32) -> Vec<Vec<(u32, u32)>> {
-    (0..rows)
-        .map(|i| {
-            let (a, b) = [(0, 1), (0, 2), (1, 3), (2, 4)][i as usize % 4];
-            vec![(a, 1), (b, 2), (i + 5, 3)]
-        })
-        .collect()
-}
-
 #[test]
 fn size_budget_requires_a_complete_proof() {
-    let cases = size_search_cases(8);
-    let exact = solve_cover_size(&cases, 13).unwrap();
-    assert_eq!(exact.selected, [1, 2]);
-    assert!(exact.searched_states > 5);
-    for limit in [0, 5, exact.searched_states - 1] {
+    let cases: Vec<_> = (0..6)
+        .flat_map(|a| (a + 1..6).map(move |b| vec![(a, 1), (b, 1)]))
+        .collect();
+    let exact = solve_cover_size(&cases, 6).unwrap();
+    assert_eq!(exact.selected.len(), 5);
+    assert!(exact.searched_states > 1);
+    for limit in [0, 1, exact.searched_states - 1] {
         assert_eq!(
-            solve_cover_size_bounded(&cases, 13, Some(limit)),
+            solve_cover_size_bounded(&cases, 6, Some(limit)),
             Some(BoundedCoverResult::BudgetExceeded(CoverResult {
                 selected: vec![],
                 quality: vec![],
@@ -544,73 +537,83 @@ fn size_budget_requires_a_complete_proof() {
         );
     }
     assert_eq!(
-        solve_cover_size_bounded(&cases, 13, Some(exact.searched_states)),
+        solve_cover_size_bounded(&cases, 6, Some(exact.searched_states)),
         Some(BoundedCoverResult::Proven(exact))
     );
 }
 
 #[test]
-fn size_memo_limits_keep_single_and_multiword_proofs_exact() {
-    for rows in [8, 130] {
-        let cases = size_search_cases(rows);
-        let n = rows as usize + 5;
-        let exact = solve_cover_size(&cases, n).unwrap();
-        assert_eq!(exact.selected, [1, 2]);
-        let optimal = solve_cover_optimal(&cases, n).unwrap();
-        for limit in [0, 256, 1024, size::DEFAULT_MAX_SIZE_MEMO_BYTES] {
-            let Some(BoundedCoverResult::Proven(result)) =
-                size::solve_cover_size_with_limits(&cases, n, None, limit)
-            else {
-                panic!("memo cap must not interrupt the proof")
-            };
-            assert_eq!(result.selected, exact.selected);
-            let combined = integrated::solve_cover_optimal_with_limits(
-                &cases,
-                n,
-                QUALITY_HISTOGRAM_SWITCH_COMPLETE_COVERS,
-                limit,
-            )
-            .unwrap();
-            assert_eq!(combined.selected, optimal.selected);
-            assert_eq!(combined.quality, optimal.quality);
+fn best_effort_bounds_bracket_the_optimum() {
+    let mut seed = 0x92de_35c1u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..120 {
+        let n = 3 + next() % 9;
+        let cases: Vec<Vec<_>> = (0..1 + next() % 32)
+            .map(|_| (0..2 + next() % 3).map(|_| (next() % n, 0)).collect())
+            .collect();
+        let (exact, _) = brute_partition_oracle(&cases, n as usize);
+        let k = exact.selected.len();
+        for budget in [Some(1), Some(3), None] {
+            let (answer, lower) = solve_cover_size_best_effort(&cases, n as usize, budget).unwrap();
+            assert!(lower <= k && k <= answer.selected.len(), "{cases:?}");
+            assert!(
+                cases
+                    .iter()
+                    .all(|row| { row.iter().any(|(id, _)| answer.selected.contains(id)) })
+            );
+            if budget.is_none() {
+                assert_eq!((lower, answer.selected.len()), (k, k));
+            }
         }
     }
 }
 
 #[test]
-fn size_memo_growth_counts_both_tables_and_keeps_depth_updates() {
-    let cases = size_search_cases(130);
-    let ids = bitmatrix::minimal_active_id_rows(&cases, 135);
-    let model = bitmatrix::StaticCoverModel::from_case_candidates(ids, 135);
-    assert_eq!(model.full.len(), 3);
-    let greedy = bitmatrix::greedy_cover(&model.full, &model.solution_coverage).unwrap();
-    let slot = size_of::<(Vec<u64>, usize)>() + 1;
-    let growth = 4 * 32 + (4 * slot + 8) + (8 * slot + 8);
-    for (limit, expected) in [(0, 0), (growth - 1, 3), (growth, 4)] {
-        let mut search = size::SizeSearch::new(&model, greedy.clone(), None, limit);
-        // At depth two no further choice can improve the three-candidate bound.
-        for mask in 1..=4 {
-            search.run(&[mask, 0, 0], &mut vec![0, 1]);
-        }
-        assert_eq!(search.best_depth_by_covered.len(), expected);
-        assert_eq!(search.memo_full, expected < 4);
-        if expected == 3 {
-            let key = [1, 0, 0];
-            let before = search
-                .best_depth_by_covered
-                .get_key_value(&key[..])
-                .unwrap();
-            assert_eq!(*before.1, 2);
-            let addr = before.0.as_ptr();
-            search.run(&key, &mut vec![0]);
-            let after = search
-                .best_depth_by_covered
-                .get_key_value(&key[..])
-                .unwrap();
-            assert_eq!(*after.1, 1);
-            assert_eq!(after.0.as_ptr(), addr);
-            assert_eq!(search.best_depth_by_covered.len(), 3);
-        }
+fn best_effort_keeps_the_root_bound_across_fixing_and_branching() {
+    // K5 needs four vertices. The star adds one: the initial dual gap is 1/2,
+    // so fix excludes its three leaves (cost 2/3) and forces the center.
+    let mut cases: Vec<_> = (0..5)
+        .flat_map(|a| (a + 1..5).map(move |b| vec![(a, 0), (b, 0)]))
+        .collect();
+    cases.extend((6..9).map(|leaf| vec![(5, 0), (leaf, 0)]));
+    for limit in [1, 2] {
+        let (answer, lower) = solve_cover_size_best_effort(&cases, 9, Some(limit)).unwrap();
+        assert_eq!(answer.searched_states, limit);
+        assert!(answer.selected.contains(&5));
+        assert_eq!((lower, answer.selected.len()), (4, 5));
+    }
+    let (answer, lower) = solve_cover_size_best_effort(&cases, 9, None).unwrap();
+    assert_eq!((lower, answer.selected.len()), (5, 5));
+}
+
+#[test]
+fn size_and_witness_match_brute_force_on_random_covers() {
+    let mut seed = 0x92de_35c1u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..500 {
+        let n = 3 + next() % 9;
+        let cases: Vec<Vec<_>> = (0..1 + next() % 32)
+            .map(|_| (0..2 + next() % (n / 2)).map(|_| (next() % n, 0)).collect())
+            .collect();
+        let (expected, _) = brute_partition_oracle(&cases, n as usize);
+        let actual = solve_cover_size(&cases, n as usize).unwrap();
+        assert_eq!(actual.selected.len(), expected.selected.len(), "{cases:?}");
+        assert!(actual.selected.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            cases
+                .iter()
+                .all(|row| row.iter().any(|(id, _)| actual.selected.contains(id)))
+        );
     }
 }
 

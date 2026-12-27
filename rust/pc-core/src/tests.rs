@@ -1736,8 +1736,12 @@ fn set_prune_false_disables_column_run_reject_in_tall_pattern_dags() {
     unpruned.set_prune(false);
 
     // The extra unreachable states disappear during productive compaction.
-    pruned.build_multiset_dag(initial_4p, &roots_4p).unwrap();
-    unpruned.build_multiset_dag(initial_4p, &roots_4p).unwrap();
+    pruned
+        .build_multiset_dag(initial_4p, &roots_4p, &[u32::MAX; 5])
+        .unwrap();
+    unpruned
+        .build_multiset_dag(initial_4p, &roots_4p, &[u32::MAX; 5])
+        .unwrap();
     assert!(unpruned.pattern_stats.nodes_built > pruned.pattern_stats.nodes_built);
 
     pruned.build_existence_dag(initial_4p, &roots_4p).unwrap();
@@ -1765,7 +1769,9 @@ fn geometry_budget_at_or_above_default_preserves_leaf_projection() {
     let qbits = [queue_codec::encode_queue_ascii("OII").unwrap()];
     let qlens = [3u8];
     let roots_set = PcSolver::pattern_multiset_roots(&qbits, &qlens, 3, false);
-    let (dag, roots, _) = solver.build_multiset_dag(initial, &roots_set).unwrap();
+    let (dag, roots, _) = solver
+        .build_multiset_dag(initial, &roots_set, &[u32::MAX; 4])
+        .unwrap();
     let trie = QueueTrie::new(&qbits, &qlens).unwrap();
 
     let (rows_default, stats_default) = geometry::collect_path_geometry(

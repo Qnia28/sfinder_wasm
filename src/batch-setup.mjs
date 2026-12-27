@@ -4,6 +4,7 @@ import { aggregateMasks, tilingKey } from "./batch-geometry.mjs";
 import { decodedCoverTargets } from "./batch-targets.mjs";
 import { PIECE_CODE, RUST_PIECE_ORDER, solutionKey } from "./pc-wasm-abi.mjs";
 import { createWasmSolver } from "./pc-wasm-backend.mjs";
+import { popcount } from "./board.mjs";
 
 export function validateMirror(value = false) {
   if (typeof value !== 'boolean') throw new RangeError("option 'mirror' must be a boolean in 4.0 (use true/false instead of 'yes'/'no')");
@@ -36,12 +37,6 @@ export async function loadReachabilityByHeight(targets, defaultHeight, physics =
 
 export async function pcSolver(height) {
   return createWasmSolver(height);
-}
-
-function popcountBigInt(value) {
-  let count = 0;
-  for (; value; value &= value - 1n) count += 1;
-  return count;
 }
 
 function packedMaxPieceCounts(queues) {
@@ -80,24 +75,37 @@ export function findCongruentSolutions({
   useHold = true,
   maxSolutions = 20000,
   getQueuePrefixes,
+  targets,
 }) {
   validateCongruentLimit(maxSolutions);
-  const pieceCount = popcountBigInt(fill) / 4;
-  const solutions = reachability.congruent({
+  const partitions = reachability.congruent({
     base, fill, queues, useHold, maxSolutions,
     projectLongQueues() {
-      const length = Math.floor(pieceCount) + (useHold ? 1 : 0);
+      const length = Math.floor(popcount(fill) / 4) + (useHold ? 1 : 0);
       return (getQueuePrefixes ?? createCongruentQueuePrefixes(queues))(length);
     },
   });
-  return solutions.map(({ operations, orders }) => {
-    const preferred = orders.includes("ZIS") ? "ZIS" : [...orders].sort().at(-1);
-    return {
-      operations,
-      masks: aggregateMasks(operations),
-      orders,
-      comment: preferred,
-      key: tilingKey(operations),
-    };
+  const drawings = new Map();
+  for (const { operations, orders } of partitions) {
+    const key = tilingKey(operations);
+    const drawing = drawings.get(key);
+    if (drawing) {
+      drawing.partitions.push(operations);
+      drawing.union ??= new Set(drawing.orders);
+      for (const order of orders) drawing.union.add(order);
+    } else {
+      drawings.set(key, { partitions: [operations], orders });
+    }
+  }
+  return Array.from(drawings, ([key, drawing]) => {
+    const { partitions } = drawing;
+    const orders = drawing.union ? [...drawing.union] : drawing.orders;
+    const comment = orders.includes("ZIS") ? "ZIS" : [...orders].sort().at(-1);
+    // Trace IDs are local to one partition; only the drawing shares its comment.
+    if (targets) {
+      for (const operations of partitions) targets.push({ base, operations, comment, key });
+    }
+    const operations = partitions[0];
+    return { operations, masks: aggregateMasks(operations), orders, comment, key };
   });
 }

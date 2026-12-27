@@ -8,6 +8,23 @@ use layer::{Layer, LayerIndex, Stage7, pair};
 #[path = "pattern_dag_tests.rs"]
 mod tests;
 
+#[inline]
+fn push_dag<T>(items: &mut Vec<T>, item: T, limit: usize) {
+    if items.len() == items.capacity() {
+        grow_dag(items, limit);
+    }
+    items.push(item);
+}
+
+#[cold]
+#[inline(never)]
+fn grow_dag<T>(items: &mut Vec<T>, limit: usize) {
+    // Doubling past the DAG limit reserves space the builder can never use.
+    let len = items.len();
+    let capacity = (len * 2).max(4).min(limit);
+    items.reserve_exact(capacity - len);
+}
+
 struct Builder<E> {
     nodes: Vec<FlatDagNode>,
     edges: Vec<E>,
@@ -21,6 +38,8 @@ struct Builder<E> {
 
 #[derive(Default)]
 struct Expansion {
+    allowed: u32,
+    last: u32,
     sets: [Option<PlacementSet>; 7],
     // Per piece, (next board index, placement index) in first-encounter order.
     moves: [Vec<(u32, usize)>; 7],
@@ -41,13 +60,45 @@ trait PatternEdge: Copy {
 }
 
 impl PcSolver {
+    // One nibble per piece, indexed by the number of placements left.
+    // With Hold, move d (zero-based) can use anything in positions 0..=d+1.
+    // The last position need not exist: a queue can end with a held piece.
+    pub(super) fn layer_pieces(qbits: &[u64], qlens: &[u8], req: u8, hold: bool) -> Vec<u32> {
+        let mut allowed = vec![0; req as usize + 1];
+        let mut previous = u64::MAX;
+        let mut previous_len = 0;
+        for (&bits, &len) in qbits.iter().zip(qlens) {
+            if len < req {
+                continue;
+            }
+            let shared = ((bits ^ previous).trailing_zeros() / 3) as u8;
+            let take = len.min(req + u8::from(hold));
+            for i in shared.min(previous_len)..take {
+                let piece = (bits >> (3 * i)) & 7;
+                allowed[(req - i) as usize] |= 0xf << (4 * piece);
+            }
+            previous = bits;
+            previous_len = take;
+        }
+        if hold {
+            let mut seen = allowed[req as usize];
+            for rem in (1..=req as usize).rev() {
+                seen |= allowed[rem - 1];
+                allowed[rem] = seen;
+            }
+        }
+        allowed
+    }
+
     pub(crate) fn build_multiset_dag(
         &mut self,
         start_board: u64,
         roots: &FastSet<u32>,
+        allowed: &[u32],
     ) -> Option<(FlatDag, Vec<u32>, Vec<u32>)> {
         let mut dag = FlatDag::default();
-        let mut entries = self.build_layers(start_board, roots, &mut dag.nodes, &mut dag.edges)?;
+        let mut entries =
+            self.build_layers(start_board, roots, &mut dag.nodes, &mut dag.edges, allowed)?;
         dag.productive.resize(dag.nodes.len(), 0);
         entries.retain(|&(root, _)| flat_dag_productive(&mut dag, root));
         let (mut ids, counts): (Vec<_>, _) = entries.into_iter().unzip();
@@ -66,7 +117,7 @@ impl PcSolver {
         roots: &FastSet<u32>,
     ) -> Option<(ExistDag, Vec<u32>, Vec<u32>)> {
         let (mut nodes, mut edges) = ExistDag::init_static_nodes();
-        let mut entries = self.build_layers(start_board, roots, &mut nodes, &mut edges)?;
+        let mut entries = self.build_layers(start_board, roots, &mut nodes, &mut edges, &[])?;
         let mut productive = vec![0; nodes.len()];
         productive[..EXIST_STATIC_NODE_COUNT as usize].fill(2);
         let mut dag = ExistDag {
@@ -91,6 +142,7 @@ impl PcSolver {
         roots: &FastSet<u32>,
         nodes: &mut Vec<FlatDagNode>,
         edges: &mut Vec<E>,
+        allowed: &[u32],
     ) -> Option<Vec<(u32, u32)>> {
         let (max_nodes, max_edges) = self.pattern_dag_limits();
         #[cfg(any(test, feature = "research"))]
@@ -136,6 +188,10 @@ impl PcSolver {
         let mut expansion = Expansion::default();
         while let Some(&(counts, _)) = cur.states.first() {
             let remaining = Self::multiset_total(counts);
+            if !E::EXISTENCE {
+                expansion.allowed = allowed[remaining as usize];
+                expansion.last = allowed[1];
+            }
             build.index.begin(&mut build.next, build.nodes.len());
             self.nodes += cur.states.len() as u64;
             for (bi, &board) in cur.boards.iter().enumerate() {
@@ -225,7 +281,10 @@ impl<E: PatternEdge> Builder<E> {
         remaining: u8,
     ) -> usize {
         // OR preserves nonzero nibbles even when the counts themselves differ.
-        let present = states.iter().fold(0, |mask, &(counts, _)| mask | counts);
+        let mut present = states.iter().fold(0, |mask, &(counts, _)| mask | counts);
+        if !E::EXISTENCE {
+            present &= expansion.allowed;
+        }
         let occupied = solver.height as u32 * 10 - u32::from(remaining - 1) * 4;
         let mut bound = 0;
         for piece in Piece::ALL {
@@ -267,8 +326,13 @@ impl<E: PatternEdge> Builder<E> {
         if remaining <= 3 {
             return E::tail::<CHECK>(self, solver, expansion, board, counts, remaining);
         }
+        let playable = if E::EXISTENCE {
+            counts
+        } else {
+            counts & expansion.allowed
+        };
         for piece in Piece::ALL {
-            if PcSolver::multiset_count(counts, piece) == 0 {
+            if PcSolver::multiset_count(playable, piece) == 0 {
                 continue;
             }
             let next_counts = PcSolver::multiset_dec(counts, piece);
@@ -302,7 +366,7 @@ impl<E: PatternEdge> Builder<E> {
         if CHECK && self.edges.len() >= self.max_edges {
             return None;
         }
-        self.edges.push(edge);
+        push_dag(&mut self.edges, edge, self.max_edges);
         #[cfg(any(test, feature = "research"))]
         {
             self.peak_edges = self.peak_edges.max(self.edges.len());
@@ -337,7 +401,7 @@ impl PatternEdge for DagEdge {
     ) -> Option<()> {
         let full = full_board(solver.height);
         for piece in Piece::ALL {
-            if PcSolver::multiset_count(counts, piece) == 0 {
+            if PcSolver::multiset_count(counts & expansion.allowed, piece) == 0 {
                 continue;
             }
             if remaining == 1 {
@@ -350,7 +414,10 @@ impl PatternEdge for DagEdge {
             }
             let rest = PcSolver::multiset_dec(counts, piece);
             let first = rest.trailing_zeros() >> 2;
-            if remaining == 2 && !solver.stage8_pair_allows(board, piece, 1 << first, 2) {
+            if remaining == 2
+                && (rest & expansion.last == 0
+                    || !solver.stage8_pair_allows(board, piece, 1 << first, 2))
+            {
                 continue;
             }
             let set =

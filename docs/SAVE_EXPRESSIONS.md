@@ -4,7 +4,7 @@
 
 ## Exact save strings
 
-Save outcomes list saved tetrominoes in deterministic Tetris order (`TILJSZO`) and preserve duplicate counts (`T`, `TI`, `TT`, `TTILSZ`). Every unused copy in the queue plus any undrawn piece in the final bag is counted; there is no 7-copies-per-piece limit.
+Save outcomes list saved tetrominoes in deterministic Tetris order (`TILJSZO`) and preserve duplicate counts (`T`, `TI`, `TT`, `TTILSZ`). Every unused copy in the queue plus any undrawn piece in the final bag is counted; there is no 7-copies-per-piece limit. Queues can have at most 21 pieces.
 
 ## Operators & syntax
 

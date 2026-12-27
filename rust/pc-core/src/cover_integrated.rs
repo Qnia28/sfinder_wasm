@@ -2,11 +2,10 @@ use crate::{FastMap, FastSet};
 
 use super::bitmatrix::{
     FlatBitMatrix, StaticCoverModel, compute_uncovered_nz, first_uncovered_case_nz,
-    gain_uncovered_nz, greedy_cover, is_full, lower_bound_prunes, minimal_active_id_rows,
+    gain_uncovered_nz, is_full, lower_bound_prunes, minimal_active_id_rows,
     normalize_quality_cases, or_copy_into, quality_candidate_dominance_mask,
 };
-use super::size::{DEFAULT_MAX_SIZE_MEMO_BYTES, SizeSearch};
-use super::{BoundedCoverResult, CoverResult};
+use super::{BoundedCoverResult, CoverResult, size};
 
 pub(super) fn quality_vector(
     raw_cases: &[Vec<(u32, u32)>],
@@ -448,20 +447,6 @@ pub(super) fn solve_cover_optimal_with_histogram_switch(
     solution_count: usize,
     histogram_switch_after: u64,
 ) -> Option<CoverResult> {
-    solve_cover_optimal_with_limits(
-        raw_cases,
-        solution_count,
-        histogram_switch_after,
-        DEFAULT_MAX_SIZE_MEMO_BYTES,
-    )
-}
-
-pub(super) fn solve_cover_optimal_with_limits(
-    raw_cases: &[Vec<(u32, u32)>],
-    solution_count: usize,
-    histogram_switch_after: u64,
-    max_memo_bytes: usize,
-) -> Option<CoverResult> {
     if raw_cases.is_empty() {
         return Some(CoverResult {
             selected: Vec::new(),
@@ -475,16 +460,15 @@ pub(super) fn solve_cover_optimal_with_limits(
 
     let normalized = normalize_quality_cases(raw_cases, solution_count)?;
     let case_candidates = minimal_active_id_rows(&normalized, solution_count);
+    let active = (0..case_candidates.len()).collect();
+    let BoundedCoverResult::Proven(size) =
+        size::search(&case_candidates, active, solution_count, None)?
+    else {
+        unreachable!()
+    };
+    let best_count = size.selected.len();
     let model = StaticCoverModel::from_case_candidates(case_candidates, solution_count);
     let words = model.full.len();
-
-    let greedy = greedy_cover(&model.full, &model.solution_coverage)?;
-    let mut greedy_stable = greedy.clone();
-    greedy_stable.sort_unstable();
-    let mut size = SizeSearch::new(&model, greedy_stable, None, max_memo_bytes);
-    size.run(&vec![0u64; words], &mut Vec::new());
-    let (best_count, size_states) = (size.best_count, size.searched_states);
-    drop(size);
 
     let mut best_search = BestSetSearch::<false> {
         covered_buffers: Vec::new(),
@@ -509,21 +493,13 @@ pub(super) fn solve_cover_optimal_with_limits(
     };
     best_search.run(&vec![0u64; words], &mut Vec::new());
 
-    let selected = best_search.best_selected.clone().or_else(|| {
-        if greedy.len() == best_count {
-            let mut fallback = greedy;
-            fallback.sort_unstable();
-            Some(fallback)
-        } else {
-            None
-        }
-    })?;
+    let selected = best_search.best_selected.clone().unwrap_or(size.selected);
     let quality = best_search.finish_quality(&selected);
 
     Some(CoverResult {
         selected,
         quality,
-        searched_states: size_states + best_search.searched_states,
+        searched_states: size.searched_states + best_search.searched_states,
     })
 }
 

@@ -296,11 +296,11 @@ pub(crate) struct CompactSolution {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub(crate) struct DagPathState {
+pub(crate) struct DagPathState<Order = u64> {
     pub(crate) depth: u8,
     pub(crate) cleared_rows: u8,
     pub(crate) compact: CompactSolution,
-    pub(crate) order_bits: u64,
+    pub(crate) order: Order,
 }
 impl CompactSolution {
     #[inline]
@@ -428,11 +428,11 @@ pub(crate) fn flat_dag_productive(dag: &mut FlatDag, node: u32) -> bool {
     productive
 }
 
-pub(crate) struct ReconstructionMemo {
+pub(crate) struct ReconstructionMemo<Order> {
     pub(crate) visits: u64,
     pub(crate) skipped: u64,
     enabled: bool,
-    seen: FastSet<(u32, DagPathState)>,
+    seen: FastSet<(u32, DagPathState<Order>)>,
 }
 pub(crate) fn collect_flat_dag_paths(
     height: u8,
@@ -441,20 +441,31 @@ pub(crate) fn collect_flat_dag_paths(
     node: u32,
     path: DagPathState,
     out: &mut FastMap<CompactSolution, Vec<u64>>,
-) -> ReconstructionMemo {
+) -> ReconstructionMemo<u64> {
     let enabled = crate::order_language::OrderLanguage::path_count(dag, &[node]) >= 100_000;
-    collect_flat_dag_paths_with_memo(height, initial_board, dag, node, path, enabled, out)
+    collect_flat_dag_paths_with_memo(
+        height,
+        initial_board,
+        dag,
+        node,
+        path,
+        enabled,
+        out,
+        &mut |order, piece, depth| Some(order | ((piece as u64 + 1) << (depth as u32 * 3))),
+    )
 }
 
-pub(crate) fn collect_flat_dag_paths_with_memo(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_flat_dag_paths_with_memo<Order: Copy + Eq + std::hash::Hash>(
     height: u8,
     initial_board: u64,
     dag: &FlatDag,
     node: u32,
-    path: DagPathState,
+    path: DagPathState<Order>,
     enabled: bool,
-    out: &mut FastMap<CompactSolution, Vec<u64>>,
-) -> ReconstructionMemo {
+    out: &mut FastMap<CompactSolution, Vec<Order>>,
+    advance: &mut impl FnMut(Order, Piece, u8) -> Option<Order>,
+) -> ReconstructionMemo<Order> {
     let mut memo = ReconstructionMemo {
         visits: 0,
         skipped: 0,
@@ -472,6 +483,7 @@ pub(crate) fn collect_flat_dag_paths_with_memo(
         path,
         out,
         &mut memo,
+        advance,
     );
     // Do not retain request workspaces in the solver.
     memo.seen = FastSet::default();
@@ -479,15 +491,16 @@ pub(crate) fn collect_flat_dag_paths_with_memo(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_flat_dag_paths(
+fn walk_flat_dag_paths<Order: Copy + Eq + std::hash::Hash>(
     height: u8,
     initial_board: u64,
     full_orig: u64,
     dag: &FlatDag,
     node: u32,
-    path: DagPathState,
-    out: &mut FastMap<CompactSolution, Vec<u64>>,
-    memo: &mut ReconstructionMemo,
+    path: DagPathState<Order>,
+    out: &mut FastMap<CompactSolution, Vec<Order>>,
+    memo: &mut ReconstructionMemo<Order>,
+    advance: &mut impl FnMut(Order, Piece, u8) -> Option<Order>,
 ) {
     memo.visits += 1;
     if memo.enabled {
@@ -505,6 +518,18 @@ fn walk_flat_dag_paths(
             continue;
         }
         let piece = edge.piece();
+        let Some(next_order) = advance(path.order, piece, path.depth) else {
+            continue;
+        };
+        let last_piece = terminal_last_piece(edge.next);
+        let order = if let Some(lp) = last_piece {
+            let Some(order) = advance(next_order, lp, path.depth + 1) else {
+                continue;
+            };
+            order
+        } else {
+            next_order
+        };
         let Some((next_cleared, original_mask)) = map_placement_to_original(
             height,
             path.cleared_rows,
@@ -517,21 +542,18 @@ fn walk_flat_dag_paths(
             continue;
         };
         let next_compact = path.compact.with_piece_mask(piece, original_mask);
-        let next_order = path.order_bits | ((piece as u64 + 1) << (path.depth as u32 * 3));
-        if edge.next == TERMINAL_NODE {
-            let entry = out.entry(next_compact).or_default();
-            if entry.last() != Some(&next_order) {
-                entry.push(next_order);
-            }
-        } else if let Some(lp) = terminal_last_piece(edge.next) {
-            // The final piece uniquely occupies the remaining 4 empty original cells.
-            let last_mask = full_orig & !(initial_board | next_compact.occupied());
-            debug_assert_eq!(last_mask.count_ones(), 4);
-            let final_compact = next_compact.with_piece_mask(lp, last_mask);
-            let final_order = next_order | ((lp as u64 + 1) << ((path.depth as u32 + 1) * 3));
-            let entry = out.entry(final_compact).or_default();
-            if entry.last() != Some(&final_order) {
-                entry.push(final_order);
+        if is_terminal_node(edge.next) {
+            let solution = if let Some(lp) = last_piece {
+                // The final piece uniquely occupies the remaining 4 empty original cells.
+                let last_mask = full_orig & !(initial_board | next_compact.occupied());
+                debug_assert_eq!(last_mask.count_ones(), 4);
+                next_compact.with_piece_mask(lp, last_mask)
+            } else {
+                next_compact
+            };
+            let entry = out.entry(solution).or_default();
+            if entry.last() != Some(&order) {
+                entry.push(order);
             }
         } else {
             walk_flat_dag_paths(
@@ -544,10 +566,11 @@ fn walk_flat_dag_paths(
                     depth: path.depth + 1,
                     cleared_rows: next_cleared,
                     compact: next_compact,
-                    order_bits: next_order,
+                    order,
                 },
                 out,
                 memo,
+                advance,
             );
         }
     }

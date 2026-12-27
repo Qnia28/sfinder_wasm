@@ -1,4 +1,4 @@
-import { parsePattern } from './pattern.mjs';
+import { MAX_PATTERN_CASES, PatternExpansionError, parsePattern } from './pattern.mjs';
 
 // Each bag owns its memo, so element indices and arbitrary fixed-string
 // lengths need no reserved bits. All final draws share the same suffix.
@@ -97,4 +97,25 @@ export function createPatternPrefixSource(pattern, take) {
       for (const branch of branches) yield* branch.prefixes(Math.min(prefixLength, parsed.depth));
     },
   };
+}
+
+// Queues cut to the pieces a PC can use. Repeating each prefix in proportion to
+// its suffix count keeps rates and quality vectors comparable; one returned queue
+// stands for `weight` queues of the full pattern.
+export function expandWeightedPrefixes(pattern, take) {
+  const weights = new Map();
+  for (const { queue, weight } of createPatternPrefixSource(pattern, take).prefixes()) {
+    weights.set(queue, (weights.get(queue) ?? 0n) + weight);
+    if (weights.size > MAX_PATTERN_CASES) throw new PatternExpansionError(MAX_PATTERN_CASES);
+  }
+  let total = 0n, unit = 0n;
+  for (const weight of weights.values()) {
+    total += weight;
+    for (let a = weight; a; [unit, a] = [a, unit % a]);
+  }
+  if (unit && total / unit > BigInt(MAX_PATTERN_CASES)) throw new PatternExpansionError(MAX_PATTERN_CASES);
+  if (total > BigInt(Number.MAX_SAFE_INTEGER)) throw new PatternExpansionError(Number.MAX_SAFE_INTEGER);
+  const queues = [];
+  for (const [queue, weight] of weights) for (let n = weight / unit; n; n--) queues.push(queue);
+  return { queues, weight: Number(unit) };
 }

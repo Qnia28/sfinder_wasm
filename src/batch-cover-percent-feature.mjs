@@ -4,11 +4,17 @@ import { calculateTargetCover, calculateTargetCoverCount } from "./batch-cover-f
 import { coverPercentTargets } from "./batch-cover-percent-targets.mjs";
 import { boardMask, MAX_HEIGHT } from "./board.mjs";
 import { decodeSourceFumen, validateBooleanOption, validateClearHeight, validatePcBoardAndPatternDepth } from "./pc-input.mjs";
-import { pcSolver, solutionFromOps, validateMirror } from "./batch-setup.mjs";
+import { pcSolver, validateMirror } from "./batch-setup.mjs";
 import { solutionPage } from "./fumen.mjs";
 import { solveQueuesExistence } from "./pc-enumeration-engine.mjs";
 import { expandPattern, parsePattern } from "./pattern.mjs";
 import { bigIntPercent } from "./pattern-prefix-source.mjs";
+
+function percent(part, total) {
+  // Counts outside the safe integer range are returned as decimal strings.
+  if (typeof total === 'string') return bigIntPercent(BigInt(part), BigInt(total));
+  return total ? part / total * 100 : 0;
+}
 
 export async function calculateCoverPercent({
   sourceFumen,
@@ -31,15 +37,15 @@ export async function calculateCoverPercent({
   if (!coverInput || !percentInput) throw new Error("cover and percent patterns are required");
 
   validateClearHeight(clear);
-  const targets = coverPercentTargets(decodeSourceFumen(sourceFumen), clear);
-  const coverArgs = { targets, pattern: coverInput, clear, mode, mirror, useHold, maxBatchPrefixes };
+  const targets = coverPercentTargets(decodeSourceFumen(sourceFumen), clear, mirror);
+  const coverArgs = { targets, pattern: coverInput, clear, mode, mirror: false, useHold, maxBatchPrefixes };
   const cover = countOnly ? await calculateTargetCoverCount(coverArgs, ready)
     : await calculateTargetCover({ ...coverArgs, outputMode: 'coverage' }, ready);
   const percentQueues = countOnly ? null : expandPattern(percentInput);
   const percentDepth = percentQueues?.[0]?.length ?? parsePattern(percentInput).depth;
   const solver = await (loadWorkerSolver ? loadWorkerSolver() : pcSolver(clear));
   try {
-    const byDrawing = new Map();
+    const rows = [];
     const solveCache = new Map();
     for (const target of cover.targets) {
       // Java percent reads only the bottom `clear` rows of the assembled gray drawing.
@@ -53,20 +59,20 @@ export async function calculateCoverPercent({
           : solvePercentQueues({ occupied, piecesNeeded, percentQueues, percentDepth, solver, useHold });
         solveCache.set(cacheKey, solve);
       }
-      const solution = solutionFromOps(target.operations);
-      byDrawing.set(`${target.base}:${solution.key}`, {
-        solution,
+      const success = countOnly ? solve.success : solve;
+      const total = countOnly ? solve.total : percentQueues.length;
+      rows.push({
+        solution: target.solution,
         base: target.base,
-        mirror: !!target.mirror,
+        mirror: target.drawingMirror,
         covered: target.coverage,
-        coverPercent: countOnly ? bigIntPercent(BigInt(target.coverageExact), BigInt(cover.totalExact)) : cover.total ? target.coverage / cover.total * 100 : 0,
-        solve: countOnly ? solve.success : solve,
-        solveTotal: countOnly ? solve.total : percentQueues.length,
-        solvePercent: countOnly ? solve.percent : percentQueues.length ? solve / percentQueues.length * 100 : 0,
+        coverPercent: percent(target.coverage, cover.total),
+        solve: success,
+        solveTotal: total,
+        solvePercent: percent(success, total),
         ...(countOnly ? {coveredExact:target.coverageExact,solveExact:solve.successExact,solveTotalExact:solve.totalExact} : {}),
       });
     }
-    const rows = [...byDrawing.values()];
     // The wrapper ranks Java's two-decimal Solve rates; equal rates keep input order.
     rows.sort((left, right) => Math.round(right.solvePercent * 100) - Math.round(left.solvePercent * 100));
     encode?.();
@@ -84,7 +90,7 @@ export async function calculateCoverPercent({
       covered: cover.covered,
       total: cover.total,
       failed: cover.failed,
-      totalCoverPercent: cover.percent,
+      totalCoverPercent: percent(cover.covered, cover.total),
       solutions: rows,
       solutionCount: rows.length,
       fumen,

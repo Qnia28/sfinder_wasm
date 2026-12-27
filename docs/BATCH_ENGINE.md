@@ -95,7 +95,8 @@ page are targets. Mark an existing stack in gray (`X`) or provide a continuous
 history. When consecutive pages form a valid locked
 operation -> line-clear -> next-field chain, they are decoded as one operation
 history instead, preserving the pre-clear coordinates needed for T-spin and
-order-sensitive cover analysis.
+order-sensitive cover analysis. The last page's piece is part of the target
+even if it is not locked.
 
 For congruent, colored cells are treated as fill cells. Gray/X cells remain base
 garbage unless `blueGarbage` is enabled. Each congruent page comment defaults to `"ZIS"` when `"ZIS"` is a valid build order, otherwise the lexicographically last valid order.

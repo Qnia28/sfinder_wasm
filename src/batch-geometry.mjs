@@ -278,7 +278,11 @@ export function partitionPieceMask(
 }
 
 export function coloredOperationSets(page, height = 4, { assembleOperation = false } = {}) {
-  const { base, fill, colors } = (assembleOperation ? assembledFieldMasks : fieldMasks)(page, height);
+  const masks = (assembleOperation ? assembledFieldMasks : fieldMasks)(page, height);
+  return { base: masks.base, operationSets: partitionColoredMasks(masks, height) }
+}
+
+export function partitionColoredMasks({ base, fill, colors }, height) {
   // A row missing cells even in the completed target cannot have been cleared.
   const occupied = base | fill;
   let clearableRows = 0;
@@ -292,7 +296,7 @@ export function coloredOperationSets(page, height = 4, { assembleOperation = fal
       for (const b of parts) next.push([...a, ...b]);
     sets = next
   }
-  return { base, operationSets: sets }
+  return sets
 }
 
 export function normalizeBase(base, height = 4) {

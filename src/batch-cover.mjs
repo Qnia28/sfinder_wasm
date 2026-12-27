@@ -1,6 +1,21 @@
 import { batchQueuePrefixes } from './batch-wasm-backend.mjs';
 import { mirrorOperations, normalizeCoverMode } from './batch-orders.mjs';
 
+// Cover-percent needs one hit per original case, before count applies suffix weights.
+function coverDrawing(reachability, args, partitions) {
+  const hits = new Uint8Array(args.cases.length);
+  const coveredIndices = [];
+  for (const operations of partitions) {
+    const result = reachability.coverTarget({ ...args, operations });
+    for (const index of result.coveredIndices) {
+      if (hits[index]) continue;
+      hits[index] = 1;
+      coveredIndices.push(index);
+    }
+  }
+  return { variants: [], coveredIndices };
+}
+
 function evaluateTarget(
   target,
   {
@@ -14,12 +29,12 @@ function evaluateTarget(
     coverageOnly = false
   }
 ) {
-  const { _batchHeight, ...publicTarget } = target;
+  const { _batchHeight, _partitions, ...publicTarget } = target;
   if (coverageOnly) {
     delete publicTarget.variants;
     delete publicTarget.orders;
   }
-  const { variants, coveredIndices: indices } = reachability.coverTarget({
+  const args = {
     base: target.base,
     operations: target.operations,
     cases,
@@ -27,7 +42,9 @@ function evaluateTarget(
     useHold,
     coverageOnly,
     projectLongQueues
-  });
+  };
+  const { variants, coveredIndices: indices } = _partitions
+    ? coverDrawing(reachability, args, _partitions) : reachability.coverTarget(args);
   const orders = [...new Set(variants.map(v => v.order))];
   // V8 serializes preallocated arrays as sparse even after every slot is filled.
   const covered = [];

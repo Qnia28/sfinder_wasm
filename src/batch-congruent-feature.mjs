@@ -12,13 +12,14 @@ import {
 import { fieldMasks } from "./batch-geometry.mjs";
 import { popcount } from "./board.mjs";
 import { solutionPage } from "./fumen.mjs";
-import { expandPattern, expandPatternCasesInternal, normalizeFinderPattern, parsePattern } from "./pattern.mjs";
+import { expandPattern, normalizeFinderPattern, parsePattern } from "./pattern.mjs";
 import { decodeSourceFumen, validateBooleanOption, validateClearHeight } from "./pc-input.mjs";
 
 export async function calculateCongruent(input, context, ready, encode) {
   validateBooleanOption("useHold", input.useHold);
   validateBooleanOption("blueGarbage", input.blueGarbage);
-  return generateCongruent(input, context, ready, encode);
+  const { result } = await generateCongruent(input, context, ready, encode);
+  return result;
 }
 
 function prepareCongruentPages(pages, clear, blueGarbage, depth) {
@@ -32,7 +33,6 @@ function prepareCongruentPages(pages, clear, blueGarbage, depth) {
       base = 0n;
     }
     const fillCells = popcount(fill);
-    maxFill = Math.max(maxFill, fillCells);
     const pageNumber = (page.index ?? i) + 1;
     if (fillCells % 4 !== 0) {
       firstBadFill ??= { pageNumber, fillCells };
@@ -43,6 +43,7 @@ function prepareCongruentPages(pages, clear, blueGarbage, depth) {
       if (!shortest || piecesNeeded < shortest.piecesNeeded) shortest = { pageNumber, piecesNeeded };
       continue;
     }
+    maxFill = Math.max(maxFill, fillCells);
     feasible.push({ base, fill });
   }
   if (feasible.length) return { preparedPages: feasible, maxFill };
@@ -91,6 +92,7 @@ async function generateCongruent({
         useHold,
         maxSolutions: remaining > 0 ? remaining : 1,
         getQueuePrefixes,
+        targets: context?.targets,
       });
     } catch (error) {
       if (error instanceof CongruentLimitError) throw new CongruentLimitError(maxSolutions, error.unit);
@@ -111,13 +113,14 @@ async function generateCongruent({
     solution.comment,
     clear,
   )));
-  return {
+  const result = {
     normalizedPattern: finderPattern,
     pattern,
     solutions: out,
     solutionCount: out.length,
     ...(fumen === undefined ? {} : { fumen }),
   };
+  return { result, queues };
 }
 
 export async function calculateCongruentCover({
@@ -131,7 +134,8 @@ export async function calculateCongruentCover({
   if (!['variants','coverage','count'].includes(outputMode)) throw new RangeError(`unsupported congruent-cover outputMode '${outputMode}'`);
   validateClearHeight(clear);
   mode = normalizeCoverMode(mode);
-  const context = { encode: outputMode === 'variants' };
+  const targets = [];
+  const context = { encode: outputMode === 'variants', targets };
   if (outputMode === 'count') {
     validateCongruentLimit(maxSolutions);
     validateMaxBatchPrefixes(maxBatchPrefixes);
@@ -149,17 +153,16 @@ export async function calculateCongruentCover({
     }
     context.queues = [...unique];
   }
-  const congruent = await generateCongruent(
+  const { result: congruent, queues } = await generateCongruent(
     { sourceFumen, pattern, clear, blueGarbage, useHold, maxSolutions }, context, ready);
   // Setup uses TETRIO; the subsequent cover must derive its own Jstris orders.
-  const targets=congruent.solutions.map(({base,operations,comment,key})=>({base,operations,comment,key}));
   if(outputMode==='count'){
     const counted=await calculateTargetCoverCount({targets,pattern,clear,mode,mirror,useHold,maxBatchPrefixes});
     encode?.();
     return {...counted,solutionCount:congruent.solutionCount};
   }
   const reachability=await batchReachability(clear,'jstris');
-  const result=coverTargets({targets,queues:expandPatternCasesInternal(congruent.normalizedPattern),height:clear,reachability,
+  const result=coverTargets({targets,queues,height:clear,reachability,
     useHold,mirror,mode,coverageOnly:outputMode==='coverage'});
   encode?.();
   const common={mode:result.mode,mirror,covered:result.covered,total:result.total,

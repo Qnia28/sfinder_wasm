@@ -42,7 +42,7 @@ fn paths(dag: &FlatDag, ids: &[u32], height: u8, board: u64) -> FastMap<CompactS
                 depth: 0,
                 cleared_rows,
                 compact: CompactSolution::default(),
-                order_bits: 0,
+                order: 0,
             },
             &mut paths,
         );
@@ -109,7 +109,9 @@ fn compare(solver: &mut PcSolver, board: u64, queues: &[&str], hold: bool) -> (u
     let board = normalize_after_placement(board, height);
     let (old, ids, counts) = solver.legacy_multiset_dag(board, &roots).unwrap();
     let stats = std::mem::take(&mut solver.pattern_stats);
-    let (new, new_ids, new_counts) = solver.build_multiset_dag(board, &roots).unwrap();
+    let (new, new_ids, new_counts) = solver
+        .build_multiset_dag(board, &roots, &[u32::MAX; 16])
+        .unwrap();
     assert_eq!(counts, new_counts);
     assert_eq!(
         paths(&old, &ids, height, board),

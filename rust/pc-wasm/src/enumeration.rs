@@ -109,6 +109,24 @@ pub unsafe extern "C" fn solver_save_outcomes_ptr(ptr: *mut WasmSolver) -> *cons
     unsafe { &*ptr }.save_outcome_words.as_ptr()
 }
 
+// The caller reserves four orientations per cell and uses Piece::ALL indices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solver_first_boards(
+    ptr: *mut WasmSolver,
+    board: u64,
+    piece: u32,
+    out: *mut u64,
+) -> u32 {
+    if ptr.is_null() || out.is_null() {
+        return 0;
+    }
+    let boards = unsafe { &mut *ptr }
+        .core
+        .first_boards(board, pc_core::Piece::ALL[piece as usize]);
+    unsafe { core::ptr::copy_nonoverlapping(boards.as_ptr(), out, boards.len()) };
+    boards.len() as u32
+}
+
 // 0=false, 1=true, 2=budget exhausted or invalid input. Unknown is not false.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_probe_can_pc(

@@ -34,34 +34,24 @@ guar    = |P| > 0 && |S[p]| == |P|
 
 PC 0% is a valid result (not an error): `pcSuccess = 0`, `pcRate = 0` (for non-empty cases), every piece has `success = 0`, `saveRate = null`, `guaranteed = false`, `minimalCount = 0`, and `fumen` contains only the intro page.
 
-For a save group solved with `quality: 'optimal'` and the automatic quality solver, the Rust threshold search may choose any cover with the same minimum K and optimal quality vector. The selected solutions are still presented in descending coverage order, breaking ties by ascending canonical key.
+With `quality: 'optimal'` and `qualitySolver: 'auto'`, the solver may choose any cover with the minimum K and optimal quality vector for each save group. The selected solutions are presented in descending coverage order, breaking ties by ascending canonical key.
 
 ## Quality workers
 
 The caller proves K and runs the exact probes first. The remaining Rust and
 CP-SAT proofs share a worker budget. `qualityWorkers: 'auto'` uses half the
 reported logical cores (rounded down, minimum one, maximum four); `1`–`4`
-applies an additional cap. `0` processes saves serially, using the automatic
-budget within each save. Bounded searches stay serial.
+applies an additional cap. `0` processes saves serially without batching.
+Bounded searches stay serial.
 
 Each save uses the [same policy options as Minimals](API_REFERENCE.md#minimals).
-With the automatic optimal solver, Rust-first jobs retain save display order. CP-SAT-first jobs
-and jobs waiting to switch to CP-SAT each prioritize larger matrices by entry
-count. By default, a save goes directly to CP-SAT or hands off after its Rust
-state budget runs out. A spare worker waits if there is no other save to run.
-If CP fails or returns without a complete proof and no Rust search is running,
-Rust retries from the original seed without a state limit.
-
-If a CP-only proof reports no new model, stage or attempt boundary for
-**480 seconds for direct CP-SAT handoff** or **240 seconds for other handoff tiers**, Rust can start
-alongside it, even when the usual
-combined budget is full. This is a recovery timer, not a CP deadline. It still respects
-the Rust worker limit and caps the combined count at the reported logical
-cores (at least two).
-
-The timer measures silence since the last accepted heartbeat, not total proof
-duration. A single native solve longer than the threshold can still trigger
-recovery. A heartbeat does not stop a Rust recovery that has already started.
+With CP-SAT available, batched automatic proofs start in display order.
+All saves finish their first 50,000-state Rust pass before any save starts
+CP-SAT. Unfinished saves then take slots in descending matrix entry count,
+breaking ties in display order. Each keeps one slot through its remaining
+[proof steps](ARCHITECTURE.md#automatic-quality-scheduling): CP-SAT for up to
+5 deterministic time units, a fresh Rust search for up to 500,000 states,
+then CP-SAT to completion. Even the last save runs only one engine at a time.
 
 Worker scheduling preserves minimum size and optimal quality; equally optimal
 covers may differ. Opt-in `telemetry` reports the probe and proof in

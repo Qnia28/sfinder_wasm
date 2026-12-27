@@ -27,7 +27,7 @@ mod bitmatrix;
 
 #[path = "cover_size.rs"]
 mod size;
-pub use size::{solve_cover_size, solve_cover_size_bounded};
+pub use size::{solve_cover_size, solve_cover_size_best_effort, solve_cover_size_bounded};
 
 #[path = "cover_integrated.rs"]
 mod integrated;

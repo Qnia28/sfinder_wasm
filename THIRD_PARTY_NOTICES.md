@@ -38,8 +38,8 @@ under the upstream MIT license.
 
 ### OctupusTea/py-fumen-util 0.3.0
 
-- Role: page-disassembly behavior adapted for `src/batch-cover-percent-targets.mjs`.
-- License: MIT. See `third_party/py-fumen-util.LICENSE`.
+- Role: page-handling reference for `cover-percent`. Versions before 4.2.0 adapted its page disassembly.
+- License: MIT. Notice retained at `third_party/py-fumen-util.LICENSE`.
 - Upstream: https://github.com/OctupusTea/py-fumen-util
 
 ### highs-js 1.15.1
@@ -56,7 +56,7 @@ license.
 
 ### HiGHS 1.15.1
 
-- Role: exact MIP backend for `minimals` and `per-save-minimals`, selected explicitly or when the runtime lacks CP-SAT support (wide kernels and handoffs after 2,000,000 Rust states).
+- Role: exact MIP backend for `minimals` and `per-save-minimals`, selected explicitly or on handoff from Rust when the runtime lacks CP-SAT support.
 - License: MIT for the main HiGHS codebase.
 - Main notice: `third_party/HiGHS.LICENSE`.
 - Upstream third-party notice: `third_party/HiGHS-THIRD_PARTY_NOTICES.md`.

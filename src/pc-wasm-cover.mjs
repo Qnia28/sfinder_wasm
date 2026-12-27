@@ -126,7 +126,7 @@ function wasmStateBudget(stateBudget) {
   return Math.max(1, Math.min(0xfffffffd, Math.floor(Number(stateBudget) || 0)));
 }
 
-function solvePackedCover(solver, matrix, solutionCount, sizeOnly, errorMessage, stateBudget = null) {
+function solvePackedCover(solver, matrix, solutionCount, sizeOnly, errorMessage, stateBudget = null, bestEffort = false) {
   if (!matrix.caseCount) return { count: 0, selectedIds: [], qualityVector: [], searchedStates: 0 };
   const { e, ptr } = solver;
   const arrays = { offsets: matrix.offsets, ids: matrix.ids };
@@ -135,6 +135,9 @@ function solvePackedCover(solver, matrix, solutionCount, sizeOnly, errorMessage,
     let count;
     if (!sizeOnly) {
       count = wasmU32(e.solver_cover_optimal(ptr, offsets, matrix.caseCount, ids, qualities, matrix.entryCount, solutionCount));
+    } else if (bestEffort) {
+      count = wasmU32(e.solver_cover_size_best_effort(ptr, offsets, matrix.caseCount, ids, matrix.entryCount,
+        solutionCount, wasmStateBudget(stateBudget)));
     } else if (stateBudget == null) {
       count = wasmU32(e.solver_cover_size(ptr, offsets, matrix.caseCount, ids, matrix.entryCount, solutionCount));
     } else {
@@ -147,6 +150,7 @@ function solvePackedCover(solver, matrix, solutionCount, sizeOnly, errorMessage,
     if (count === U32_MAX) return { count: Infinity, selectedIds: [], qualityVector: [], searchedStates: searchedStates(solver) };
     return {
       count,
+      ...(bestEffort ? { lowerBound: wasmU32(e.solver_cover_lower_bound(ptr)) } : {}),
       selectedIds: readSelectedIds(solver, count, solutionCount, errorMessage),
       qualityVector: sizeOnly ? [] : readQualityVector(solver),
       searchedStates: searchedStates(solver),
@@ -164,6 +168,11 @@ export const coverMethods = {
     const { count, selectedIds, searchedStates, budgetExceeded = false } = solvePackedCover(this,
       packNumericIdRows(rawCases), Number(solutionCount), true, "invalid WASM numeric size-only result", stateBudget);
     return { count, selectedIds, searchedStates, completed: Number.isFinite(count), budgetExceeded };
+  },
+
+  solveCoverSizeBestEffortIds(rawCases, solutionCount, stateBudget) {
+    return solvePackedCover(this, packNumericIdRows(rawCases), solutionCount, true,
+      "invalid WASM numeric size-only result", stateBudget, true);
   },
 
   solveCoverSize(coverage) {

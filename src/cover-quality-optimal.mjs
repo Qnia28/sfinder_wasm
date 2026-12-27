@@ -1,12 +1,16 @@
 import { WasmPcSolver } from './pc-wasm-backend.mjs';
 import { isCpsatSupported, assertCpsatSupported } from './cpsat-size-solver.mjs';
-import { QualityScheduler } from './quality-scheduler.mjs';
+import { QualityBatch } from './quality-scheduler.mjs';
 import { prepareQualitySolverInput, startQualityWorker } from './quality-worker-runner.mjs';
 import {
   decideOptimalProbe, DEFAULT_OPTIMAL_PROBE_TUNING, normalizeQualitySolver,
-  resolveCpsatHandoff, createOptimalTelemetry,
+  createOptimalTelemetry,
 } from './cover-policy.mjs';
-import { buildCoverResult, computeQualityVectorCsr, coverageUniverse, numericPacked, packCoverageRows, validateCoverWitnessCsr } from './cover-matrix.mjs';
+import {
+  buildCoverResult, computeQualityVectorCsr, coverageUniverse, numericPacked, packCoverageRows,
+  packNumericQualityRows, validateCoverWitnessCsr,
+} from './cover-matrix.mjs';
+import { compactQualityCover } from './cover-quality-reduction.mjs';
 import { assertQualityProvider } from './pc-wasm-abi.mjs';
 
 // null means no product deadline.
@@ -34,6 +38,26 @@ export async function solveOptimalQualityAsync(coverage, options) {
 }
 
 async function runOptimalQuality(coverage, options, mode, recordInitialQueue) {
+  const { prepared, size } = options;
+  if (mode !== 'auto' || !prepared) return dispatchQuality(coverage, options, mode, recordInitialQueue);
+  options.signal?.throwIfAborted();
+  const { result, structure } = inspectTrivialQuality(coverage, size.count, options.qualityFor);
+  if (result) return formatTrivialQuality(result, options, structure);
+  const matrix = numericPacked(prepared) ?? packNumericQualityRows(prepared.cases, prepared.keys.length);
+  const compact = compactQualityCover(matrix, prepared.keys, size.selected);
+  const context = { ...options, originalStructure: structure };
+  if (!compact) return dispatchQuality(coverage, context, mode, recordInitialQueue);
+  const { sizeKeys, restore } = compact;
+  if (!sizeKeys.length) {
+    const fixed = restore({ keys: [], completed: true, searchedStates: 0, qualityTrivial: 'reduced' });
+    return formatTrivialQuality(fixed, options, structure);
+  }
+  const reduced = await dispatchQuality(compact.coverage, { ...context, qualityFor: compact.qualityFor,
+    size: { ...size, count: sizeKeys.length }, sizeKeys }, mode, recordInitialQueue);
+  return reduced.qualityPending ? { qualityPending: reduced.qualityPending.then(restore) } : restore(reduced);
+}
+
+async function dispatchQuality(coverage, options, mode, recordInitialQueue) {
   const { solver, qualityFor, size, sizeKeys, signal = null, emitProgress } = options;
   const trace = options.qualityTrace;
   const emit = (name, details = {}) => trace?.({ name, ...details });
@@ -81,6 +105,7 @@ async function runOptimalQuality(coverage, options, mode, recordInitialQueue) {
         if (mode === 'threshold') Object.assign(telemetry.threshold, { started: true, completed: true, seedSource: 'size', states, ms });
         if (mode === 'cpsat') Object.assign(telemetry.cpsat, {
           started: true, seedSource: 'size', outcome: 'EXACT', ms,
+          deterministicTime: result.deterministicTime ?? null,
           retries: result.retryCount ?? null, retriedStages: result.retriedStages ?? null,
           maxStageDeterministicTime: result.maxStageDeterministicTime ?? null,
         });
@@ -114,39 +139,29 @@ async function runOptimalQuality(coverage, options, mode, recordInitialQueue) {
     const seedSource = useProbeSeed ? 'probe' : 'size';
     let payload;
     const getPayload = () => payload ??= prepareQualitySolverInput(coverage, qualityFor, size.count, seedKeys);
-    const { tier: handoffTier, stateBudget } = resolveCpsatHandoff(options.hardKernel, structure);
-    const directCpsat = stateBudget === 0;
     const submittedAt = recordInitialQueue && performance.now();
     const { measurement: telemetry } = options;
-    let dispatchedAt, cpStartedAt, rustStartedAt, rustMs = null, exhaustedStates;
-    if (telemetry) {
-      telemetry.cpsat.handoffTier = handoffTier;
-      telemetry.threshold.stateBudget = stateBudget;
-    }
+    let dispatchedAt, startedAt, cpMs = 0;
     const job = {
-      entries: structure?.entries ?? 0, handoffTier, directCpsat, stateBudget,
-      startRust(post, rustStateBudget) {
+      entries: structure?.entries ?? 0,
+      budgets: options.qualityTuning?.serialBudgets,
+      startRust(post, stateBudget) {
         if (telemetry) {
-          telemetry.threshold.seedSource = seedSource;
-          if (rustStateBudget !== null) telemetry.threshold.stateBudget = rustStateBudget;
+          startedAt = performance.now();
+          Object.assign(telemetry.threshold, { started: true, seedSource });
         }
-        emit('threshold-worker-start', {
-          seedSource, seedKeys, stateBudget: rustStateBudget, cpLimitMs,
-        });
-        return post({ ...getPayload(), stateBudget: rustStateBudget, anyTie: true });
+        emit('threshold-worker-start', { seedSource, seedKeys, stateBudget });
+        return post({ ...getPayload(), anyTie: true, stateBudget });
       },
-      onBudgetExhausted(value) {
-        exhaustedStates = value.searchedStates ?? null;
-      },
-      startCp(onHeartbeat) {
-        emit('cp-start', { limitMs: cpLimitMs });
-        if (telemetry) {
-          cpStartedAt = performance.now();
-          telemetry.cpsat.started = true;
-          telemetry.cpsat.seedSource = seedSource;
-        }
-        return startQualityWorker('cpsat', { ...getPayload(), anyTie: true },
-          { limitMs: cpLimitMs, signal, createWorker: options.createQualityWorker, onHeartbeat });
+      startCp(activeSignal, deterministicLimit, resume) {
+        if (telemetry || cpLimitMs !== null) startedAt = performance.now();
+        const limitMs = cpLimitMs === null ? null : cpLimitMs - cpMs;
+        emit('cp-start', { limitMs, deterministicLimit, resumed: !!resume });
+        if (telemetry) Object.assign(telemetry.cpsat, { started: true, seedSource });
+        if (limitMs !== null && limitMs <= 0) throw new Error('CP-SAT quality time limit reached');
+        return startQualityWorker('cpsat', { ...getPayload(), anyTie: true, minimumProven: true,
+          reduced: !!options.originalStructure, deterministicLimit, resume },
+          { limitMs, signal: activeSignal, createWorker: options.createQualityWorker });
       },
       validate: value => validateCoverWitnessCsr(getPayload(), value),
       onDispatch: trace || telemetry || emitProgress ? () => {
@@ -156,48 +171,43 @@ async function runOptimalQuality(coverage, options, mode, recordInitialQueue) {
           recordInitialQueue?.(dispatchedAt - submittedAt);
         }
       } : undefined,
-      ...(trace || telemetry ? {
-        onCpOutcome(outcome) {
-          emit('cp-end', outcome);
-          if (telemetry) {
-            telemetry.cpsat.outcome = outcome.kind;
-            telemetry.cpsat.ms = performance.now() - cpStartedAt;
-          }
-        },
-      } : {}),
-      ...(telemetry ? {
-        onRustActive(active) {
-          if (active) {
-            rustStartedAt = performance.now();
-            rustMs ??= 0;
-          } else {
-            rustMs += performance.now() - rustStartedAt;
-          }
-        },
-      } : {}),
+      onStep(step, value, outcome) {
+        if (step === 1 || step === 3) {
+          if (!telemetry) return;
+          const rust = telemetry.threshold;
+          rust.ms = (rust.ms ?? 0) + performance.now() - startedAt;
+          if (value) rust.states = (rust.states ?? 0) + value.searchedStates;
+          rust.budgetExhausted ||= outcome === 'BUDGET';
+          rust.completed = outcome === 'EXACT';
+          return;
+        }
+        if (telemetry || cpLimitMs !== null) cpMs += performance.now() - startedAt;
+        emit('cp-end', { kind: outcome });
+        if (!telemetry) return;
+        const cp = telemetry.cpsat;
+        cp.outcome = outcome;
+        cp.ms = cpMs;
+        if (value?.deterministicTime != null) cp.deterministicTime = (cp.deterministicTime ?? 0) + value.deterministicTime;
+      },
     };
     if (batch) {
       const { qualityPending } = batch.submitAuto(job);
       return { qualityPending: qualityPending.then(formatWinner) };
     }
-    const scheduler = new QualityScheduler('auto', signal);
-    const { qualityPending } = scheduler.submit(job);
+    const scheduler = new QualityBatch(1, signal);
+    const { qualityPending } = scheduler.submitAuto(job);
     return scheduler.finish().then(() => qualityPending).then(formatWinner);
 
-    function formatWinner({ result, engine, cpStarted, cpFailure, rustFailure, stallRescued }) {
+    function formatWinner({ result, engine, step, cpFailure, rustFailure }) {
+      const cpStarted = step !== 1;
       const thresholdWon = engine === 'rust';
       const winnerStates = result.searchedStates ?? null;
-      const budgetExhausted = exhaustedStates !== undefined;
       if (telemetry && engine === 'cpsat') Object.assign(telemetry.cpsat, {
         retries: result.retryCount ?? null, retriedStages: result.retriedStages ?? null,
         maxStageDeterministicTime: result.maxStageDeterministicTime ?? null,
       });
       if (trace) emit('engines-reaped', { winner: engine, cpStarted, cpFailure, winnerStates, ms: performance.now() - dispatchedAt });
-      if (telemetry) Object.assign(telemetry.threshold, {
-        started: rustMs !== null, completed: thresholdWon, budgetExhausted, ms: rustMs,
-        states: budgetExhausted ? exhaustedStates : thresholdWon ? winnerStates : null,
-        stallRescued,
-      });
+      if (telemetry) telemetry.step = step;
       return { ...format(result, thresholdWon ? 'threshold' : 'cpsat', probe, cpStarted),
         ...(rustFailure ? { qualityRustFailure: rustFailure } : {}),
         ...(cpFailure ? { qualityCpsatFailure: cpFailure } : {}) };
@@ -219,7 +229,7 @@ async function solveExplicitQuality(coverage, options, { mode, cpLimitMs, emit }
   const payload = prepareQualitySolverInput(coverage, qualityFor, size.count, sizeKeys);
   emit('cp-start', { limitMs: cpLimitMs, explicit: true });
   const { anyTie = true } = options;
-  const engine = startQualityWorker('cpsat', { ...payload, anyTie },
+  const engine = startQualityWorker('cpsat', { ...payload, anyTie, minimumProven: true },
     { limitMs: cpLimitMs, signal, createWorker: options.createQualityWorker });
   let result;
   try {
@@ -251,7 +261,10 @@ function formatTrivialQuality(result, options, structure) {
 }
 
 export function solveOptimalQuality(coverage, options) {
-  const { result: trivial, structure } = inspectTrivialQuality(coverage, options.size.count, options.qualityFor);
+  // The staged Auto path has already checked trivial covers and fixed all singletons.
+  const { result: trivial, structure } = options.originalStructure
+    ? { structure: options.originalStructure }
+    : inspectTrivialQuality(coverage, options.size.count, options.qualityFor);
   if (trivial) return formatTrivialQuality(trivial, options, structure);
   const decision = describeOptimalProbe(options, structure);
   const attachStructure = result => result.qualityPending
@@ -291,7 +304,7 @@ function solveInspectedQuality(coverage, options, decision, structure) {
   // attempt so pathological quality structures can fall back to the
   // sequential-threshold exact prover without sacrificing exactness.
   if (decision.useProbe) {
-    const probeBudget = decision.probeBudget ?? DEFAULT_OPTIMAL_PROBE_TUNING.probeFullBudget;
+    const { probeBudget } = decision;
     emit('probe-start', { stateBudget: probeBudget, reused: integratedProbe != null });
     if (integratedProbe == null) options.emitProgress?.('quality-probe');
     const started = (trace || telemetry) && performance.now();

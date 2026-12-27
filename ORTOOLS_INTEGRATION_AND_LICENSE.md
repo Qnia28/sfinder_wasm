@@ -2,10 +2,9 @@
 
 `sizeSolver` accepts `'auto'` (default), `'rust'`, `'highs'`, or `'cpsat'`, case-insensitively.
 If Rust kernelization solves the cover, `diagnostics.size.resolved === 'kernel'`.
-Otherwise, `'auto'` sends the residual kernel directly to OR-Tools CP-SAT when it
-has at least 200 cases, 112 candidate solutions and 2,200 incidence entries.
-Smaller kernels start in Rust. If Rust cannot prove K within 2,000,000 states,
-CP-SAT takes over the same kernel. Both automatic routes use HiGHS when the
+Otherwise, `'auto'` starts the proof in Rust. If the estimated search is too
+large or Rust reaches 8,000 nodes without proving K, OR-Tools CP-SAT takes
+over the same kernel. The automatic handoff uses HiGHS when the
 runtime lacks CP-SAT support. Solver selection leaves the exact K objective,
 quality hardness classification and bounded quality budgets unchanged.
 
@@ -16,10 +15,13 @@ WASM bridge/API port commit: a16c07886b1db846248a477ed5c06ba93c484493
 (Axelwickm/or-tools-wasm).
 
 Profile: numWorkers=2, subsolvers=['max_lp'], randomSeed=1,
-addZeroHalfCuts=false, useSatInprocessing=false. No built-in time cap
-is imposed in production. Only OPTIMAL with matching objective and lower bound
-is accepted. Selected IDs, forced IDs, uniqueness and all kernel rows are checked.
-A failed proof throws instead of returning an approximate minimalCount.
+addZeroHalfCuts=true, useSatInprocessing=false. No time cap applies unless
+a minimals request sets sizeTimeLimitMs. Only OPTIMAL with matching objective and
+lower bound is accepted. Selected IDs, forced IDs, uniqueness and all kernel rows
+are checked. A failed proof throws instead of returning an approximate minimalCount.
+With sizeTimeLimitMs, if CP-SAT is unavailable, times out or fails, the request
+keeps the Rust cover without starting HiGHS, and minimalCount is null. The
+fallback and error rules below apply to requests without this limit.
 
 Each solve owns a disposable Worker, lazily loads CP-SAT, terminates its
 Emscripten pthreads, and closes the Worker on success/error. Repeated/concurrent

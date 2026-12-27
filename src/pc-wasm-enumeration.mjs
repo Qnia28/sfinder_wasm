@@ -89,11 +89,26 @@ export const enumerationMethods = {
     ));
   },
 
+  firstBoards(board, piece) {
+    const capacity = 4 * 60; // Four orientations per cell at the maximum height.
+    const pointer = wasmU32(this.e.wasm_alloc_u64(capacity));
+    try {
+      const count = this.e.solver_first_boards(this.ptr, board, piece, pointer);
+      return new BigUint64Array(this.e.memory.buffer, pointer, count).slice();
+    } finally {
+      this.e.wasm_dealloc_u64(pointer, capacity);
+    }
+  },
+
+  nodeCount() {
+    return Number(this.e.solver_nodes(this.ptr));
+  },
+
   probeCanPc(board, queue, useHold = true, nodeBudget = 1024) {
-    const before = Number(this.e.solver_nodes(this.ptr));
+    const before = this.nodeCount();
     const status = this.e.solver_probe_can_pc(this.ptr, board, queueBits(queue), queue.length,
       useHold ? 1 : 0, Math.max(0, Math.min(0xffffffff, Math.floor(nodeBudget))));
-    return { completed: status < 2, value: status === 1, nodes: Number(this.e.solver_nodes(this.ptr)) - before };
+    return { completed: status < 2, value: status === 1, nodes: this.nodeCount() - before };
   },
 
   canPcManyScalar(board, queues, useHold = true) {

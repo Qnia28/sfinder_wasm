@@ -1,11 +1,11 @@
 import { solveOptimalQualityAsync } from "./cover-quality-optimal.mjs";
-import { selectSizeSolverFromStats, isHardCoverKernel, coverKernelStats, solveKernelSizeWithRust } from "./cover-size-solver.mjs";
+import { isHardCoverKernel, coverKernelStats, solveKernelSizeWithRust } from "./cover-size-solver.mjs";
 import {isCpsatSupported, solveKernelSizeWithCpsat} from "./cpsat-size-solver.mjs";
 import { assertQualityProvider } from "./pc-wasm-abi.mjs";
 import { solveKernelSizeWithHighs } from './highs-size-solver.mjs';
 import {
   resolvePipelineOptions, selectBoundedBudget, createBoundedTelemetry, createOptimalTelemetry, computeMatrixFeatures,
-  shortcutOptimalTelemetry, allowsSmallCoverShortcut, isOptimalQuality, DOMINANCE_STAGE_LIMITS, AUTO_RUST_SIZE_STATE_BUDGET,
+  shortcutOptimalTelemetry, allowsSmallCoverShortcut, isOptimalQuality, DOMINANCE_STAGE_LIMITS, AUTO_RUST_SIZE_NODE_LIMIT,
 } from './cover-policy.mjs';
 import { prepareCoverageMatrix, buildCoverResult, numericPrepared, numericPacked } from './cover-matrix.mjs';
 import { WasmPcSolver } from './pc-wasm-backend.mjs';
@@ -95,6 +95,8 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
   const usePackedKernel = packed
     && solver instanceof WasmPcSolver
     && solver.kernelizeCover === WasmPcSolver.prototype.kernelizeCover;
+  const { sizeTimeLimitMs } = coverOptions;
+  const deadline = sizeTimeLimitMs === undefined ? null : performance.now() + sizeTimeLimitMs;
   let coverKernel = usePackedKernel
     ? kernelizeCoverPacked(solver, packed, prepared.keys.length)
     : null;
@@ -106,18 +108,18 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
   const kernelStats = coverKernelStats(coverKernel);
   const hardKernel = isHardCoverKernel(kernelStats);
   if (telemetry) telemetry.data.hardKernel = hardKernel;
-  const cpsatAvailable = isCpsatSupported();
-  const resolved = selectSizeSolverFromStats(kernelStats, requestedSizeSolver, { cpsatAvailable });
   let size;
-  if (resolved === "cpsat" || resolved === "highs") {
-    size = await solveExternalSize(coverKernel, resolved, signal);
+  if (kernelStats.cases && (requestedSizeSolver === "cpsat" || requestedSizeSolver === "highs")) {
+    size = await solveExternalSize(coverKernel, requestedSizeSolver, signal);
   } else {
-    const stateBudget = requestedSizeSolver === "auto" ? AUTO_RUST_SIZE_STATE_BUDGET : null;
-    size = solveKernelSizeWithRust(coverKernel, solver, { stateBudget });
+    const stateBudget = requestedSizeSolver === "auto" ? AUTO_RUST_SIZE_NODE_LIMIT : null;
+    size = solveKernelSizeWithRust(coverKernel, solver, { stateBudget, bestEffort: deadline !== null });
     if (size.budgetExceeded) {
       signal?.throwIfAborted();
-      const proof = await solveExternalSize(coverKernel, cpsatAvailable ? "cpsat" : "highs", signal);
-      size = { ...proof, searchedStates: size.searchedStates + (proof.searchedStates ?? 0) };
+      const proof = deadline === null
+        ? await solveExternalSize(coverKernel, isCpsatSupported() ? "cpsat" : "highs", signal)
+        : await tryTimedSizeProof(coverKernel, deadline, signal);
+      if (proof) size = { ...proof, searchedStates: size.searchedStates + (proof.searchedStates ?? 0) };
     }
   }
   const sizeKeys = size.selected.map((id) => prepared.keys[id]);
@@ -125,6 +127,9 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
   telemetry?.end('cover-size', stageStart, { searchedStates: size.searchedStates, keys: sizeKeys });
   signal?.throwIfAborted();
   const coverContext = { size, requestedSizeSolver, kernelStats };
+  const unproven = size.completed === false;
+  const explicitRefine = quality === 'refine';
+  const partial = unproven ? { count: null, sizeLowerBound: size.lowerBound, qualityProven: false } : null;
 
   if (qualityFor === null) {
     return buildCoverResult({
@@ -137,7 +142,8 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
       qualitySearchedStates: 0,
       integratedBudget: null,
       integratedStates: 0,
-      fellBack: false,
+      ...partial,
+      fellBack: unproven && !explicitRefine,
       qualityOutcome: "size-only",
       telemetry: telemetry?.finish('size-only') ?? (telemetryMode ? createOptimalTelemetry(coverOptions) : null),
     }, coverContext);
@@ -147,15 +153,15 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
     const context = { size, sizeKeys, hardKernel, requestedSizeSolver, kernelStats, qualitySolver, emitProgress,
       qualityTuning: coverOptions.qualityTuning, telemetry: telemetryMode };
     if (deferOptimalQuality) return deferOptimalQuality(prepared, context);
-    return solveOptimalQualityAsync(coverage, { ...context, solver, qualityFor, signal, qualityBatch, transferThresholdMatrix });
+    return solveOptimalQualityAsync(coverage, { ...context, solver, qualityFor, signal, qualityBatch, transferThresholdMatrix, prepared });
   }
 
-  const explicitRefine = quality === 'refine';
-  if (explicitRefine || hardKernel) {
+  if (unproven || explicitRefine || hardKernel) {
     emitProgress?.('quality-solve');
     stageStart = telemetry?.begin();
     const refined = refineQuality(solver, prepared, size.selected);
     telemetry?.end('refine', stageStart, { ...refined, keys: refined.selected.map(id => prepared.keys[id]) }, sizeKeys);
+    const outcome = unproven ? "refined-unproven-size" : explicitRefine ? "refined-explicit" : "refined-hard-kernel";
     return buildCoverResult({
       count: size.count,
       keys: refined.selected.map((id) => prepared.keys[id]),
@@ -164,13 +170,14 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
     }, {
       resolvedQualitySolver: "refine-2x2",
       qualityProven: false,
+      ...partial,
       qualitySearchedStates: 0,
       integratedBudget: explicitRefine ? null : budgets.integrated,
       integratedStates: 0,
       fellBack: !explicitRefine,
-      qualityOutcome: explicitRefine ? "refined-explicit" : "refined-hard-kernel",
+      qualityOutcome: outcome,
       qualityRefinementPasses: refined.passes,
-      telemetry: telemetry?.finish(explicitRefine ? 'refined-explicit' : 'refined-hard-kernel') ?? null,
+      telemetry: telemetry?.finish(outcome) ?? null,
     }, coverContext);
   }
 
@@ -186,6 +193,24 @@ export async function solveStagedCoverAsync(coverage, options = {}) {
     });
   } finally {
     releaseProbes();
+  }
+}
+
+async function tryTimedSizeProof(kernel, deadline, signal) {
+  const remaining = Math.floor(deadline - performance.now());
+  if (remaining <= 0 || !isCpsatSupported()) return null;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, remaining);
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    return await solveKernelSizeWithCpsat(kernel, { signal: controller.signal });
+  } catch {
+    // Keep Rust's cover. The caller checks user cancellation after the handoff.
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 

@@ -1,6 +1,6 @@
 import { numericPacked } from './cover-matrix.mjs';
 
-export const AUTO_RUST_SIZE_STATE_BUDGET = 2_000_000;
+export const AUTO_RUST_SIZE_NODE_LIMIT = 8_000;
 export const DEFAULT_OPTIMAL_PROBE_TUNING = Object.freeze({
   probeSlotCutoff: 14, probeHardSlotCutoff: 9, probeFullBudget: 100000, probeSeedBudget: 1000,
 });
@@ -13,7 +13,7 @@ export const DOMINANCE_STAGE_LIMITS = Object.freeze({
 });
 const wide = Object.freeze({ minCases: 200, minSolutions: 112, minEntries: 2200 });
 const large = Object.freeze({ minCases: 650, minSolutions: 105, minEntries: 6000 });
-export const SIZE_SOLVER_THRESHOLDS = Object.freeze({ cpsatMinKernel: wide, hardKernelRules: Object.freeze([wide, large]) });
+export const hardKernelRules = Object.freeze([wide, large]);
 
 const budget = [0, 0xfffffffd], cutoff = [0, 0x7fffffff], depth = [-1, 0x7fffffff];
 const ranges = {
@@ -44,32 +44,6 @@ export function normalizeQualityTuning(value = {}) {
     if (value.thresholdBudget === undefined) resolved.thresholdBudget = scaled(resolved.thresholdBudget, 10);
   }
   return resolved;
-}
-
-const SHORT_RUST_WORK_TARGET = 15_000_000_000;
-const SHORT_RUST_MIN_STATES = 400_000;
-const SHORT_RUST_MAX_STATES = 1_500_000;
-const MEDIUM_RUST_WORK_TARGET = 110_000_000_000;
-const MEDIUM_RUST_MIN_STATES = 400_000;
-const MEDIUM_RUST_MAX_STATES = 3_500_000;
-
-function workBudget(workTarget, entries, minStates, maxStates) {
-  if (entries === 0) return maxStates;
-  return Math.max(minStates, Math.min(maxStates, Math.floor(workTarget / entries)));
-}
-
-export function resolveCpsatHandoff(hardKernel, structure) {
-  const { unforcedCandidates: u, unforcedSlots: d, entries } = structure ?? {};
-  if (!Number.isSafeInteger(u) || u < 0 || !Number.isSafeInteger(d) || d < 0 || d > u ||
-      !Number.isSafeInteger(entries) || entries < 0) {
-    return { tier: 'long-rust', stateBudget: 10_000_000 };
-  }
-  if (u >= 650 && d >= 20) return { tier: 'direct-cpsat', stateBudget: 0 };
-  if (u >= 350 && d >= 28) {
-    return { tier: 'short-rust', stateBudget: workBudget(SHORT_RUST_WORK_TARGET, entries, SHORT_RUST_MIN_STATES, SHORT_RUST_MAX_STATES) };
-  }
-  if (!hardKernel && (d <= 18 || (u < 350 && d < 28))) return { tier: 'long-rust', stateBudget: 10_000_000 };
-  return { tier: 'medium-rust', stateBudget: workBudget(MEDIUM_RUST_WORK_TARGET, entries, MEDIUM_RUST_MIN_STATES, MEDIUM_RUST_MAX_STATES) };
 }
 
 export function normalizeSizeSolver(value = 'auto') {
@@ -208,16 +182,15 @@ export function createBoundedTelemetry(mode, qualityMode) {
 export function createOptimalTelemetry(options, winner = null) {
   const { probeSlotCutoff, probeHardSlotCutoff, probeFullBudget, probeSeedBudget } = { ...DEFAULT_OPTIMAL_PROBE_TUNING, ...options.qualityTuning };
   return {
-    schema: 2, qualityMode: 'optimal', telemetryMode: options.telemetry,
+    schema: 3, qualityMode: 'optimal', telemetryMode: options.telemetry,
     probeTuning: { probeSlotCutoff, probeHardSlotCutoff, probeFullBudget, probeSeedBudget },
     hardKernel: options.hardKernel ?? null,
     matrix: null,
     probe: { used: false, budget: null, completed: false, states: null, ms: null },
-    threshold: { started: false, seedSource: null, states: null, ms: null, completed: false, stateBudget: null, budgetExhausted: false,
-      stallRescued: false },
-    cpsat: { handoffTier: null, started: false, seedSource: null,
-      outcome: null, ms: null, retries: null, retriedStages: null, maxStageDeterministicTime: null },
-    winner, totalMs: 0,
+    threshold: { started: false, seedSource: null, states: null, ms: null, completed: false, budgetExhausted: false },
+    cpsat: { started: false, seedSource: null,
+      outcome: null, ms: null, deterministicTime: null, retries: null, retriedStages: null, maxStageDeterministicTime: null },
+    step: null, winner, totalMs: 0,
   };
 }
 
@@ -247,7 +220,15 @@ export function extractCoverOptions(input = {}) {
   const { telemetry = false } = input;
   if (![false, 'timing', 'trace'].includes(telemetry)) throw new RangeError('telemetry must be false, timing or trace');
   const qualityTuning = normalizeQualityTuning(input.qualityTuning);
-  return { sizeSolver: normalizeSizeSolver(input.sizeSolver), quality, qualitySolver, qualityTuning,
+  const sizeSolver = normalizeSizeSolver(input.sizeSolver);
+  const { sizeTimeLimitMs } = input;
+  if (sizeTimeLimitMs !== undefined) {
+    integer(sizeTimeLimitMs, [1, 0x7fffffff], 'sizeTimeLimitMs');
+    if (sizeSolver !== 'auto' || quality === 'optimal') {
+      throw new RangeError('sizeTimeLimitMs requires sizeSolver="auto" and quality="bounded" or "refine"');
+    }
+  }
+  return { sizeSolver, ...(sizeTimeLimitMs !== undefined ? { sizeTimeLimitMs } : {}), quality, qualitySolver, qualityTuning,
     boundedBudgets: resolveBoundedBudgets(qualityTuning), telemetry, signal: input.signal ?? null };
 }
 

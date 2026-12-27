@@ -653,17 +653,27 @@ impl PcSolver {
         else {
             return FastMap::default();
         };
+        self.reconstruct_compact_orders(initial, &dag, root, initial_cleared)
+    }
+
+    fn reconstruct_compact_orders(
+        &mut self,
+        initial: u64,
+        dag: &FlatDag,
+        root: u32,
+        initial_cleared: u8,
+    ) -> FastMap<CompactSolution, Vec<u64>> {
         let mut solutions: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
         let reconstruction = collect_flat_dag_paths(
             self.height,
             initial,
-            &dag,
+            dag,
             root,
             DagPathState {
                 depth: 0,
                 cleared_rows: initial_cleared,
                 compact: CompactSolution::default(),
-                order_bits: 0,
+                order: 0,
             },
             &mut solutions,
         );
@@ -707,31 +717,9 @@ impl PcSolver {
             }
             self.best_language_fallback = true;
         }
-        let mut solutions: FastMap<CompactSolution, Vec<u64>> = FastMap::default();
-        let stats = collect_flat_dag_paths(
-            self.height,
-            initial,
-            &dag,
-            root,
-            DagPathState {
-                depth: 0,
-                cleared_rows: cleared,
-                compact: CompactSolution::default(),
-                order_bits: 0,
-            },
-            &mut solutions,
-        );
-        self.reconstruction_visits += stats.visits;
-        self.reconstruction_skipped += stats.skipped;
-        solutions
+        self.reconstruct_compact_orders(initial, &dag, root, cleared)
             .into_iter()
-            .map(|(color, mut orders)| {
-                if orders.len() > 1 {
-                    orders.sort_unstable();
-                    orders.dedup();
-                }
-                (color, orders.len().min(u32::MAX as usize) as u32)
-            })
+            .map(|(color, orders)| (color, orders.len().min(u32::MAX as usize) as u32))
             .collect()
     }
 

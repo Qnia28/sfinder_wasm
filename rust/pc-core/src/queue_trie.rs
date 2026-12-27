@@ -94,6 +94,10 @@ impl LanguageCoverageScratch {
 }
 
 impl QueueTrie {
+    pub(crate) fn into_permutation(self) -> Vec<u32> {
+        self.perm
+    }
+
     #[inline]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
@@ -356,38 +360,57 @@ impl QueueTrie {
         }
     }
 
-    // Collect merged disjoint [lo, hi) DFS intervals for a frontier slice into `out`.
-    pub(crate) fn collect_frontier_intervals(
+    // For piece orders only, playing Hold can leave the next piece unread:
+    // a filled Hold + current is equivalent to the same pair at the head of
+    // an unread queue. If both match, either choice leaves the same suffix.
+    // Thus each queue takes exactly one branch, even with repeated pieces.
+    pub(crate) fn advance_order(
         &self,
-        frontier: &[u32],
-        scratch: &mut QueueTrieScratch,
-        raw_intervals: &mut Vec<(u32, u32)>,
-        out: &mut Vec<(u32, u32)>,
+        states: &mut Vec<u32>,
+        parent: std::ops::Range<usize>,
+        wanted: u8,
+        use_hold: bool,
     ) {
-        raw_intervals.clear();
-        let generation = scratch.next_generation();
-        for &state in frontier {
+        for index in parent {
+            let state = states[index];
+            let hold = (state & 7) as u8;
             let pos = state >> 3;
-            let slot = &mut scratch.position_seen[pos as usize];
-            if *slot == generation {
+            if hold == wanted {
+                states.push(Self::normal_state(pos, 7));
                 continue;
             }
-            *slot = generation;
-            let (lo, hi) = self.state_interval(state);
-            if lo < hi {
-                raw_intervals.push((lo, hi));
+            let children = &self.nodes[pos as usize].children;
+            if hold != 7 || !use_hold {
+                let next = children[wanted as usize];
+                if next != NO_TRIE_CHILD {
+                    states.push(Self::normal_state(next, hold));
+                }
+                continue;
+            }
+            // Preserve DFS order and disjoint subtrees for interval merging.
+            for (piece, &first) in children.iter().enumerate() {
+                if first == NO_TRIE_CHILD {
+                    continue;
+                }
+                if piece == wanted as usize {
+                    states.push(Self::normal_state(first, 7));
+                } else {
+                    let second = self.nodes[first as usize].children[wanted as usize];
+                    if second != NO_TRIE_CHILD {
+                        states.push(Self::normal_state(second, piece as u8));
+                    }
+                }
             }
         }
-        if raw_intervals.is_empty() {
-            return;
-        }
-        raw_intervals.sort_unstable_by_key(|&(lo, _)| lo);
-        let mut cur = raw_intervals[0];
-        for &(lo, hi) in &raw_intervals[1..] {
-            if lo <= cur.1 {
-                if hi > cur.1 {
-                    cur.1 = hi;
-                }
+    }
+
+    pub(crate) fn collect_order_intervals(&self, frontier: &[u32], out: &mut Vec<(u32, u32)>) {
+        let mut cur = self.state_interval(frontier[0]);
+        for &state in &frontier[1..] {
+            let (lo, hi) = self.state_interval(state);
+            debug_assert!(cur.1 <= lo);
+            if lo == cur.1 {
+                cur.1 = hi;
             } else {
                 out.push(cur);
                 cur = (lo, hi);

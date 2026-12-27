@@ -1,8 +1,7 @@
-import { boardFromFumenPage } from "./board.mjs";
 import { combineWithIntro, solutionPage } from "./fumen.mjs";
 import { extractCoverOptions } from "./cover-policy.mjs";
-import { expandPatternCasesInternal } from "./pattern.mjs";
-import { decodeAndValidate, decodeSourceFumen, pcCellCounts, validateBooleanOption, validateClearHeight } from "./pc-input.mjs";
+import { expandPatternCasesInternal, parsePattern } from "./pattern.mjs";
+import { decodeAndValidate, pcCellCounts, validateBooleanOption } from "./pc-input.mjs";
 import { calculatePerSaveMinimalsFromBoardAsync } from "./per-save-minimals-core.mjs";
 
 export class PerSaveMinimalsInputError extends Error {
@@ -25,6 +24,7 @@ export async function calculatePerSaveMinimalsFeature(input) {
   const context = decodeAndValidate(sourceFumen, clear);
   const calculation = await calculatePerSaveMinimalsAsync({
     sizeSolver: input.sizeSolver,
+    sizeTimeLimitMs: input.sizeTimeLimitMs,
     quality: input.quality,
     qualitySolver: input.qualitySolver,
     qualityTuning: input.qualityTuning,
@@ -80,17 +80,16 @@ export async function calculatePerSaveMinimalsAsync(input, context) {
   } = input;
   validateBooleanOption("useHold", useHold);
   const coverOptions = extractCoverOptions(input);
-  if (!context) validateClearHeight(clear);
   const geometry = perSaveInputGeometry({ sourceFumen, clear }, context);
-  const queues = expandPatternCasesInternal(pattern);
-  if (queues.length === 0) throw new PerSaveMinimalsInputError('pattern expands to no queues');
-  const badQueue = queues.find(entry => entry.queue.length !== geometry.expectedQueueLength);
-  if (badQueue) {
+  const { depth } = parsePattern(pattern);
+  if (depth !== geometry.expectedQueueLength) {
     throw new PerSaveMinimalsInputError(
       `queue length is incompatible with this board: expected ${geometry.expectedQueueLength} ` +
-      `(${geometry.piecesNeeded} pieces needed + 1 save), got ${badQueue.queue.length}`,
+      `(${geometry.piecesNeeded} pieces needed + 1 save), got ${depth}`,
     );
   }
+  const queues = expandPatternCasesInternal(pattern);
+  if (queues.length === 0) throw new PerSaveMinimalsInputError('pattern expands to no queues');
   return {
     ...await calculatePerSaveMinimalsFromBoardAsync({
       board: geometry.board, queues, solver, useHold,
@@ -117,8 +116,7 @@ function firstPiecePhase(emit) {
 }
 
 export function perSaveInputGeometry({ sourceFumen, clear }, context) {
-  const page = context?.page ?? decodeSourceFumen(sourceFumen)[0];
-  const board = context?.board ?? boardFromFumenPage(page, clear);
+  const { page, board } = context ?? decodeAndValidate(sourceFumen, clear);
   const { occupiedCells, remainingCells, piecesNeeded } = pcCellCounts(board, clear);
   if (remainingCells <= 0) {
     throw new PerSaveMinimalsInputError(

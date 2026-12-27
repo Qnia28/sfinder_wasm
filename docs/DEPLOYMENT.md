@@ -28,8 +28,8 @@ Cross-Origin-Embedder-Policy: require-corp
 
 Assets must be same-origin or satisfy that embedder policy. When JSPI,
 SharedArrayBuffer or cross-origin isolation is unavailable, `sizeSolver: 'auto'`
-uses HiGHS in place of CP-SAT for wide kernels and for kernels Rust could not
-solve within 2,000,000 states. Explicit `sizeSolver: 'cpsat'` reports an
+uses HiGHS in place of CP-SAT for large searches handed off by Rust.
+Explicit `sizeSolver: 'cpsat'` reports an
 unsupported-environment error.
 See [ORTools setup](../ORTOOLS_INTEGRATION_AND_LICENSE.md).
 
@@ -45,13 +45,26 @@ node --experimental-wasm-stack-switching your-script.mjs
 Node does not require browser cross-origin isolation headers. Keep the Node
 ORTools glue and binaries under `src/vendor/ortools/`.
 
+In Node 24, a [V8 bug](https://github.com/nodejs/node/issues/66366) can rarely
+abort a process that starts and stops many WASM Workers, with `SIGTRAP` or an
+error such as `Check failed: jit_page.has_value()`. For large batches of
+`quality: 'optimal'` requests, turn off WebAssembly code collection:
+
+```sh
+node --experimental-wasm-stack-switching --no-wasm-code-gc your-script.mjs
+```
+
+In our tests on Node 24.13.0 this stopped the aborts without a clear change in
+peak memory. V8 then keeps unused compiled code, so watch memory in processes
+that run for a long time.
+
 ## Cancellation and assets
 
 Optimal quality requests can run until a complete proof is found. Use the Worker
 client's `AbortSignal` or `cancel()` to stop a request, and `dispose()` when the
 client is no longer needed.
 
-The PC Worker reuses WASM linear memory. A large search can grow it, and
+The PC and Batch Workers reuse WASM linear memory. A large search can grow it, and
 finishing the request does not shrink it. To release that memory, terminate
 the Worker with `dispose()`, or use `cancel()` to start a fresh Worker while
 keeping the client. Both reject active and queued requests.

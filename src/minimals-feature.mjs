@@ -1,4 +1,3 @@
-import { boardFromFumenPage } from "./board.mjs";
 import { encodePages } from "./fumen.mjs";
 import {
   checkCompactQuality,
@@ -12,7 +11,8 @@ import {
 import { solveStagedCoverAsync } from "./cover-pipeline.mjs";
 import { buildCoverDiagnostics, extractCoverOptions } from "./cover-policy.mjs";
 import { expandPatternCases, expandWorkerPatternCases, normalizeFinderPattern } from "./pattern.mjs";
-import { decodeAndValidate, decodeSourceFumen, validateBooleanOption, withPcPattern } from "./pc-input.mjs";
+import { expandWeightedPrefixes } from "./pattern-prefix-source.mjs";
+import { decodeAndValidate, validateBooleanOption, withPcPattern } from "./pc-input.mjs";
 import { enumerateQueuesCached, canUsePatternEnumeration } from "./pc-enumeration-engine.mjs";
 import {
   compileMinimalsFastSaveFilter,
@@ -34,8 +34,18 @@ export async function calculateMinimalsFeature(input) {
     useHold = true,
   } = input;
   const context = decodeAndValidate(sourceFumen, clear);
+  let weight = 1;
+  const expandCases = (_pattern, piecesNeeded, depth) => {
+    const take = piecesNeeded + (useHold ? 1 : 0);
+    // A save filter also reads the pieces after the PC.
+    if (depth <= take || compileMinimalsSaveFilter(wantedSave)) return expandWorkerPatternCases(pattern);
+    const expanded = expandWeightedPrefixes(pattern, take);
+    weight = expanded.weight;
+    return expanded.queues.map((queue, index) => ({ caseId: `prefix:${index}`, queue }));
+  };
   const calculation = await calculateMinimals({
     sizeSolver: input.sizeSolver,
+    sizeTimeLimitMs: input.sizeTimeLimitMs,
     quality: input.quality,
     qualitySolver: input.qualitySolver,
     qualityTuning: input.qualityTuning,
@@ -48,16 +58,18 @@ export async function calculateMinimalsFeature(input) {
     solver,
     useHold,
     height: clear,
-  }, context, expandWorkerPatternCases);
+  }, context, expandCases);
+  const total = calculation.queues.length * weight;
+  const coverageCounts = calculation.coverageCounts.map(count => count * weight);
   input.emitProgress?.('encode');
   return {
     normalizedPattern: normalizeFinderPattern(pattern),
     pattern,
-    total: calculation.queues.length,
-    success: calculation.success,
-    minimalCount: calculation.minimalCount,
-    coverageCounts: calculation.coverageCounts,
-    fumen: encodeMinimalsFumen(calculation),
+    total,
+    success: calculation.success * weight,
+    ...countFields(input, calculation.minimalCount, calculation),
+    coverageCounts,
+    fumen: encodeMinimalsFumen(calculation, coverageCounts, total),
     qualityProven: calculation.qualityProven,
     diagnostics: calculation.diagnostics,
   };
@@ -75,9 +87,9 @@ export async function calculateMinimals(input, context, expandCases) {
   return finishMinimals(collected, minimal, coverOptions);
 }
 
-export function encodeMinimalsFumen(calculation) {
-  const comments = calculation.coverageCounts.map((count) =>
-    `${(count / calculation.queues.length * 100).toFixed(2)}% (${count}/${calculation.queues.length})`);
+export function encodeMinimalsFumen(calculation, coverageCounts = calculation.coverageCounts, total = calculation.queues.length) {
+  const comments = coverageCounts.map((count) =>
+    `${(count / total * 100).toFixed(2)}% (${count}/${total})`);
   return encodePages(
     calculation.board,
     calculation.solutions,
@@ -93,10 +105,11 @@ function collectMinimals({
   solver,
   useHold = true,
   height = 4,
-}, context, expandCases = expandPatternCases) {
+}, context, expandCases = pattern => expandPatternCases(pattern)) {
   validateBooleanOption("useHold", useHold);
-  const board = context?.board ?? boardFromFumenPage(decodeSourceFumen(sourceFumen)[0], height);
-  const cases = withPcPattern(pattern, { board, clear: height, useHold }, () => expandCases(pattern));
+  const { board } = context ?? decodeAndValidate(sourceFumen, height);
+  const cases = withPcPattern(pattern, { board, clear: height, useHold }, (piecesNeeded, depth) =>
+    expandCases(pattern, piecesNeeded, depth));
   const queues = cases.map((entry) => entry.queue);
   if (canUsePatternEnumeration({ cases, solver })) {
     const compact = solver.enumeratePcPatternCompact(board, queues, useHold);
@@ -208,8 +221,14 @@ export function collectCompactMinimals(compact, cases, wantedSave) {
   return { coverage, qualityIndex, coverageCount, byKey: geometry.byKey };
 }
 
+function countFields(options, minimalCount, { keys, sizeLowerBound }) {
+  if (options.sizeTimeLimitMs === undefined) return { minimalCount };
+  return { minimalCount, coverCount: keys.length, sizeProven: minimalCount !== null,
+    sizeLowerBound: sizeLowerBound ?? minimalCount };
+}
+
 function finishMinimals(collected, minimal, coverOptions) {
-  if (!Number.isFinite(minimal.count) || !minimal.keys.length) {
+  if (!minimal.keys.length) {
     const reason = collected.hadPcSolution && collected.wantedSave
       ? `no PC solutions matched wantedSave (${collected.wantedSave})`
       : "no PC solutions found for the given board and pattern";
@@ -225,9 +244,10 @@ function finishMinimals(collected, minimal, coverOptions) {
     queues,
     get coverage() { return coverage.toMap ? coverage.toMap() : coverage; },
     success: coverage.size,
-    minimalCount: minimal.count,
+    ...countFields(coverOptions, minimal.count, minimal),
     keys,
-    solutions: keys.map((key) => byKey.get(key)),
+    // Cases sharing a drawing can save different pieces; 7 means unassigned.
+    solutions: keys.map((key) => ({ ...byKey.get(key), saved: 7 })),
     coverageCounts: ordered.coverageCounts,
     qualityVector: minimal.qualityVector ?? [],
     qualityProven: minimal.qualityProven ?? true,

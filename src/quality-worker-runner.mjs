@@ -15,7 +15,7 @@ export function prepareQualitySolverInput(coverage, qualityFor, count, seedKeys)
     seedKeys: [...seedKeys], seedIds };
 }
 
-export function startQualityWorker(engine, payload, { limitMs = null, signal = null, createWorker, onHeartbeat = null } = {}) {
+export function startQualityWorker(engine, payload, { limitMs = null, signal = null, createWorker } = {}) {
   let worker, spawning, ended = false, rejectPromise, abort, deadline;
   let termination = Promise.resolve();
   const stop = async reason => {
@@ -35,14 +35,8 @@ export function startQualityWorker(engine, payload, { limitMs = null, signal = n
     const fail = error => { reject(error); void stop(error); };
     const receive = data => {
       if (ended || data.started) return;
-      // A CP heartbeat is progress, never a reply: it must not settle or stop this engine.
-      if (data.heartbeat) {
-        onHeartbeat?.(data.heartbeat);
-        return;
-      }
       if (data.error) reject(Object.assign(new Error(data.error.message), { name: data.error.name ?? 'Error' }));
       else resolve(data.result);
-      // Reclaim a finished/failed CP worker even while Rust keeps searching.
       void stop();
     };
     spawning = (async () => {

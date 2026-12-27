@@ -5,22 +5,22 @@ not a release-history document.
 
 ## Purpose
 
-Minimals always finds the exact minimum number of solutions K. After cover
+By default Minimals proves the exact minimum number of solutions K. After cover
 kernelization, the production solver can prove the remaining cover size with:
 
 - the Rust/WASM cover-size solver; or
-- optimized OR-Tools 9.15 CP-SAT for wide residual kernels or kernels that
-  Rust could not solve within Auto's 2,000,000-state budget; or
+- optimized OR-Tools 9.15 CP-SAT, explicitly or on handoff from Rust; or
 - HiGHS 1.15.1 MIP selected explicitly or as Auto's CP-SAT capability fallback.
 
 `sizeSolver` accepts `'auto'`, `'rust'`, `'highs'`, or `'cpsat'` (case-insensitive values).
 When JSPI, `SharedArrayBuffer`, or browser cross-origin isolation is unavailable,
-`'auto'` uses HiGHS in place of CP-SAT for both wide kernels and handoffs from Rust.
+`'auto'` uses HiGHS in place of CP-SAT when Rust hands off a large search.
 HiGHS is lazy-loaded; deploy its assets for `'auto'`'s fallback even if most users
 can run CP-SAT.
 
 `quality` and `qualitySolver` are independent of `sizeSolver`. They control
-the quality search at size K and never make K approximate.
+the quality search at size K and never make K approximate. With
+`sizeTimeLimitMs`, a request may return without a proven K and never starts HiGHS.
 
 ## Bundled files
 

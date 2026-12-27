@@ -6,7 +6,7 @@ export const PC_INPUT_KEYS = Object.freeze({
   path: keys(),
   chance: keys('outputMode', 'maxBatchPrefixes'),
   saves: keys('wantedSave'),
-  minimals: keys('wantedSave', ...quality),
+  minimals: keys('wantedSave', 'sizeTimeLimitMs', ...quality),
   'per-save-minimals': keys('title', ...quality, 'qualityWorkers'),
   'solve-one': singleQueue,
   'solve-all': singleQueue,

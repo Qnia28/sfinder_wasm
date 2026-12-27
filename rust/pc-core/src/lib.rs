@@ -314,6 +314,21 @@ impl PcSolver {
         let board = normalize_after_placement(initial, self.height);
         self.legal_accept(board).then_some(board)
     }
+
+    /// Distinct post-clear boards in first-placement order.
+    pub fn first_boards(&mut self, initial: u64, piece: Piece) -> Vec<u64> {
+        let Some(board) = self.initial_search_board(initial & board_mask(self.height)) else {
+            return Vec::new();
+        };
+        let mut boards = Vec::new();
+        for placement in self.placement_set(board, piece).placements.iter() {
+            if !boards.contains(&placement.board) {
+                boards.push(placement.board);
+            }
+        }
+        boards
+    }
+
     pub fn legal_count(&self, stage: usize) -> usize {
         self.legal.as_ref().map_or(0, |t| t.count(stage))
     }

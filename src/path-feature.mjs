@@ -1,7 +1,7 @@
-import { boardFromFumenPage } from "./board.mjs";
 import { encodePages } from "./fumen.mjs";
-import { decodeAndValidate, decodeSourceFumen, validateBooleanOption, withPcPattern } from "./pc-input.mjs";
+import { decodeAndValidate, validateBooleanOption, withPcPattern } from "./pc-input.mjs";
 import { expandPattern, expandPatternCases, normalizeFinderPattern } from "./pattern.mjs";
+import { expandWeightedPrefixes } from "./pattern-prefix-source.mjs";
 import { mapQueuesCached } from "./pc-enumeration-engine.mjs";
 import { PC_ROUTING_PROFILES, shouldUsePatternBackend } from "./pc-routing-policy.mjs";
 import { compareStableKeys } from "./pc-wasm-abi.mjs";
@@ -19,8 +19,13 @@ export function calculatePathFeature({
 }) {
   const { board } = decodeAndValidate(sourceFumen, clear);
   validateBooleanOption("useHold", useHold);
-  const queues = withPcPattern(pattern, { board, clear, useHold }, () => expandPattern(pattern));
+  const { queues, weight } = withPcPattern(pattern, { board, clear, useHold }, (piecesNeeded, depth) => {
+    const take = piecesNeeded + (useHold ? 1 : 0);
+    return depth > take ? expandWeightedPrefixes(pattern, take) : { queues: expandPattern(pattern), weight: 1 };
+  });
   const calculation = calculatePathFromQueues({ board, height: clear, queues, solver, useHold });
+  calculation.total *= weight;
+  calculation.coverageCounts = calculation.coverageCounts.map(count => count * weight);
   emitProgress?.('encode');
   return {
     normalizedPattern: normalizeFinderPattern(pattern),
@@ -44,7 +49,7 @@ export function calculatePath({
   tallPatternMinCases,
 }, expandCases = expandPatternCases) {
   validateBooleanOption("useHold", useHold);
-  const initialBoard = board ?? boardFromFumenPage(decodeSourceFumen(sourceFumen)[0], height);
+  const initialBoard = board ?? decodeAndValidate(sourceFumen, height).board;
   const cases = withPcPattern(pattern, { board: initialBoard, clear: height, useHold }, () => expandCases(pattern));
   const queues = cases.map((entry) => entry.queue);
   return calculatePathFromQueues({

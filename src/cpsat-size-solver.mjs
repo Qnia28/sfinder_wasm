@@ -3,7 +3,7 @@ import { deserializeWorkerError, spawnModuleWorker } from './worker-bridge.mjs';
 
 export const CPSAT_SIZE_PARAMETERS = Object.freeze({
   numWorkers: 2, subsolvers: Object.freeze(['max_lp']), randomSeed: 1,
-  addZeroHalfCuts: false, useSatInprocessing: false,
+  addZeroHalfCuts: true, useSatInprocessing: false,
 });
 
 export function isCpsatSupported() {

@@ -71,7 +71,7 @@ TT      one outcome contains two T pieces
 
 ## Minimals (`minimals`)
 
-Finds the exact smallest number `minimalCount` (K) of solutions covering all cases that satisfy the PC/save filter.
+By default, finds the exact smallest number `minimalCount` (K) of solutions covering all cases that satisfy the PC/save filter.
 
 - If none qualify, `Error` starts with `no minimal:`. `no PC solutions found` means the board and pattern had no solution; `no PC solutions matched wantedSave` means the filter removed every solution.
 - Omitted `wantedSave`, `""`, and `"ALL"` mean no save filter (fixed queues without a final bag are allowed).
@@ -79,11 +79,17 @@ Finds the exact smallest number `minimalCount` (K) of solutions covering all cas
 
 ### Cover size and placement quality
 
-`sizeSolver` chooses how to prove K: `'auto'` (default), `'rust'`, `'highs'` or `'cpsat'`. Auto starts in Rust for compact problems. If Rust visits 2,000,000 states without proving K, CP-SAT proves it from the same reduced matrix. Wide matrices go directly to CP-SAT. Auto uses HiGHS in either case when CP-SAT is unavailable. Explicit `'rust'` continues the exact search without a handoff, even after its memo table reaches the approximate 512 MiB limit. This can take a long time.
+`sizeSolver` chooses how to prove K: `'auto'` (default), `'rust'`, `'highs'` or `'cpsat'`. Auto starts in Rust. If the estimated search is too large or Rust visits 8,000 nodes without proving K, CP-SAT proves it from the same reduced matrix. Auto uses HiGHS instead when CP-SAT is unavailable. Explicit `'rust'` continues the exact search without a handoff. This can take a long time.
 
 At that size, `quality: 'bounded'` attempts a quality proof within a budget and refines the cover if needed. Use `'optimal'` when you need a proof, or `'refine'` for local improvement. `qualityProven` tells you whether the cover's placement quality was proved optimal. For example, `{quality: 'optimal', qualitySolver: 'rust'}` requests a Rust-only quality proof without changing how K is found. See the [options and diagnostics](docs/API_REFERENCE.md#minimals).
 
 On 5–6-line boards with many solutions, proving K for `minimals` or `per-save-minimals` can take several minutes or more. Even when K is proved quickly, `'optimal'` can take more than 15 minutes if dozens of solutions still need to be chosen from hundreds of candidates. Use `'bounded'` or `'refine'` to limit time spent on quality. Pass an `AbortSignal` as `signal` in the Worker request options to allow cancellation.
+
+### Accepting a cover before the minimum is proved
+
+For `minimals` with `sizeSolver: 'auto'` and `quality: 'bounded'` or `'refine'`, add `sizeTimeLimitMs: 30000` to give the size solver 30 seconds. The budget starts at matrix reduction. Enumeration and quality are separate, and the initial Rust search can run past the limit. CP-SAT uses any remaining time. A faster machine may finish the proof within the same budget. A longer limit on a large problem can increase memory use by letting CP-SAT run.
+
+With this option, `coverCount` tells you how many solutions you received. They cover every successful case. If `sizeProven` is true, `minimalCount` and `sizeLowerBound` both equal `coverCount`. Otherwise `minimalCount` is `null`, the minimum lies between `sizeLowerBound` and `coverCount`, and only local refinement runs (`qualityProven: false`).
 
 ## Per-save minimals (`per-save-minimals`)
 
@@ -96,7 +102,8 @@ expectedQueueLength = piecesNeeded + 1
 ```
 
 - A single queue can be solved directly in bounded mode or with the automatic or Rust optimal solver when `sizeSolver` is automatic.
-- Pattern inputs share enumeration. For optimal proofs `qualityWorkers` limits workers shared by Rust and CP-SAT: `'auto'` uses half the logical cores (rounded down, 1–4); `1`–`4` adds a cap; `0` processes saves serially with the automatic budget within a save.
+- Pattern inputs share enumeration. For optimal proofs `qualityWorkers` limits workers shared by Rust and CP-SAT: `'auto'` uses half the logical cores (rounded down, 1–4); `1`–`4` adds a cap; `0` processes saves one at a time.
+- Automatic optimal proofs run one engine at a time for each piece. Equally optimal solutions may differ between runs.
 - Each piece's diagnostics live under `results[piece].diagnostics`.
 
 ## Exact single-queue solver
@@ -108,9 +115,9 @@ expectedQueueLength = piecesNeeded + 1
 ## Cover, Cover-percent, and Congruent
 
 - **`cover` (`Jstris 180`):** checks whether the pieces can lock in a playable order. All supported 2–6-line targets fit at most 15 pieces and use `batch_wasm.wasm`. On a single page, every colored cell belongs to a target piece, as in `ezcover`. Mark an existing stack in gray (`X`) or supply a continuous placement history (`spin --split yes`). T-spin modes (`any`/`tsm`, `tss`, `tsd`, `tst`) follow `solution-finder 1.42` minimum-line thresholds.
-- **`cover-percent`:** evaluates each page as a drawing, ranks by PC solve rate on the bottom `clear` rows, and deduplicates identical drawings. Both `queues` and `count` modes allow filled drawings, support valid queues longer than 21 pieces and preserve repeated queue weights.
-- **`congruent` (`TETRIO 180`):** treats colored cells as the fill region (`blueGarbage: true` includes gray/X cells). It searches each page independently and combines the results. Identical solutions on different pages count separately toward `maxSolutions`.
-- **`congruent-cover`:** generates congruent alternatives and then runs Jstris-180 queue coverage (`outputMode`: `'variants'`, `'coverage'`, `'count'`).
+- **`cover-percent`:** evaluates each page as a drawing, ranks by PC solve rate on the bottom `clear` rows, and deduplicates identical drawings. Both `queues` and `count` modes allow filled drawings, support valid queues longer than 21 pieces and preserve repeated queue weights. A drawing's cover rate counts every queue that can build it, whichever way its colors split into pieces, so it can exceed `ezcoverpercent`.
+- **`congruent` (`TETRIO 180`):** treats colored cells as the fill region (`blueGarbage: true` includes gray/X cells). It searches each page independently and combines the results. A drawing whose colors can split into pieces in several ways is one solution. Identical solutions on different pages count separately toward `maxSolutions`.
+- **`congruent-cover`:** generates congruent alternatives and then runs Jstris-180 queue coverage (`outputMode`: `'variants'`, `'coverage'`, `'count'`). Each playable split is a separate entry in `targets`.
 - `congruent` and `congruent-cover` search only pages whose fill count is divisible by four and whose pattern supplies at least `fill / 4` pieces. Zero fill is valid. If no page meets both conditions, the request throws `RangeError`.
 
 ## SFinder options and outputs not supported here

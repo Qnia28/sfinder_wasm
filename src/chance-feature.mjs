@@ -1,4 +1,4 @@
-import { solveQueuesExistence } from "./pc-enumeration-engine.mjs";
+import { createChanceSearch, solveQueuesExistence } from "./pc-enumeration-engine.mjs";
 import { MAX_PATTERN_CASES, PatternExpansionError, parsePattern, expandPattern } from "./pattern.mjs";
 import { decodeAndValidate, validateBooleanOption, validatePcBoardAndPatternDepth, withPcPattern } from "./pc-input.mjs";
 import {
@@ -35,10 +35,11 @@ function calculateChanceQueues({ board, pattern, depth, piecesNeeded, solver, us
   if (source.total > BigInt(MAX_PATTERN_CASES)) throw new PatternExpansionError(MAX_PATTERN_CASES);
   return solver.withProbabilitySession(() => {
     let success = 0;
+    const search = createChanceSearch();
     const failedQueues = [], batch = [];
     function flush() {
       if (!batch.length) return;
-      const solved = solveQueuesExistence({ board, queues: batch.map(entry => entry.queue), solver, useHold });
+      const solved = solveQueuesExistence({ board, queues: batch.map(entry => entry.queue), solver, useHold }, search);
       for (let i = 0; i < batch.length; i++) {
         const entry = batch[i];
         if (solved[i]) success += Number(entry.weight);
@@ -46,7 +47,7 @@ function calculateChanceQueues({ board, pattern, depth, piecesNeeded, solver, us
       }
       batch.length = 0;
     }
-    for (const entry of source.prefixes()) { batch.push(entry); if (batch.length >= 65536) flush(); }
+    for (const entry of source.prefixes()) { batch.push(entry); if (batch.length >= MAX_PATTERN_CASES) flush(); }
     flush();
     const total = Number(source.total);
     return { total, success, failed: failedQueues.length, failedQueues, percent: total ? 100 * success / total : 0 };
@@ -55,12 +56,12 @@ function calculateChanceQueues({ board, pattern, depth, piecesNeeded, solver, us
 
 // Count-only keeps branch multiplicity, and expands at most the prefix that a
 // PC can consume. Suffix permutations contribute exact integer weights.
-export function calculateChanceCount({ sourceFumen, pattern, clear = 4, solver, useHold = true, maxBatchPrefixes = 65536 }) {
+export function calculateChanceCount({ sourceFumen, pattern, clear = 4, solver, useHold = true, maxBatchPrefixes }) {
   const { board } = decodeAndValidate(sourceFumen, clear);
   return calculateChanceCountFromBoard({ board, pattern, clear, solver, useHold, maxBatchPrefixes });
 }
 
-export function calculateChanceCountFromBoard({ board, pattern, clear = 4, solver, useHold = true, maxBatchPrefixes = 65536 }) {
+export function calculateChanceCountFromBoard({ board, pattern, clear = 4, solver, useHold = true, maxBatchPrefixes = MAX_PATTERN_CASES }) {
   validateBooleanOption("useHold", useHold);
   validateMaxBatchPrefixes(maxBatchPrefixes);
   const piecesNeeded = validatePcBoardAndPatternDepth(board, clear, parsePattern(pattern).depth);
@@ -81,9 +82,10 @@ function chanceCountInSession({ board, pattern, piecesNeeded, solver, useHold, m
   let success = 0n;
   let evaluatedPrefixes = 0;
   const batch = new Map();
+  const search = createChanceSearch();
   function evaluate(entries) {
     const queues = [...entries.keys()];
-    const solved = solveQueuesExistence({ board, queues, solver, useHold });
+    const solved = solveQueuesExistence({ board, queues, solver, useHold }, search);
     evaluatedPrefixes += queues.length;
     return { queues, solved };
   }

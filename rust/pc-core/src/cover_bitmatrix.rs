@@ -70,26 +70,6 @@ pub(super) fn is_full(covered: &[u64], full: &[u64]) -> bool {
 }
 
 #[inline]
-pub(super) fn compute_uncovered(covered: &[u64], full: &[u64], out: &mut [u64]) -> usize {
-    let mut rem = 0usize;
-    for ((o, &c), &f) in out.iter_mut().zip(covered).zip(full) {
-        let u = f & !c;
-        *o = u;
-        rem += u.count_ones() as usize;
-    }
-    rem
-}
-
-#[inline]
-pub(super) fn gain_uncovered(coverage: &[u64], uncovered: &[u64]) -> u32 {
-    coverage
-        .iter()
-        .zip(uncovered)
-        .map(|(&s, &u)| (s & u).count_ones())
-        .sum()
-}
-
-#[inline]
 pub(super) fn compute_uncovered_nz(
     covered: &[u64],
     full: &[u64],
@@ -412,31 +392,6 @@ impl StaticCoverModel {
         let end = self.case_offsets[case + 1] as usize;
         &self.case_ids[start..end]
     }
-}
-
-pub(super) fn greedy_cover(full: &[u64], solution_coverage: &FlatBitMatrix) -> Option<Vec<u32>> {
-    let words = full.len();
-    let mut covered = vec![0u64; words];
-    let mut uncovered = vec![0u64; words];
-    let mut selected = Vec::new();
-    while compute_uncovered(&covered, full, &mut uncovered) > 0 {
-        let mut best = None;
-        let mut best_gain = 0u32;
-        for solution in 0..solution_coverage.rows {
-            let current_gain = gain_uncovered(solution_coverage.row(solution), &uncovered);
-            if current_gain > best_gain {
-                best = Some(solution);
-                best_gain = current_gain;
-            }
-        }
-        let solution = best?;
-        if best_gain == 0 {
-            return None;
-        }
-        selected.push(solution as u32);
-        or_into(&mut covered, solution_coverage.row(solution));
-    }
-    Some(selected)
 }
 
 #[inline]

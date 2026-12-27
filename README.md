@@ -6,14 +6,14 @@ without requiring `sfinder.jar`, Python, or a server.
 
 - **License:** Apache-2.0
 - **External npm dependencies:** none
-- **Cover size solvers:** `sizeSolver: 'auto'` uses bundled OR-Tools 9.15 CP-SAT
-  for wide kernels and for compact kernels Rust/WASM cannot solve within
-  2,000,000 states. Bundled HiGHS 1.15.1 MIP is available explicitly and
-  replaces CP-SAT on either route when the runtime lacks CP-SAT support.
+- **Cover size solvers:** `sizeSolver: 'auto'` starts in Rust/WASM and hands
+  large searches to bundled OR-Tools 9.15 CP-SAT based on estimated search
+  size or an 8,000-node cap. Bundled HiGHS 1.15.1 MIP is available explicitly
+  and replaces CP-SAT when the runtime lacks CP-SAT support.
 
 ## Documentation map
 
-- [4.1.0 release notes](RELEASE_NOTES.md) / [Upgrading from 3.3.1](https://github.com/Qnia28/sfinder_wasm/blob/v4.0.0/RELEASE_NOTES.md)
+- [4.2.0 release notes](RELEASE_NOTES.md) / [Upgrading from 3.3.1](https://github.com/Qnia28/sfinder_wasm/blob/v4.0.0/RELEASE_NOTES.md)
 - [한국어 사용자 가이드](SFinder_User_Guide_KO.md) / [English User Guide](SFinder_User_Guide_EN.md)
 - [API Reference](docs/API_REFERENCE.md) — Worker and direct JS API contracts
 - [Save Expressions](docs/SAVE_EXPRESSIONS.md) — grammar and `saves` vs `minimals` semantics
@@ -156,7 +156,11 @@ See [Save Expressions](docs/SAVE_EXPRESSIONS.md) for full grammar and precedence
 
 ## Minimals: cover size and placement quality
 
-`minimalCount` is the proven minimum number of solutions covering every successful case. At that size, `quality: 'bounded'` (default) attempts a proof and refines the cover if needed. Choose `'optimal'` to require a proof, or `'refine'` for local improvement. `qualityProven` reports whether the result has optimal placement quality. Tied covers can differ.
+By default `minimalCount` is the proven minimum number of solutions covering every successful case. At that size, `quality: 'bounded'` (default) attempts a proof and refines the cover if needed. Choose `'optimal'` to require a proof, or `'refine'` for local improvement. `qualityProven` reports whether the result has optimal placement quality. Tied covers can differ.
+
+For `minimals` only, `sizeTimeLimitMs: 30000` gives the size solver 30 seconds starting at matrix reduction. Use it with `sizeSolver: 'auto'` and `quality: 'bounded'` or `'refine'`. If `sizeProven` is false, all successful cases are covered, `minimalCount` is `null` and the minimum lies between `sizeLowerBound` and `coverCount`.
+
+Enumeration and quality are outside the budget, and Rust can overrun it. Machine speed affects proof completion. Longer limits can increase CP-SAT memory use on large inputs.
 
 Use `sizeSolver` to choose the size solver and `qualitySolver` to choose the proof engine for optimal quality. See the [options and diagnostics](docs/API_REFERENCE.md#minimals).
 
@@ -168,7 +172,7 @@ Use `sizeSolver` to choose the size solver and `qualitySolver` to choose the pro
 - **Cover-percent:** computes cover rate and PC solve rate per target drawing,
   including queues longer than 21 pieces.
 - **Congruent / Congruent-cover (`TETRIO 180`):** enumerates alternate piece
-  decompositions of a fill region up to `maxSolutions` emitted rows across pages,
+  decompositions of a fill region up to `maxSolutions` solutions across pages,
   optionally followed by Jstris-180 queue coverage.
 
 ## License and redistribution

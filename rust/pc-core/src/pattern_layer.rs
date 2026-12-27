@@ -153,7 +153,7 @@ impl LayerIndex {
                 self.slots[slot] = self.keys.len() as u32;
                 self.keys.push(key);
                 layer.offsets[board as usize] += 1;
-                nodes.push(FlatDagNode::default());
+                push_dag(nodes, FlatDagNode::default(), max_nodes);
                 return Some(id);
             }
             if self.keys[i as usize] == key {

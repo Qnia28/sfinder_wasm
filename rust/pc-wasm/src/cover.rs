@@ -1,9 +1,10 @@
 use crate::{raw_input_slice, state::WasmSolver};
 use pc_core::cover::{
     BoundedCoverResult, CoverResult, cover_kernel_csr, refine_cover_quality_csr,
-    solve_cover_optimal, solve_cover_size_bounded, solve_quality_integrated_bounded,
-    solve_quality_integrated_dominance_bounded, solve_quality_threshold_bounded,
-    solve_quality_threshold_bounded_with_options, solve_quality_threshold_with_locked_prefix,
+    solve_cover_optimal, solve_cover_size_best_effort, solve_cover_size_bounded,
+    solve_quality_integrated_bounded, solve_quality_integrated_dominance_bounded,
+    solve_quality_threshold_bounded, solve_quality_threshold_bounded_with_options,
+    solve_quality_threshold_with_locked_prefix,
 };
 #[cfg(feature = "research")]
 use pc_core::cover::{
@@ -83,6 +84,7 @@ fn reset_cover_outputs(solver: &mut WasmSolver) {
     solver.cover_selected.clear();
     solver.cover_quality.clear();
     solver.cover_searched_states = 0;
+    solver.cover_lower_bound = 0;
 }
 
 fn store_cover_result(solver: &mut WasmSolver, result: CoverResult) -> u32 {
@@ -288,7 +290,56 @@ pub unsafe extern "C" fn solver_cover_size_bounded(
     ids_ptr: *const u32,
     entry_count: u32,
     solution_count: u32,
-    state_budget: u32,
+    node_limit: u32,
+) -> u32 {
+    unsafe {
+        solve_size(
+            ptr,
+            offsets_ptr,
+            case_count,
+            ids_ptr,
+            entry_count,
+            solution_count,
+            node_limit,
+            false,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solver_cover_size_best_effort(
+    ptr: *mut WasmSolver,
+    offsets_ptr: *const u32,
+    case_count: u32,
+    ids_ptr: *const u32,
+    entry_count: u32,
+    solution_count: u32,
+    node_limit: u32,
+) -> u32 {
+    unsafe {
+        solve_size(
+            ptr,
+            offsets_ptr,
+            case_count,
+            ids_ptr,
+            entry_count,
+            solution_count,
+            node_limit,
+            true,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn solve_size(
+    ptr: *mut WasmSolver,
+    offsets_ptr: *const u32,
+    case_count: u32,
+    ids_ptr: *const u32,
+    entry_count: u32,
+    solution_count: u32,
+    node_limit: u32,
+    best_effort: bool,
 ) -> u32 {
     if ptr.is_null() {
         return COVER_ERROR;
@@ -307,11 +358,30 @@ pub unsafe extern "C" fn solver_cover_size_bounded(
     };
     let solver = unsafe { &mut *ptr };
     reset_cover_outputs(solver);
-    let budget = (state_budget != 0).then_some(u64::from(state_budget));
+    // Zero disables both the node cap and the estimated-work handoff.
+    let budget = (node_limit != 0).then_some(u64::from(node_limit));
+    if best_effort {
+        let Some((result, lower_bound)) =
+            solve_cover_size_best_effort(&cases, solution_count as usize, budget)
+        else {
+            return COVER_ERROR;
+        };
+        solver.cover_lower_bound = lower_bound as u32;
+        return store_cover_result(solver, result);
+    }
     let Some(result) = solve_cover_size_bounded(&cases, solution_count as usize, budget) else {
         return COVER_ERROR;
     };
     store_bounded_result(solver, result)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solver_cover_lower_bound(ptr: *const WasmSolver) -> u32 {
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { &*ptr }.cover_lower_bound
+    }
 }
 
 #[unsafe(no_mangle)]

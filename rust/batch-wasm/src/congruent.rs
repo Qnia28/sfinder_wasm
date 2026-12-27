@@ -467,6 +467,44 @@ fn components_divisible_by_four(mut remaining: u64, extra_neighbors: &impl Fn(u6
     true
 }
 
+struct AcceptedTilings {
+    drawings: FastSet<[u64; 7]>,
+    partitions: Vec<CongruentSolution>,
+    limit: usize,
+}
+
+impl AcceptedTilings {
+    fn new(limit: usize) -> Self {
+        Self {
+            drawings: FastSet::default(),
+            partitions: Vec::new(),
+            limit,
+        }
+    }
+
+    fn over_limit(&self) -> bool {
+        self.drawings.len() > self.limit
+    }
+
+    fn record(&mut self, operations: &[BatchOperation], orders: Vec<u64>) {
+        if orders.is_empty() {
+            return;
+        }
+        // The limit counts drawings, but each partition has its own playable orders.
+        let mut key = [0u64; 7];
+        for op in operations {
+            key[op.piece as usize] |= op.mask;
+        }
+        self.drawings.insert(key);
+        if !self.over_limit() {
+            self.partitions.push(CongruentSolution {
+                operations: operations.to_vec(),
+                orders,
+            });
+        }
+    }
+}
+
 struct CongruentSearch {
     base: u64,
     height: u8,
@@ -481,10 +519,7 @@ struct CongruentSearch {
     candidate_counts: [u16; 60],
     undo: Vec<usize>,
     negative: FastSet<(u64, u32)>,
-    seen: FastSet<[u64; 7]>,
-    out: Vec<CongruentSolution>,
-    limit: usize,
-    limit_hit: bool,
+    accepted: AcceptedTilings,
 }
 
 impl CongruentSearch {
@@ -527,13 +562,6 @@ impl CongruentSearch {
         extra_neighbors: &impl Fn(u64) -> u64,
     ) -> bool {
         if rem == 0 {
-            let mut key = [0u64; 7];
-            for op in operations.iter() {
-                key[op.piece as usize] |= op.mask;
-            }
-            if !self.seen.insert(key) {
-                return true;
-            }
             let orders = valid_orders_for_tiling(
                 self.base,
                 operations,
@@ -541,16 +569,7 @@ impl CongruentSearch {
                 self.height,
                 self.physics,
             );
-            if !orders.is_empty() {
-                if self.out.len() == self.limit {
-                    self.limit_hit = true;
-                    return true;
-                }
-                self.out.push(CongruentSolution {
-                    operations: operations.clone(),
-                    orders,
-                });
-            }
+            self.accepted.record(operations, orders);
             return true;
         }
         let key = (rem, packed_counts);
@@ -618,7 +637,7 @@ impl CongruentSearch {
             }
             self.roots.restore(root_checkpoint);
             counts[piece] -= 1;
-            if self.limit_hit {
+            if self.accepted.over_limit() {
                 return true;
             }
         }
@@ -724,10 +743,7 @@ pub(crate) fn run_congruent(
         by_piece,
         undo: Vec::new(),
         negative: FastSet::default(),
-        seen: FastSet::default(),
-        out: Vec::new(),
-        limit: max_solutions,
-        limit_hit: false,
+        accepted: AcceptedTilings::new(max_solutions),
     };
     #[cfg(feature = "research")]
     {
@@ -744,10 +760,10 @@ pub(crate) fn run_congruent(
     {
         ws.research.order_fallback = search.queue_cache.order_fallback;
     }
-    if search.limit_hit {
+    if search.accepted.over_limit() {
         return false;
     }
-    ws.congruent = search.out;
+    ws.congruent = search.accepted.partitions;
     true
 }
 
@@ -759,10 +775,7 @@ struct ScalarCongruentSearch {
     multiset_roots: Vec<u32>,
     max_counts: [u8; 7],
     by_cell: [Vec<BatchOperation>; 60],
-    seen: FastSet<[u64; 7]>,
-    out: Vec<CongruentSolution>,
-    limit: usize,
-    limit_hit: bool,
+    accepted: AcceptedTilings,
 }
 
 impl ScalarCongruentSearch {
@@ -776,13 +789,6 @@ impl ScalarCongruentSearch {
             return;
         }
         if rem == 0 {
-            let mut key = [0u64; 7];
-            for op in operations.iter() {
-                key[op.piece as usize] |= op.mask;
-            }
-            if !self.seen.insert(key) {
-                return;
-            }
             let orders = valid_orders_for_tiling(
                 self.base,
                 operations,
@@ -790,16 +796,7 @@ impl ScalarCongruentSearch {
                 self.height,
                 self.physics,
             );
-            if !orders.is_empty() {
-                if self.out.len() == self.limit {
-                    self.limit_hit = true;
-                    return;
-                }
-                self.out.push(CongruentSolution {
-                    operations: operations.clone(),
-                    orders,
-                });
-            }
+            self.accepted.record(operations, orders);
             return;
         }
 
@@ -846,7 +843,7 @@ impl ScalarCongruentSearch {
             self.recurse(rem ^ op.mask, operations, counts);
             operations.pop();
             counts[op.piece as usize] -= 1;
-            if self.limit_hit {
+            if self.accepted.over_limit() {
                 return;
             }
         }
@@ -890,10 +887,7 @@ fn run_congruent_scalar(
         .collect(),
         max_counts,
         by_cell,
-        seen: FastSet::default(),
-        out: Vec::new(),
-        limit: max_solutions,
-        limit_hit: false,
+        accepted: AcceptedTilings::new(max_solutions),
     };
     #[cfg(feature = "research")]
     {
@@ -905,16 +899,35 @@ fn run_congruent_scalar(
     {
         ws.research.order_fallback = search.queue_cache.order_fallback;
     }
-    if search.limit_hit {
+    if search.accepted.over_limit() {
         return false;
     }
-    ws.congruent = search.out;
+    ws.congruent = search.accepted.partitions;
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_valid_drawings_consume_the_limit_or_retain_keys() {
+        let mut accepted = AcceptedTilings::new(1);
+        let op = |mask| BatchOperation {
+            piece: Piece::I,
+            mask,
+        };
+        accepted.record(&[op(15)], vec![]);
+        assert!(accepted.drawings.is_empty());
+        let column = 1u64 | (1 << 10) | (1 << 20) | (1 << 30);
+        accepted.record(&[0, 10, 20, 30].map(|shift| op(15u64 << shift)), vec![0]);
+        accepted.record(&[0, 1, 2, 3].map(|shift| op(column << shift)), vec![0]);
+        assert!(!accepted.over_limit());
+        assert_eq!(accepted.partitions.len(), 2);
+        accepted.record(&[op(15)], vec![0]);
+        assert!(accepted.over_limit());
+        assert_eq!(accepted.partitions.len(), 2);
+    }
 
     #[test]
     fn splits_require_every_row_in_each_gap_to_be_clearable() {

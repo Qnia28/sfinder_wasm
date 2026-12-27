@@ -1,192 +1,14 @@
-use crate::FastMap;
-
-use super::bitmatrix::{
-    StaticCoverModel, compute_uncovered_nz, first_uncovered_case_nz, gain_uncovered_nz,
-    greedy_cover, is_full, lower_bound_prunes, minimal_row_indices_u32, or_copy_into,
-};
+use super::bitmatrix::minimal_row_indices_u32;
 use super::{BoundedCoverResult, CoverResult};
 
-pub(super) const DEFAULT_MAX_SIZE_MEMO_BYTES: usize = 512 * 1024 * 1024;
-const MAX_HASH_TABLE_ALLOC_BYTES: u64 = 1024 * 1024 * 1024;
+#[path = "cover_size_heuristics.rs"]
+mod heuristics;
 
-// wasm32 dlmalloc rounds a request plus one header word to an 8-byte boundary.
-fn key_alloc_bytes(words: usize) -> u64 {
-    ((words as u64 * 8 + 11) & !7).max(16)
-}
+// Prices are clamped to [0, 1]. Even summing one price per CSR entry
+// (u32 offsets) takes at most 56 bits, including negative reduced costs.
+const ONE: i64 = 1 << 24;
+const CORE_ROWS: usize = 120;
 
-fn buckets_for_capacity(capacity: usize) -> u64 {
-    match capacity {
-        0 => 0,
-        1..=3 => 4,
-        4..=7 => 8,
-        _ => (capacity as u64 * 8 / 7).next_power_of_two(),
-    }
-}
-
-fn table_alloc_bytes(buckets: u64) -> u64 {
-    if buckets == 0 {
-        return 0;
-    }
-    // One control byte per bucket and a trailing wasm32 control group.
-    buckets * (size_of::<(Vec<u64>, usize)>() as u64 + 1) + 8
-}
-
-pub(super) struct SizeSearch<'a> {
-    covered_buffers: Vec<Vec<u64>>,
-    branches_scratch: Vec<(u32, u32)>,
-    nz_scratch: Vec<usize>,
-    model: &'a StaticCoverModel,
-    pub(super) best_count: usize,
-    best_selected: Vec<u32>,
-    pub(super) best_depth_by_covered: FastMap<Vec<u64>, usize>,
-    pub(super) searched_states: u64,
-    state_budget: Option<u64>,
-    budget_exceeded: bool,
-    max_memo_bytes: usize,
-    pub(super) memo_full: bool,
-}
-
-impl<'a> SizeSearch<'a> {
-    pub(super) fn new(
-        model: &'a StaticCoverModel,
-        best_selected: Vec<u32>,
-        state_budget: Option<u64>,
-        max_memo_bytes: usize,
-    ) -> Self {
-        Self {
-            covered_buffers: Vec::new(),
-            branches_scratch: Vec::new(),
-            nz_scratch: Vec::new(),
-            model,
-            best_count: best_selected.len(),
-            best_selected,
-            best_depth_by_covered: FastMap::default(),
-            searched_states: 0,
-            state_budget,
-            budget_exceeded: false,
-            max_memo_bytes,
-            memo_full: false,
-        }
-    }
-
-    fn can_insert_memo(&self) -> bool {
-        let len = self.best_depth_by_covered.len();
-        let capacity = self.best_depth_by_covered.capacity();
-        let buckets = buckets_for_capacity(capacity);
-        let keys = (len as u64 + 1) * key_alloc_bytes(self.model.full.len());
-        let current = keys + table_alloc_bytes(buckets);
-        if len < capacity {
-            return current <= self.max_memo_bytes as u64;
-        }
-        // Rehashing keeps both tables alive, but moves the keys without cloning them.
-        let next = table_alloc_bytes((buckets * 2).max(4));
-        next <= MAX_HASH_TABLE_ALLOC_BYTES && current + next <= self.max_memo_bytes as u64
-    }
-
-    pub(super) fn run(&mut self, covered: &[u64], selected: &mut Vec<u32>) {
-        if self.budget_exceeded {
-            return;
-        }
-        if let Some(limit) = self.state_budget
-            && self.searched_states >= limit
-        {
-            self.budget_exceeded = true;
-            return;
-        }
-        self.searched_states += 1;
-        let depth = selected.len();
-        if is_full(covered, &self.model.full) {
-            if depth < self.best_count {
-                self.best_count = depth;
-                self.best_selected.clear();
-                self.best_selected.extend_from_slice(selected);
-                self.best_selected.sort_unstable();
-            }
-            return;
-        }
-        if depth >= self.best_count {
-            return;
-        }
-        if let Some(previous) = self.best_depth_by_covered.get_mut(covered) {
-            if *previous <= depth {
-                return;
-            }
-            *previous = depth;
-        } else if !self.memo_full {
-            if self.can_insert_memo() {
-                self.best_depth_by_covered.insert(covered.to_vec(), depth);
-            } else {
-                // Losing a memo entry only costs repeat work; it cannot prove a bound.
-                self.memo_full = true;
-            }
-        }
-
-        let mut uncovered = self.covered_buffers.pop().unwrap_or_default();
-        uncovered.resize(self.model.full.len(), 0);
-        let nz_start = self.nz_scratch.len();
-        let remaining = compute_uncovered_nz(
-            covered,
-            &self.model.full,
-            &mut uncovered,
-            &mut self.nz_scratch,
-        );
-        let nz = &self.nz_scratch[nz_start..];
-        let Some(case) = first_uncovered_case_nz(&uncovered, nz) else {
-            self.nz_scratch.truncate(nz_start);
-            self.covered_buffers.push(uncovered);
-            return;
-        };
-        let case_cands = self.model.case_slice(case);
-        let max_slots = self.best_count.saturating_sub(1).saturating_sub(depth);
-        if lower_bound_prunes(
-            &uncovered,
-            nz,
-            remaining,
-            max_slots,
-            case_cands,
-            &self.model.solution_coverage,
-            &self.model.candidates_by_size,
-        ) {
-            self.nz_scratch.truncate(nz_start);
-            self.covered_buffers.push(uncovered);
-            return;
-        }
-
-        let b_start = self.branches_scratch.len();
-        for &solution in case_cands {
-            let g = gain_uncovered_nz(
-                self.model.solution_coverage.row(solution as usize),
-                &uncovered,
-                nz,
-            );
-            self.branches_scratch.push((solution, g));
-        }
-        self.nz_scratch.truncate(nz_start);
-        self.covered_buffers.push(uncovered);
-        self.branches_scratch[b_start..].sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-
-        let b_end = self.branches_scratch.len();
-        for idx in b_start..b_end {
-            let solution = self.branches_scratch[idx].0;
-            let mut next = self.covered_buffers.pop().unwrap_or_default();
-            or_copy_into(
-                &mut next,
-                covered,
-                self.model.solution_coverage.row(solution as usize),
-            );
-            selected.push(solution);
-            self.run(&next, selected);
-            self.covered_buffers.push(next);
-            selected.pop();
-            if self.budget_exceeded {
-                break;
-            }
-        }
-        self.branches_scratch.truncate(b_start);
-    }
-}
-
-/// Exact minimum-size set cover without quality enumeration.
 pub fn solve_cover_size(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
@@ -202,64 +24,585 @@ pub fn solve_cover_size_bounded(
     solution_count: usize,
     state_budget: Option<u64>,
 ) -> Option<BoundedCoverResult> {
-    solve_cover_size_with_limits(
-        raw_cases,
-        solution_count,
-        state_budget,
-        DEFAULT_MAX_SIZE_MEMO_BYTES,
-    )
+    let rows = size_rows(raw_cases, solution_count)?;
+    let active = minimal_row_indices_u32(&rows, solution_count);
+    search(&rows, active, solution_count, state_budget)
 }
 
-pub(super) fn solve_cover_size_with_limits(
+pub fn solve_cover_size_best_effort(
     raw_cases: &[Vec<(u32, u32)>],
     solution_count: usize,
     state_budget: Option<u64>,
-    max_memo_bytes: usize,
-) -> Option<BoundedCoverResult> {
-    if raw_cases.is_empty() {
-        return Some(BoundedCoverResult::Proven(CoverResult {
-            selected: Vec::new(),
-            quality: Vec::new(),
-            searched_states: 0,
-        }));
-    }
-    if solution_count == 0 || raw_cases.iter().any(Vec::is_empty) {
-        return None;
-    }
+) -> Option<(CoverResult, usize)> {
+    let rows = size_rows(raw_cases, solution_count)?;
+    let active = minimal_row_indices_u32(&rows, solution_count);
+    let outcome = run_search(&rows, active, solution_count, state_budget, true)?;
+    Some((outcome.result, outcome.lower_bound))
+}
 
-    let mut id_rows = Vec::with_capacity(raw_cases.len());
+fn size_rows(raw_cases: &[Vec<(u32, u32)>], solution_count: usize) -> Option<Vec<Vec<u32>>> {
+    let mut rows = Vec::with_capacity(raw_cases.len());
     for case in raw_cases {
-        let mut ids: Vec<u32> = case.iter().map(|&(solution, _)| solution).collect();
+        let mut ids: Vec<_> = case.iter().map(|&(id, _)| id).collect();
         ids.sort_unstable();
         ids.dedup();
-        if ids
-            .iter()
-            .any(|&solution| solution as usize >= solution_count)
-            || ids.is_empty()
-        {
+        if *ids.last()? as usize >= solution_count {
             return None;
         }
-        id_rows.push(ids);
+        rows.push(ids);
     }
+    Some(rows)
+}
 
-    let kept = minimal_row_indices_u32(&id_rows, solution_count);
-    let case_candidates: Vec<Vec<u32>> = kept.into_iter().map(|i| id_rows[i].clone()).collect();
-    let model = StaticCoverModel::from_case_candidates(case_candidates, solution_count);
+pub(super) fn search(
+    rows: &[Vec<u32>],
+    active: Vec<usize>,
+    columns: usize,
+    budget: Option<u64>,
+) -> Option<BoundedCoverResult> {
+    let outcome = run_search(rows, active, columns, budget, false)?;
+    Some(if outcome.complete {
+        BoundedCoverResult::Proven(outcome.result)
+    } else {
+        BoundedCoverResult::BudgetExceeded(outcome.result)
+    })
+}
 
-    let mut greedy = greedy_cover(&model.full, &model.solution_coverage)?;
-    greedy.sort_unstable();
-    let mut search = SizeSearch::new(&model, greedy, state_budget, max_memo_bytes);
-    search.run(&vec![0u64; model.full.len()], &mut Vec::new());
-    if search.budget_exceeded {
-        return Some(BoundedCoverResult::BudgetExceeded(CoverResult {
-            selected: Vec::new(),
-            quality: Vec::new(),
-            searched_states: search.searched_states,
-        }));
-    }
-    Some(BoundedCoverResult::Proven(CoverResult {
-        selected: search.best_selected,
+struct SizeOutcome {
+    result: CoverResult,
+    complete: bool,
+    lower_bound: usize,
+}
+
+fn run_search(
+    rows: &[Vec<u32>],
+    active: Vec<usize>,
+    columns: usize,
+    budget: Option<u64>,
+    best_effort: bool,
+) -> Option<SizeOutcome> {
+    let mut result = CoverResult {
+        selected: Vec::new(),
         quality: Vec::new(),
-        searched_states: search.searched_states,
-    }))
+        searched_states: 0,
+    };
+    if rows.is_empty() {
+        return Some(SizeOutcome {
+            result,
+            complete: true,
+            lower_bound: 0,
+        });
+    }
+    let mut incidence = vec![Vec::new(); columns];
+    for &i in &active {
+        for &id in &rows[i] {
+            incidence[id as usize].push(i);
+        }
+    }
+    let entries = incidence.iter().map(Vec::len).sum::<usize>();
+    let mut search = Search {
+        rows,
+        dual: Dual::new(columns),
+        best: Incumbent {
+            count: columns + 1,
+            selected: Vec::new(),
+        },
+        nodes: 0,
+        finished: 0.0,
+        budget,
+        // Scale the initial work by incidence count, not elapsed time.
+        first_check: (3_000_000 / entries).clamp(1, 200) as u64,
+        root_iterations: if best_effort {
+            (10_000_000_000u64 / entries as u64).clamp(100, 2000) as usize
+        } else {
+            (30_000_000 / entries).clamp(1, 2000)
+        },
+        local_steps: if best_effort { 10_000 } else { 1_000 },
+        root_lower_bound: 0,
+    };
+    let complete = search.visit(Node::root(rows, active, &incidence), 1.0);
+    result.searched_states = search.nodes;
+    if complete || best_effort {
+        result.selected = search.best.validate(rows, columns)?;
+    }
+    // Root fixings preserve only covers strictly smaller than the incumbent.
+    let lower_bound = if complete {
+        result.selected.len()
+    } else {
+        search.root_lower_bound.min(result.selected.len())
+    };
+    Some(SizeOutcome {
+        result,
+        complete,
+        lower_bound,
+    })
+}
+
+struct Incumbent {
+    count: usize,
+    selected: Vec<u32>,
+}
+
+impl Incumbent {
+    fn validate(mut self, rows: &[Vec<u32>], columns: usize) -> Option<Vec<u32>> {
+        self.selected.sort_unstable();
+        self.selected.dedup();
+        if self.selected.len() != self.count {
+            return None;
+        }
+        let mut chosen = vec![false; columns];
+        for &id in &self.selected {
+            chosen[id as usize] = true;
+        }
+        rows.iter()
+            .all(|row| row.iter().any(|&id| chosen[id as usize]))
+            .then_some(self.selected)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Decision {
+    Free,
+    Excluded,
+    Selected,
+}
+
+#[derive(Clone)]
+struct Node<'a> {
+    incidence: &'a [Vec<usize>],
+    // -1 is covered; 0 is uncovered and infeasible.
+    remaining: Vec<i32>,
+    active: Vec<usize>,
+    prices: Vec<i64>,
+    decisions: Vec<Decision>,
+    selected: Vec<u32>,
+}
+
+impl<'a> Node<'a> {
+    fn root(rows: &[Vec<u32>], active: Vec<usize>, incidence: &'a [Vec<usize>]) -> Self {
+        let prices = active
+            .iter()
+            .map(|&i| {
+                let degree = rows[i]
+                    .iter()
+                    .map(|&id| incidence[id as usize].len() as i64)
+                    .max()
+                    .unwrap();
+                (ONE + degree / 2) / degree
+            })
+            .collect();
+        Self {
+            incidence,
+            remaining: rows.iter().map(|row| row.len() as i32).collect(),
+            active,
+            prices,
+            decisions: vec![Decision::Free; incidence.len()],
+            selected: Vec::new(),
+        }
+    }
+
+    fn select(&mut self, id: u32) {
+        self.decisions[id as usize] = Decision::Selected;
+        self.selected.push(id);
+        for &i in &self.incidence[id as usize] {
+            self.remaining[i] = -1;
+        }
+    }
+
+    fn exclude(&mut self, id: u32) {
+        self.decisions[id as usize] = Decision::Excluded;
+        for &i in &self.incidence[id as usize] {
+            if self.remaining[i] > 0 {
+                self.remaining[i] -= 1;
+            }
+        }
+    }
+
+    fn target(&self, best: &Incumbent) -> i64 {
+        (best.count as i64 - 1 - self.selected.len() as i64) * ONE
+    }
+
+    fn compact(&mut self, rows: &[Vec<u32>], best: &Incumbent) -> Option<()> {
+        for pos in 0..self.active.len() {
+            let i = self.active[pos];
+            match self.remaining[i] {
+                0 => return None,
+                1 => {
+                    let &id = rows[i]
+                        .iter()
+                        .find(|&&id| self.decisions[id as usize] == Decision::Free)?;
+                    self.select(id);
+                }
+                _ => (),
+            }
+        }
+        let mut kept = 0;
+        for pos in 0..self.active.len() {
+            let i = self.active[pos];
+            if self.remaining[i] > 0 {
+                self.active[kept] = i;
+                self.prices[kept] = self.prices[pos];
+                kept += 1;
+            }
+        }
+        self.active.truncate(kept);
+        self.prices.truncate(kept);
+        (self.selected.len() < best.count).then_some(())
+    }
+}
+
+// Only the current node needs a compact matrix. Ancestors retain row indices,
+// prices and decisions, not the candidate lists or their transpose.
+#[derive(Default)]
+struct Matrix {
+    offsets: Vec<usize>,
+    ids: Vec<u32>,
+}
+
+impl Matrix {
+    fn row(&self, i: usize) -> &[u32] {
+        &self.ids[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
+struct Search<'a> {
+    rows: &'a [Vec<u32>],
+    dual: Dual,
+    best: Incumbent,
+    nodes: u64,
+    finished: f64,
+    budget: Option<u64>,
+    first_check: u64,
+    root_iterations: usize,
+    local_steps: u32,
+    root_lower_bound: usize,
+}
+
+struct Branch {
+    id: u32,
+    bound: i64,
+    weight: f64,
+}
+
+impl Search<'_> {
+    fn visit(&mut self, node: Node, weight: f64) -> bool {
+        if let Some(limit) = self.budget {
+            let estimate_limit = if self.nodes < 1000 {
+                10_000_000.0
+            } else {
+                300_000.0
+            };
+            if self.nodes >= limit
+                || (self.nodes >= self.first_check
+                    && self.nodes as f64 > estimate_limit * self.finished)
+            {
+                return false;
+            }
+        }
+        self.nodes += 1;
+        let finished = self.finished + weight;
+        if !self.explore(node, weight) {
+            return false;
+        }
+        self.finished = finished;
+        true
+    }
+
+    fn explore(&mut self, mut node: Node, weight: f64) -> bool {
+        let root = self.nodes == 1;
+        let Some(bound) = self.bound(&mut node, root) else {
+            return true;
+        };
+        if node.active.is_empty() {
+            self.best.count = node.selected.len();
+            self.best.selected = node.selected;
+            return true;
+        }
+        if root {
+            heuristics::local_search(
+                &node,
+                &self.dual.rows,
+                &self.dual.columns,
+                &mut self.best,
+                self.local_steps,
+            );
+        }
+        let target = node.target(&self.best);
+        if target <= 0 || bound > target {
+            return true;
+        }
+        let branches = self.branches(&node, bound, target);
+        let total: f64 = branches.iter().map(|b| b.weight).sum();
+        for branch in branches {
+            if branch.bound <= node.target(&self.best) {
+                let mut child = node.clone();
+                child.select(branch.id);
+                if !self.visit(child, weight * branch.weight / total) {
+                    return false;
+                }
+            }
+            node.exclude(branch.id);
+        }
+        true
+    }
+
+    fn branches(&self, node: &Node, bound: i64, target: i64) -> Vec<Branch> {
+        let &row = node
+            .active
+            .iter()
+            .min_by_key(|&&i| node.remaining[i])
+            .unwrap();
+        let mut ids: Vec<_> = self.rows[row]
+            .iter()
+            .copied()
+            .filter(|&id| node.decisions[id as usize] == Decision::Free)
+            .collect();
+        let dual = &self.dual;
+        // Reduced cost minus 0.01 times the fraction of relaxed covers using it.
+        ids.sort_unstable_by_key(|&id| {
+            let j = id as usize;
+            dual.best_costs[j] as i128 * 100 * dual.iterations as i128
+                - (ONE * dual.frequency[j]) as i128
+        });
+        let mut base = bound;
+        let mut branches = Vec::with_capacity(ids.len());
+        for id in ids {
+            let cost = dual.best_costs[id as usize];
+            let child_bound = base + cost.max(0);
+            let weight = if child_bound <= target {
+                ((bound - child_bound) as f64 * (2.5 / ONE as f64)).exp()
+            } else {
+                0.0
+            };
+            branches.push(Branch {
+                id,
+                bound: child_bound,
+                weight,
+            });
+            // Later siblings must pay for excluding this candidate.
+            base += (-cost).max(0);
+        }
+        branches
+    }
+
+    fn bound(&mut self, node: &mut Node, root: bool) -> Option<i64> {
+        let dual = &mut self.dual;
+        node.compact(self.rows, &self.best)?;
+        if node.active.is_empty() {
+            return Some(0);
+        }
+        dual.load(node, self.rows, root);
+        dual.frequency.fill(0);
+        let mut factor = if root { 1.0 } else { 0.5 };
+        let mut stalled = 0;
+        let limit = if root { self.root_iterations } else { 100 };
+        for iteration in 1..=limit {
+            dual.iterations = iteration as i64;
+            let lower = dual.evaluate();
+            if root {
+                let bound = node.selected.len() + ((lower.max(0) + ONE - 1) / ONE) as usize;
+                self.root_lower_bound = self.root_lower_bound.max(bound);
+            }
+            if lower > node.target(&self.best) {
+                return None;
+            }
+            if lower > dual.best + ONE / 500 {
+                stalled = 0;
+            } else {
+                stalled += 1;
+            }
+            if lower > dual.best {
+                dual.best = lower;
+                dual.best_prices.copy_from_slice(&dual.prices);
+                dual.best_costs.copy_from_slice(&dual.costs);
+            }
+            if !root && iteration >= 20 && dual.best < node.target(&self.best) - ONE {
+                break;
+            }
+            if root && (iteration == 1 || iteration > 30 && iteration % 5 == 0) {
+                heuristics::greedy(node, &dual.rows, &dual.columns, &dual.costs, &mut self.best);
+            }
+            let gap = node.target(&self.best) - lower;
+            if gap < 0 {
+                return None;
+            }
+            if dual.fix(node, gap) {
+                dual.store(node);
+                node.compact(self.rows, &self.best)?;
+                if node.active.is_empty() {
+                    return Some(0);
+                }
+                dual.load(node, self.rows, root);
+                continue;
+            }
+            if stalled >= 20 {
+                factor *= 0.7;
+                stalled = 0;
+                dual.prices.copy_from_slice(&dual.best_prices);
+                if factor < 0.005 {
+                    break;
+                }
+            }
+            if !dual.update_prices(factor, gap) {
+                break;
+            }
+        }
+        dual.store(node);
+        // Give rows missed by the average relaxed cover a chance to enter the next core.
+        for (i, price) in node.prices.iter_mut().enumerate() {
+            if *price == 0 {
+                let hits: i64 = self.rows[node.active[i]]
+                    .iter()
+                    .filter(|&&id| node.decisions[id as usize] == Decision::Free)
+                    .map(|&id| dual.frequency[id as usize])
+                    .sum();
+                if hits < dual.iterations {
+                    *price = ONE * (dual.iterations - hits) / (20 * dual.iterations);
+                }
+            }
+        }
+        Some(dual.best)
+    }
+}
+
+struct Dual {
+    core: Vec<usize>,
+    rows: Matrix,
+    columns: Vec<Vec<usize>>,
+    prices: Vec<i64>,
+    costs: Vec<i64>,
+    best: i64,
+    best_prices: Vec<i64>,
+    best_costs: Vec<i64>,
+    frequency: Vec<i64>,
+    iterations: i64,
+    gradient: Vec<i32>,
+    direction: Vec<f32>,
+}
+
+impl Dual {
+    fn new(columns: usize) -> Self {
+        Self {
+            core: Vec::new(),
+            rows: Matrix::default(),
+            columns: vec![Vec::new(); columns],
+            prices: Vec::new(),
+            costs: vec![0; columns],
+            best: 0,
+            best_prices: Vec::new(),
+            best_costs: vec![0; columns],
+            frequency: vec![0; columns],
+            iterations: 0,
+            gradient: Vec::new(),
+            direction: Vec::new(),
+        }
+    }
+
+    fn load(&mut self, node: &Node, rows: &[Vec<u32>], root: bool) {
+        self.core.clear();
+        self.core.extend(0..node.active.len());
+        if !root && self.core.len() > CORE_ROWS {
+            self.core
+                .select_nth_unstable_by_key(CORE_ROWS, |&i| -node.prices[i]);
+            self.core.truncate(CORE_ROWS);
+        }
+        for column in &mut self.columns {
+            column.clear();
+        }
+        self.prices.clear();
+        self.rows.offsets.clear();
+        self.rows.offsets.push(0);
+        self.rows.ids.clear();
+        for (r, &i) in self.core.iter().enumerate() {
+            self.prices.push(node.prices[i]);
+            for &id in &rows[node.active[i]] {
+                if node.decisions[id as usize] == Decision::Free {
+                    self.rows.ids.push(id);
+                    self.columns[id as usize].push(r);
+                }
+            }
+            self.rows.offsets.push(self.rows.ids.len());
+        }
+        self.gradient.resize(self.core.len(), 0);
+        self.direction.clear();
+        self.direction.resize(self.core.len(), 0.0);
+        self.best_prices.clone_from(&self.prices);
+        self.best = i64::MIN;
+    }
+
+    fn store(&mut self, node: &mut Node) {
+        if self.best == i64::MIN {
+            // A fixing on the last iteration invalidates the previous bound.
+            self.best = 0;
+            self.best_costs.fill(0);
+        }
+        node.prices.fill(0);
+        for (&i, &price) in self.core.iter().zip(&self.best_prices) {
+            node.prices[i] = price;
+        }
+    }
+
+    // Relax row constraints at nonnegative prices. Minimizing over independent
+    // binary columns gives sum(prices) + sum(min(0, reduced_cost)).
+    fn evaluate(&mut self) -> i64 {
+        self.costs.fill(ONE);
+        let mut lower = 0;
+        for (i, &price) in self.prices.iter().enumerate() {
+            if price > 0 {
+                lower += price;
+                for &id in self.rows.row(i) {
+                    self.costs[id as usize] -= price;
+                }
+            }
+        }
+        self.gradient.fill(1);
+        for (j, &cost) in self.costs.iter().enumerate() {
+            if cost < 0 {
+                lower += cost;
+                self.frequency[j] += 1;
+                for &r in &self.columns[j] {
+                    self.gradient[r] -= 1;
+                }
+            }
+        }
+        lower
+    }
+
+    fn fix(&self, node: &mut Node, gap: i64) -> bool {
+        // Reversing the relaxed choice costs |cost|. Equality can still improve K.
+        let mut changed = false;
+        for (j, &cost) in self.costs.iter().enumerate() {
+            if cost.abs() > gap && !self.columns[j].is_empty() {
+                if cost > 0 {
+                    node.exclude(j as u32);
+                } else {
+                    node.select(j as u32);
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn update_prices(&mut self, factor: f32, gap: i64) -> bool {
+        let mut norm = 0.0;
+        for ((&price, &gradient), direction) in self
+            .prices
+            .iter()
+            .zip(&self.gradient)
+            .zip(&mut self.direction)
+        {
+            let floor = if price == 0 { 0.0 } else { f32::MIN };
+            *direction = ((gradient as f32).max(floor) + 0.9 * *direction).max(floor);
+            norm += *direction * *direction;
+        }
+        if norm == 0.0 {
+            return false;
+        }
+        let step = factor * (gap + ONE / 2) as f32 / norm;
+        for (price, &direction) in self.prices.iter_mut().zip(&self.direction) {
+            *price = ((*price as f32 + step * direction + 0.5) as i64).clamp(0, ONE);
+        }
+        true
+    }
 }

@@ -3,22 +3,19 @@ import { keyedQualityResult, solveQualityAtSizePacked } from './pc-wasm-cover.mj
 import { isNodeRuntime } from './worker-bridge.mjs';
 
 // One-shot request: the host terminates the Worker after one reply.
-export async function runQualityWorkerTask({ engine, module, payload, limitMs }, send, onHeartbeat = null) {
+export async function runQualityWorkerTask({ engine, module, payload, limitMs }, send) {
   let solver, api, response;
   try {
-    const { keys, offsets, ids, qualities, count } = payload;
+    const { keys, count } = payload;
     if (engine === 'cpsat') {
       const { assertCpsatSupported } = await import('./cpsat-size-solver.mjs'); assertCpsatSupported('qualitySolver');
       const started = performance.now(), nodeApi = './vendor/ortools/node/cp-sat.js';
       api = isNodeRuntime ? await import(/* @vite-ignore */ nodeApi) : await import('./vendor/ortools/browser/cp-sat.js');
       const { solveCpsatQualityModel } = await import('./cpsat-quality-model.mjs');
-      const rows = Array.from({ length: offsets.length - 1 }, (_, r) => {
-        const row = []; for (let i = offsets[r]; i < offsets[r + 1]; i++) row.push([ids[i], qualities[i]]); return row;
-      });
       const remaining = limitMs === null ? null : limitMs - (performance.now() - started);
       const result = remaining === null || remaining > 0
-        ? await solveCpsatQualityModel({ keys, rows, count, seed: seedIdsFor(payload), matrix: payload },
-          api, { limitMs: remaining, anyTie: payload.anyTie, onProgress: onHeartbeat })
+        ? await solveCpsatQualityModel({ keys, count, seed: seedIdsFor(payload), matrix: payload, minimumProven: payload.minimumProven },
+          api, { limitMs: remaining, anyTie: payload.anyTie, deterministicLimit: payload.deterministicLimit, resume: payload.resume })
         : { completed: false, status: 'TIMEOUT' };
       response = { result };
     } else {
@@ -40,9 +37,9 @@ export async function runQualityWorkerTask({ engine, module, payload, limitMs },
 // Persistent `RustThresholdSlot` job on a solver the Worker keeps between jobs.
 export function runPersistentThresholdTask(solver, payload) {
   try {
-    const { keys, count, stateBudget, anyTie = false } = payload;
+    const { keys, count, anyTie = false } = payload;
     const result = solveQualityAtSizePacked(solver, payload, keys.length, count,
-      { seedIds: seedIdsFor(payload), stateBudget, anyTie });
+      { seedIds: seedIdsFor(payload), anyTie, stateBudget: payload.stateBudget });
     return { result: result && keyedQualityResult(result, keys) };
   } catch (error) {
     return { error: { name: error.name, message: error.message } };

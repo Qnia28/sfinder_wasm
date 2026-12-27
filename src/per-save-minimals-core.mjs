@@ -19,7 +19,7 @@ import {
 } from "./cover-matrix.mjs";
 import { solveMinimumCoverAsync } from "./cover-pipeline.mjs";
 import { canUsePatternEnumeration, visitCaseSolutions } from "./pc-enumeration-engine.mjs";
-import { TETRIS_DISPLAY_ORDER, pieceFromRustCode, requirePositiveQuality } from "./pc-wasm-abi.mjs";
+import { PIECE_CODE, TETRIS_DISPLAY_ORDER, pieceFromRustCode, requirePositiveQuality } from "./pc-wasm-abi.mjs";
 import {
   PER_SAVE_DISPLAY_ORDER, unusedPieceForSolution, prepareQueuePieceCounts,
   prepareSolutionPieceCounts, unusedPiecePrepared,
@@ -153,7 +153,7 @@ function finishPieceResultNow({
     const ordered = orderMinimalKeysByCoverage(minimal.keys, coverage, coverageCountForKey);
     keys = ordered.keys;
     coverageCounts = ordered.coverageCounts;
-    solutions = keys.map((key) => byKey.get(key));
+    solutions = keys.map((key) => ({ ...byKey.get(key), saved: PIECE_CODE[piece] }));
     qualityVector = minimal.qualityVector ?? [];
   }
   const data = {
@@ -355,6 +355,7 @@ export async function calculatePerSaveMinimalsFromBoardAsync({
     throw new RangeError('qualityWorkers must be auto or an integer in 0..4');
   }
   const normalized = resolvePipelineOptions(options);
+  if (normalized.sizeTimeLimitMs !== undefined) throw new RangeError('sizeTimeLimitMs is only supported by minimals');
   const coverOptions = { ...options, ...normalized, solver };
   if (qualityWorkers !== 0 && solver instanceof WasmPcSolver && isOptimalQuality(coverOptions.quality)) {
     coverOptions.qualityBatch = new QualityBatch(qualityWorkers, options.signal);

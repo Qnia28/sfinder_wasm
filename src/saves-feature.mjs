@@ -68,8 +68,6 @@ function prepareFlatSaveInputs(expanded) {
   const baseSavedMasks = new Uint8Array(count);
   const packedQueueCounts = new Uint32Array(count);
   let flatQueueCounts = null;
-  let allSameLen = true;
-  let commonLen = -1;
   let ci = 0;
 
   for (const branch of expanded.branches) {
@@ -87,9 +85,6 @@ function prepareFlatSaveInputs(expanded) {
       const queue = branchQueues[bi];
       const i = ci++;
       queues[i] = queue;
-      const len = queue.length;
-      if (commonLen < 0) commonLen = len;
-      else if (commonLen !== len) allSameLen = false;
       baseSavedMasks[i] = bagMask & ~drawnMaskOfQueue(queue, drawCount);
 
       if (!flatQueueCounts) {
@@ -106,7 +101,7 @@ function prepareFlatSaveInputs(expanded) {
         }
       }
       const base = i * 7;
-      for (let k = 0; k < len; k += 1) {
+      for (let k = 0; k < queue.length; k += 1) {
         const code = queue.charCodeAt(k);
         const oi = code < 128 ? DISPLAY_CHAR_INDEX[code] : -1;
         if (oi >= 0) flatQueueCounts[base + oi] += 1;
@@ -118,8 +113,6 @@ function prepareFlatSaveInputs(expanded) {
     baseSavedMasks,
     packedQueueCounts: flatQueueCounts ? null : packedQueueCounts,
     flatQueueCounts,
-    allSameLen,
-    commonLen,
   };
 }
 
@@ -164,8 +157,8 @@ export function calculateSaves({
 }) {
   validateBooleanOption("useHold", useHold);
   const { board } = decodeAndValidate(sourceFumen, clear);
-  const { required, expanded } = withPcPattern(pattern, { board, clear, useHold }, required => ({
-    required, expanded: expandPatternSaveInputs(pattern),
+  const { required, depth, expanded } = withPcPattern(pattern, { board, clear, useHold }, (required, depth) => ({
+    required, depth, expanded: expandPatternSaveInputs(pattern),
   }));
   const normalizedPattern = normalizeFinderPattern(pattern);
   const {
@@ -173,8 +166,6 @@ export function calculateSaves({
     baseSavedMasks,
     packedQueueCounts,
     flatQueueCounts,
-    allSameLen,
-    commonLen,
   } = prepareFlatSaveInputs(expanded);
   const total = queues.length;
 
@@ -188,7 +179,7 @@ export function calculateSaves({
   const saveSpecs = allMode ? [] : requested.map(parseSaveExpressionSpec);
   // Placement count uses the ORIGINAL occupied cells, including complete rows,
   // matching save_outcomes_pattern_packed; search normalizes rows separately.
-  const masks = total === 0 || (allSameLen && commonLen === required + 1) ? new Uint8Array(total) : null;
+  const masks = total === 0 || depth === required + 1 ? new Uint8Array(total) : null;
   const codePredicates = !masks && !allMode
     ? saveSpecs.map((spec) => compileSaveOutcomeCodePredicate(spec.expression))
     : null;
