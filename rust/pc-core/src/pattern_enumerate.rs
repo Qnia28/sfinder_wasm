@@ -200,12 +200,12 @@ impl PcSolver {
         out_solutions: &mut Vec<Solution>,
         out_offsets: &mut Vec<u32>,
         out_case_ids: &mut Vec<u32>,
-        out_order_counts: &mut Vec<u32>,
+        out_qualities: &mut Vec<u32>,
     ) -> Result<(), PatternRunError> {
         out_solutions.clear();
         out_offsets.clear();
         out_case_ids.clear();
-        out_order_counts.clear();
+        out_qualities.clear();
         out_offsets.push(0);
 
         if qbits.len() != qlens.len() || qlens.iter().any(|&len| len > 21) {
@@ -250,7 +250,7 @@ impl PcSolver {
             out_solutions,
             out_offsets,
             out_case_ids,
-            out_order_counts,
+            out_qualities,
         )
     }
 
@@ -266,7 +266,7 @@ impl PcSolver {
         out_solutions: &mut Vec<Solution>,
         out_offsets: &mut Vec<u32>,
         out_case_ids: &mut Vec<u32>,
-        out_order_counts: &mut Vec<u32>,
+        out_qualities: &mut Vec<u32>,
     ) -> Result<(), PatternRunError> {
         let initial_cleared = crate::dag::full_row_mask(initial, self.height);
         let mut compact = FastMap::default();
@@ -312,8 +312,8 @@ impl PcSolver {
         sol_order.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         let n_dfs = perm.len();
-        let mut diff = vec![0i32; n_dfs + 1];
-        let mut dfs_counts = vec![0u32; n_dfs];
+        let mut diff = vec![0u128; n_dfs + 1];
+        let mut dfs_qualities = vec![0u8; n_dfs];
         let mut touched_dfs: Vec<u32> = Vec::new();
         let mut row_buf: Vec<(u32, u32)> = Vec::new();
         out_solutions.reserve(sol_order.len());
@@ -321,13 +321,15 @@ impl PcSolver {
 
         for (masks, mut order_ids) in sol_order {
             order_ids.sort_unstable();
-            order_ids.dedup();
+            order_ids.dedup_by_key(|id| *id >> 4);
 
             let mut min_lo = u32::MAX;
             let mut max_hi = 0u32;
             let mut total_span = 0usize;
-            for &oid in &order_ids {
-                let (start, len) = order_intervals[oid as usize];
+            let mut min_cost = 15;
+            for &packed in &order_ids {
+                min_cost = min_cost.min((packed & 15) as u8);
+                let (start, len) = order_intervals[(packed >> 4) as usize];
                 let slice = &interval_arena[start as usize..(start + len) as usize];
                 min_lo = min_lo.min(slice[0].0);
                 max_hi = max_hi.max(slice[slice.len() - 1].1);
@@ -339,41 +341,45 @@ impl PcSolver {
             let range_len = (max_hi - min_lo) as usize;
             if total_span <= 256 || total_span.saturating_mul(2) <= range_len {
                 touched_dfs.clear();
-                for &oid in &order_ids {
-                    let (start, len) = order_intervals[oid as usize];
+                for &packed in &order_ids {
+                    let quality = difficulty_quality((packed & 15) as u8);
+                    let (start, len) = order_intervals[(packed >> 4) as usize];
                     for &(lo, hi) in &interval_arena[start as usize..(start + len) as usize] {
-                        let counts = &mut dfs_counts[lo as usize..hi as usize];
-                        for (offset, count) in counts.iter_mut().enumerate() {
-                            if *count == 0 {
+                        let qualities = &mut dfs_qualities[lo as usize..hi as usize];
+                        for (offset, best) in qualities.iter_mut().enumerate() {
+                            if *best == 0 {
                                 touched_dfs.push(lo + offset as u32);
                             }
-                            *count = count.saturating_add(1);
+                            *best = (*best).max(quality);
                         }
                     }
                 }
                 row_buf.reserve(touched_dfs.len());
                 for &d in &touched_dfs {
-                    let c = dfs_counts[d as usize];
-                    dfs_counts[d as usize] = 0;
+                    let quality = std::mem::take(&mut dfs_qualities[d as usize]);
                     let case = perm[d as usize];
-                    row_buf.push((case, c));
+                    row_buf.push((case, quality as u32));
                 }
             } else {
-                for &oid in &order_ids {
-                    let (start, len) = order_intervals[oid as usize];
+                // Deltas can be negative. Each prefix sum has four nonnegative
+                // 32-bit counts, so wrapping arithmetic cancels all borrows.
+                for &packed in &order_ids {
+                    let quality = difficulty_quality((packed & 15) as u8);
+                    let unit = 1u128 << ((quality - 1) * 32);
+                    let (start, len) = order_intervals[(packed >> 4) as usize];
                     for &(lo, hi) in &interval_arena[start as usize..(start + len) as usize] {
-                        diff[lo as usize] += 1;
-                        diff[hi as usize] -= 1;
+                        diff[lo as usize] = diff[lo as usize].wrapping_add(unit);
+                        diff[hi as usize] = diff[hi as usize].wrapping_sub(unit);
                     }
                 }
-                let mut acc = 0i32;
+                let mut acc = 0u128;
                 let range = min_lo as usize..max_hi as usize;
                 let cases = &perm[range.clone()];
                 for (delta, &case) in diff[range].iter_mut().zip(cases) {
-                    acc += *delta;
+                    acc = acc.wrapping_add(*delta);
                     *delta = 0;
                     if acc > 0 {
-                        row_buf.push((case, acc as u32));
+                        row_buf.push((case, 4 - acc.leading_zeros() / 32));
                     }
                 }
                 diff[max_hi as usize] = 0;
@@ -383,12 +389,13 @@ impl PcSolver {
             out_solutions.push(Solution {
                 masks,
                 order_count: order_ids.len().min(u32::MAX as usize) as u32,
+                quality: difficulty_quality(min_cost),
             });
             out_case_ids.reserve(row_buf.len());
-            out_order_counts.reserve(row_buf.len());
-            for &(case, c) in &row_buf {
+            out_qualities.reserve(row_buf.len());
+            for &(case, quality) in &row_buf {
                 out_case_ids.push(case);
-                out_order_counts.push(c);
+                out_qualities.push(quality);
             }
             out_offsets.push(out_case_ids.len() as u32);
         }
@@ -405,7 +412,7 @@ impl PcSolver {
         let mut solutions = Vec::new();
         let mut offsets = Vec::new();
         let mut case_ids = Vec::new();
-        let mut order_counts = Vec::new();
+        let mut qualities = Vec::new();
         self.enumerate_pc_pattern_csr_into(
             initial,
             qbits,
@@ -414,7 +421,7 @@ impl PcSolver {
             &mut solutions,
             &mut offsets,
             &mut case_ids,
-            &mut order_counts,
+            &mut qualities,
         )?;
         let mut out = Vec::with_capacity(solutions.len());
         for (i, solution) in solutions.into_iter().enumerate() {
@@ -423,7 +430,7 @@ impl PcSolver {
             let cases = case_ids[start..end]
                 .iter()
                 .copied()
-                .zip(order_counts[start..end].iter().copied())
+                .zip(qualities[start..end].iter().copied())
                 .collect();
             out.push(PatternSolutionCoverage { solution, cases });
         }
@@ -494,7 +501,7 @@ fn repeated_placements_count_nonadjacent_orders_only_once() {
         .unwrap();
     assert_eq!(rows.len(), 4);
     for row in rows {
-        assert_eq!(row.cases, [(0, 3), (1, 3)]);
+        assert_eq!(row.cases, [(0, 4), (1, 4)]);
         assert_eq!(row.solution.order_count, 3);
     }
 }

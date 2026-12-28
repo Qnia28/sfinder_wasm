@@ -320,6 +320,7 @@ pub unsafe extern "C" fn solver_enumerate_pc_path(
         s.solutions.push(Solution {
             masks,
             order_count: 0,
+            quality: 0,
         });
         s.solution_saves.push(7);
         s.path_coverage_counts.push(coverage);
@@ -364,7 +365,7 @@ pub unsafe extern "C" fn solver_best_pc(
 
 // Pattern-level broad 4..=6-line compatibility enumeration. The Rust core shares
 // geometry across all concrete queues and returns sparse per-solution case
-// coverage plus the playable-order count used by human-quality tie breaking.
+// coverage plus the placement quality used by cover selection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_enumerate_pc_pattern(
     ptr: *mut WasmSolver,
@@ -392,7 +393,7 @@ pub unsafe extern "C" fn solver_enumerate_pc_pattern(
     s.solution_saves = Vec::new();
     s.pattern_offsets = Vec::new();
     s.pattern_case_ids = Vec::new();
-    s.pattern_order_counts = Vec::new();
+    s.pattern_qualities = Vec::new();
     if let Err(error) = s.core.enumerate_pc_pattern_csr_into(
         board,
         qbits,
@@ -401,7 +402,7 @@ pub unsafe extern "C" fn solver_enumerate_pc_pattern(
         &mut s.solutions,
         &mut s.pattern_offsets,
         &mut s.pattern_case_ids,
-        &mut s.pattern_order_counts,
+        &mut s.pattern_qualities,
     ) {
         return pattern_length_error(error);
     }
@@ -444,7 +445,7 @@ pub unsafe extern "C" fn solver_solution_word_stride() -> u32 {
     SOLUTION_WORD_STRIDE as u32
 }
 
-// Bulk solution export: seven piece masks, order count, saved-piece code.
+// Bulk solution export: seven piece masks, order count + quality, saved-piece code.
 // This replaces 8-9 JS->WASM getter calls per solution on hot UI paths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn solver_copy_solution_words(
@@ -470,7 +471,7 @@ pub unsafe extern "C" fn solver_copy_solution_words(
     for (index, solution) in s.solutions.iter().enumerate() {
         let base = index * SOLUTION_WORD_STRIDE;
         out[base..base + 7].copy_from_slice(&solution.masks);
-        out[base + 7] = solution.order_count as u64;
+        out[base + 7] = solution.order_count as u64 | ((solution.quality as u64) << 32);
         out[base + 8] = s.solution_saves.get(index).copied().unwrap_or(7) as u64;
     }
     required as u32
@@ -496,7 +497,7 @@ pub unsafe extern "C" fn solver_pattern_qualities_ptr(ptr: *mut WasmSolver) -> *
     if ptr.is_null() {
         return core::ptr::null();
     }
-    unsafe { &*ptr }.pattern_order_counts.as_ptr()
+    unsafe { &*ptr }.pattern_qualities.as_ptr()
 }
 
 #[cfg(test)]
@@ -532,20 +533,20 @@ mod tests {
             );
             assert_eq!(solver.pattern_offsets, [0, 1]);
             assert_eq!(solver.pattern_case_ids.len(), 1);
-            assert_eq!(solver.pattern_order_counts.len(), 1);
+            assert_eq!(solver.pattern_qualities.len(), 1);
             assert_eq!(
                 solver_pattern_offsets_ptr(ptr),
                 solver.pattern_offsets.as_ptr()
             );
             assert_eq!(*solver_pattern_cases_ptr(ptr), 0);
-            assert_eq!(*solver_pattern_qualities_ptr(ptr), 1);
+            assert_eq!(*solver_pattern_qualities_ptr(ptr), 4);
             assert_eq!(
                 solver_enumerate_pc_pattern(ptr, board, qbits, qlen, 0, 0),
                 0
             );
             assert_eq!(solver.pattern_offsets, [0]);
             assert!(solver.pattern_case_ids.is_empty());
-            assert!(solver.pattern_order_counts.is_empty());
+            assert!(solver.pattern_qualities.is_empty());
 
             assert_eq!(solver_enumerate_pc_path(ptr, board, qbits, qlen, 1, 0), 1);
             assert_eq!(solver_enumerate_pc_path(ptr, board, qbits, qlen, 0, 0), 0);

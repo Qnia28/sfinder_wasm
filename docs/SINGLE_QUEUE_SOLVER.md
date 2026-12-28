@@ -8,8 +8,9 @@ consumer application.
 ## Operations
 
 - `solveOnePc()` / Worker `solve-one`: queue length is exactly `piecesNeeded`.
-  Rust selects one exact preferred solution by maximum `playableOrderCount`,
-  then lexicographic solution key.
+  Rust selects the solution with the lowest
+  [difficulty](API_REFERENCE.md#placement-quality), then the most playable piece
+  orders, then the first lexicographic solution key.
 - `solveAllPc()` / Worker `solve-all`: queue length is exactly `piecesNeeded`.
   Every distinct solution is returned as Fumen pages.
 - `solvePerSaveAllPc()` / Worker `per-save-all`: queue length is
@@ -18,7 +19,7 @@ consumer application.
 
 The two all-solution operations use `enumeratePcGeometry()`: the same structural
 DAG is reconstructed into unique piece-coloured geometry without computing
-playable-order counts. Results retain the existing stable page order and save
+quality or order counts. Results retain the existing stable page order and save
 groups. This low-level geometry result contains `masks` and `key`; callers that
 need quality must use `enumeratePc()` or `bestPc()`. `solve-one` and direct
 per-save best selection compute their exact quality.

@@ -642,7 +642,7 @@ impl PcSolver {
         }
     }
 
-    fn enumerate_compact(
+    pub(super) fn enumerate_compact(
         &mut self,
         initial: u64,
         queue: &[Piece],
@@ -680,7 +680,7 @@ impl PcSolver {
         for orders in solutions.values_mut() {
             if orders.len() > 1 {
                 orders.sort_unstable();
-                orders.dedup();
+                orders.dedup_by_key(|order| *order >> 4);
             }
         }
         self.reconstruction_visits += reconstruction.visits;
@@ -688,12 +688,17 @@ impl PcSolver {
         solutions
     }
 
-    fn exact_compact_order_counts(
+    fn order_stats(orders: &[u64]) -> (u32, u8) {
+        let cost = orders.iter().map(|order| (order & 15) as u8).min().unwrap();
+        (orders.len().min(u32::MAX as usize) as u32, cost)
+    }
+
+    fn exact_compact_scores(
         &mut self,
         initial: u64,
         queue: &[Piece],
         use_hold: bool,
-    ) -> FastMap<CompactSolution, u32> {
+    ) -> FastMap<CompactSolution, (u32, u8)> {
         self.best_language_nodes = 0;
         self.best_language_fallback = false;
         let Some((dag, root, req, cleared)) = self.build_structural_dag(initial, queue, use_hold)
@@ -705,25 +710,25 @@ impl PcSolver {
                 && req >= 6
                 && crate::order_language::OrderLanguage::path_count(&dag, &[root]) >= 100_000);
         if compressed {
-            if let Some((counts, nodes)) = crate::best_language::collect(
+            if let Some((scores, nodes)) = crate::best_language::collect(
                 self.height,
                 &dag,
                 root,
-                cleared,
+                initial,
                 self.best_language_budget,
             ) {
                 self.best_language_nodes = nodes as u32;
-                return counts;
+                return scores;
             }
             self.best_language_fallback = true;
         }
         self.reconstruct_compact_orders(initial, &dag, root, cleared)
             .into_iter()
-            .map(|(color, orders)| (color, orders.len().min(u32::MAX as usize) as u32))
+            .map(|(color, orders)| (color, Self::order_stats(&orders)))
             .collect()
     }
 
-    // Geometry-only API: order_count is intentionally not evaluated.
+    // Geometry-only API: order_count and quality are intentionally not evaluated.
     pub fn enumerate_pc_geometry(
         &mut self,
         initial: u64,
@@ -743,6 +748,7 @@ impl PcSolver {
             .map(|colour| Solution {
                 masks: colour.masks(self.height),
                 order_count: 0,
+                quality: 0,
             })
             .collect()
     }
@@ -752,10 +758,11 @@ impl PcSolver {
         let mut out: Vec<_> = compact
             .into_iter()
             .map(|(solution, orders)| {
-                debug_assert!(!orders.is_empty());
+                let (order_count, cost) = Self::order_stats(&orders);
                 Solution {
                     masks: solution.masks(self.height),
-                    order_count: orders.len().min(u32::MAX as usize) as u32,
+                    order_count,
+                    quality: difficulty_quality(cost),
                 }
             })
             .collect();
@@ -763,30 +770,38 @@ impl PcSolver {
         out
     }
 
-    // Exact single-queue preferred solution. This preserves the existing
-    // qniapc ranking (highest playable-order count, then lexicographic Fumen
-    // mask key) while keeping all filtering and reduction inside Rust.
     pub fn best_pc(&mut self, initial: u64, queue: &[Piece], use_hold: bool) -> Option<Solution> {
-        let compact = self.exact_compact_order_counts(initial, queue, use_hold);
-        let mut best: Option<Solution> = None;
-        for (solution, order_count) in compact {
-            debug_assert!(order_count > 0);
-            let candidate = Solution {
-                masks: solution.masks(self.height),
-                order_count,
-            };
-            let replace = match &best {
-                None => true,
-                Some(current) if candidate.order_count != current.order_count => {
-                    candidate.order_count > current.order_count
-                }
-                Some(current) => Self::solution_key_cmp(&candidate.masks, &current.masks).is_lt(),
-            };
-            if replace {
-                best = Some(candidate);
-            }
-        }
-        best
+        self.scored_solutions(initial, queue, use_hold)
+            .min_by(Self::preferred_cmp)
+            .map(|(solution, _)| solution)
+    }
+
+    fn scored_solutions(
+        &mut self,
+        initial: u64,
+        queue: &[Piece],
+        use_hold: bool,
+    ) -> impl Iterator<Item = (Solution, u8)> {
+        let height = self.height;
+        self.exact_compact_scores(initial, queue, use_hold)
+            .into_iter()
+            .map(move |(color, (order_count, cost))| {
+                let solution = Solution {
+                    masks: color.masks(height),
+                    order_count,
+                    quality: difficulty_quality(cost),
+                };
+                (solution, cost)
+            })
+    }
+
+    fn preferred_cmp(
+        (left, a): &(Solution, u8),
+        (right, b): &(Solution, u8),
+    ) -> std::cmp::Ordering {
+        a.cmp(b)
+            .then_with(|| right.order_count.cmp(&left.order_count))
+            .then_with(|| Self::solution_key_cmp(&left.masks, &right.masks))
     }
 
     fn write_solution_key(masks: &[u64; 7], output: &mut [u8; 118]) -> usize {
@@ -861,50 +876,25 @@ impl PcSolver {
         queue: &[Piece],
         use_hold: bool,
     ) -> Vec<(Piece, Solution)> {
-        let compact = self.exact_compact_order_counts(initial, queue, use_hold);
-        if compact.is_empty() {
-            return Vec::new();
-        }
-
-        // Exact per-save ranking: maximize playable-order count for each saved
-        // piece, then apply the same stable solution-key tie as full enumeration.
-        let mut best: [Option<(CompactSolution, u32)>; 7] = [None; 7];
-        for (solution, order_count) in compact {
-            debug_assert!(order_count > 0);
-            let candidate = Solution {
-                masks: solution.masks(self.height),
-                order_count,
-            };
-            let saved = Self::saved_piece_for_solution(queue, &candidate);
+        let mut best: [Option<(Solution, u8)>; 7] = [None; 7];
+        for candidate in self.scored_solutions(initial, queue, use_hold) {
+            let saved = Self::saved_piece_for_solution(queue, &candidate.0);
             if saved >= 7 {
                 continue;
             }
             let slot = &mut best[saved as usize];
-            let replace = match *slot {
-                None => true,
-                Some((_current, current_count)) if candidate.order_count != current_count => {
-                    candidate.order_count > current_count
-                }
-                Some((current, _)) => {
-                    let current_masks = current.masks(self.height);
-                    Self::solution_key_cmp(&candidate.masks, &current_masks).is_lt()
-                }
-            };
-            if replace {
-                *slot = Some((solution, candidate.order_count));
+            if slot
+                .as_ref()
+                .is_none_or(|current| Self::preferred_cmp(&candidate, current).is_lt())
+            {
+                *slot = Some(candidate);
             }
         }
 
         let mut out = Vec::new();
         for saved_piece in Piece::ALL {
-            if let Some((solution, order_count)) = best[saved_piece as usize] {
-                out.push((
-                    saved_piece,
-                    Solution {
-                        masks: solution.masks(self.height),
-                        order_count,
-                    },
-                ));
+            if let Some((solution, _)) = best[saved_piece as usize] {
+                out.push((saved_piece, solution));
             }
         }
         out
@@ -914,6 +904,47 @@ impl PcSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initially_covered_cells_do_not_add_cost() {
+        // The O on the right leaves three covered cells below the overhang.
+        // The top I clears it before the bottom I fills those cells.
+        let board = full_board(2) ^ (0x30f | (0x378 << 10));
+        assert_eq!(crate::dag::covered_cells(board, 0, full_board(2)), 7);
+        let mut solver = PcSolver::new(2);
+        for engine in [2, 1] {
+            solver.best_engine = engine;
+            let scores = solver.exact_compact_scores(board, &[Piece::O, Piece::I, Piece::I], false);
+            assert_eq!(scores.len(), 1);
+            assert_eq!(scores.values().next(), Some(&(1, 0)));
+            assert!(!solver.best_language_fallback);
+        }
+    }
+
+    #[test]
+    fn compressed_scores_and_winners_match_full_orders() {
+        let board = 0x3c0f03c0f;
+        let queue = [
+            Piece::O,
+            Piece::J,
+            Piece::I,
+            Piece::L,
+            Piece::S,
+            Piece::Z,
+            Piece::T,
+        ];
+        let mut solver = PcSolver::new(4);
+        solver.best_engine = 2;
+        let scores = solver.exact_compact_scores(board, &queue, true);
+        assert_eq!(scores.len(), 44);
+        let best = solver.best_pc(board, &queue, true);
+        let per_save = solver.per_save_best(board, &queue, true);
+        solver.best_engine = 1;
+        assert_eq!(solver.exact_compact_scores(board, &queue, true), scores);
+        assert!(!solver.best_language_fallback);
+        assert_eq!(solver.best_pc(board, &queue, true), best);
+        assert_eq!(solver.per_save_best(board, &queue, true), per_save);
+    }
 
     #[test]
     fn can_pc_accepts_a_max_length_queue_with_surplus_pieces() {

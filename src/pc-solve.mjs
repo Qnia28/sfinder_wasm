@@ -40,7 +40,7 @@ export function solveOnePc({
       piecesNeeded: current.piecesNeeded,
       solutionCount: 0,
       solutionKey: null,
-      playableOrderCount: 0,
+      placementQuality: 0,
       fumen: null,
     };
   }
@@ -53,9 +53,9 @@ export function solveOnePc({
     piecesNeeded: current.piecesNeeded,
     solutionCount: 1,
     solutionKey: solution.key,
-    playableOrderCount: requirePositiveQuality(solution.orderCount, {
+    placementQuality: requirePositiveQuality(solution.quality, {
       key: solution.key,
-      label: "playableOrderCount",
+      label: "placementQuality",
     }),
     fumen: combineWithIntro(sourceFumen, title, [page], current.page),
   };

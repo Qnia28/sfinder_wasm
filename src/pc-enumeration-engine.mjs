@@ -137,7 +137,7 @@ export function visitCaseSolutions({
     if (caseHasSolution && solutions.length > 0) caseHasSolution[caseIndex] = 1;
     for (const solution of solutions) {
       if (byKey) byKey.set(solution.key, solution);
-      if (visit) visit(entry, caseIndex, solution, solution.orderCount);
+      if (visit) visit(entry, caseIndex, solution);
     }
   }
   return { mode: "scalar", caseHasSolution, byKey };

@@ -17,7 +17,7 @@ A request is valid only when the board fits within `clear` rows, `remainingCells
 
 ## Single queue vs pattern input
 
-- **Single concrete queue:** with `sizeSolver: 'auto'` and bounded quality (or optimal quality with `qualitySolver` set to `'auto'` or `'rust'`), the bundled solver can use `per_save_best` directly (no cover matrix). It maximizes `playableOrderCount` and breaks ties by canonical key.
+- **Single concrete queue:** with `sizeSolver: 'auto'` and bounded quality (or optimal quality with `qualitySolver` set to `'auto'` or `'rust'`), the bundled solver can use `per_save_best` directly (no cover matrix). It picks the lowest [difficulty](API_REFERENCE.md#placement-quality), then the most playable piece orders, then the first canonical key. For any single queue, `placementQuality` is the quality (1–4) of the selected solution, or `null` if that piece cannot be saved. It is always `null` for several queues.
 - **Pattern input:** solves an independent minimum-cover problem per saved piece using the same size and quality options as `minimals`. Broad patterns share one compact enumeration across all 7 groups.
 - **Diagnostics:** each `results[piece]` includes a uniform `diagnostics` object (`cover-policy.mjs`). Pieces with `success === 0` still preserve the caller's `diagnostics.size.requested` with `diagnostics.size.resolved === null` (or `'direct'` on the single-queue direct path).
 

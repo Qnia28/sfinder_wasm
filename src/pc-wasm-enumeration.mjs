@@ -50,6 +50,7 @@ export const enumerationMethods = {
       const copied = wasmU32(this.e.solver_copy_solution_words(this.ptr, pointer, words));
       if (copied !== words) throw new Error(`WASM solution bulk copy failed: ${copied}/${words}`);
       const buffer = new BigUint64Array(this.e.memory.buffer, pointer, words);
+      const fields = includeQuality && new Uint32Array(this.e.memory.buffer, pointer, words * 2);
       const output = new Array(count);
       for (let index = 0; index < count; index += 1) {
         const base = index * stride;
@@ -66,11 +67,12 @@ export const enumerationMethods = {
         output[index] = includeQuality ? {
           masks,
           key,
-          orderCount: requirePositiveQuality(Number(buffer[base + 7]), {
+          orderCount: requirePositiveQuality(fields[base * 2 + 14], {
             key,
-            label: "playableOrderCount",
+            label: "orderCount",
           }),
-          saved: Number(buffer[base + 8]),
+          quality: requirePositiveQuality(fields[base * 2 + 15], { key }),
+          saved: fields[base * 2 + 16],
         } : { masks, key };
       }
       return output;

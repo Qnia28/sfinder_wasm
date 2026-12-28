@@ -83,6 +83,8 @@ By default, finds the exact smallest number `minimalCount` (K) of solutions cove
 
 At that size, `quality: 'bounded'` attempts a quality proof within a budget and refines the cover if needed. Use `'optimal'` when you need a proof, or `'refine'` for local improvement. `qualityProven` tells you whether the cover's placement quality was proved optimal. For example, `{quality: 'optimal', qualitySolver: 'rust'}` requests a Rust-only quality proof without changing how K is found. See the [options and diagnostics](docs/API_REFERENCE.md#minimals).
 
+**Placement quality** rates how easy a solution is to play, from 4 (easiest) to 1 (hardest). A solution is harder if its easiest placement order leaves more empty cells covered from above, or if more of its pieces are split by an already cleared row. Soft drops, tucks and spins do not make it harder. See the [exact definition](docs/API_REFERENCE.md#placement-quality).
+
 On 5–6-line boards with many solutions, proving K for `minimals` or `per-save-minimals` can take several minutes or more. Even when K is proved quickly, `'optimal'` can take more than 15 minutes if dozens of solutions still need to be chosen from hundreds of candidates. Use `'bounded'` or `'refine'` to limit time spent on quality. Pass an `AbortSignal` as `signal` in the Worker request options to allow cancellation.
 
 ### Accepting a cover before the minimum is proved
@@ -104,11 +106,12 @@ expectedQueueLength = piecesNeeded + 1
 - A single queue can be solved directly in bounded mode or with the automatic or Rust optimal solver when `sizeSolver` is automatic.
 - Pattern inputs share enumeration. For optimal proofs `qualityWorkers` limits workers shared by Rust and CP-SAT: `'auto'` uses half the logical cores (rounded down, 1–4); `1`–`4` adds a cap; `0` processes saves one at a time.
 - Automatic optimal proofs run one engine at a time for each piece. Equally optimal solutions may differ between runs.
+- For a single queue, `results[piece].placementQuality` is the placement quality (1–4) of the selected solution. It is `null` without a solution or with several queues.
 - Each piece's diagnostics live under `results[piece].diagnostics`.
 
 ## Exact single-queue solver
 
-- `solve-one` (length `P`): picks the solution with maximum `playableOrderCount`, breaking ties by canonical key in locale-independent code-unit order.
+- `solve-one` (length `P`): picks the solution with the lowest [difficulty](docs/API_REFERENCE.md#placement-quality), then the most playable piece orders, then the first canonical key. `placementQuality` is its placement quality (1–4), or 0 when unsolved.
 - `solve-all` (length `P`): returns every distinct PC solution.
 - `per-save-all` (length `P + 1`): groups every solution by the one saved piece.
 

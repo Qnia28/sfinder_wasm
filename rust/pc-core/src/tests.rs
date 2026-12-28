@@ -234,6 +234,27 @@ fn structural_enumerator_counts_playable_piece_orders() {
     assert!(best[0].1.order_count >= 1);
 }
 
+fn ranked_solutions(solver: &mut PcSolver, board: u64, queue: &[Piece]) -> Vec<Solution> {
+    let mut all = solver.enumerate_pc(board, queue, true);
+    let costs: FastMap<_, _> = solver
+        .enumerate_compact(board, queue, true)
+        .into_iter()
+        .map(|(color, orders)| {
+            (
+                color.masks(solver.height),
+                orders.iter().map(|o| o & 15).min().unwrap(),
+            )
+        })
+        .collect();
+    all.sort_by(|left, right| {
+        costs[&left.masks]
+            .cmp(&costs[&right.masks])
+            .then_with(|| right.order_count.cmp(&left.order_count))
+            .then_with(|| PcSolver::solution_key_cmp(&left.masks, &right.masks))
+    });
+    all
+}
+
 #[test]
 fn per_save_best_matches_full_enumeration_ranking() {
     let board = 0x3c0f03c0fu64;
@@ -247,30 +268,21 @@ fn per_save_best_matches_full_enumeration_ranking() {
         Piece::T,
     ];
     let mut solver = PcSolver::new(4);
-    let all = solver.enumerate_pc(board, &queue, true);
+    let all = ranked_solutions(&mut solver, board, &queue);
     let mut expected: [Option<Solution>; 7] = [None; 7];
     for candidate in all {
         let saved = PcSolver::saved_piece_for_solution(&queue, &candidate);
         if saved >= 7 {
             continue;
         }
-        let slot = &mut expected[saved as usize];
-        let replace = match slot {
-            None => true,
-            Some(current) if candidate.order_count != current.order_count => {
-                candidate.order_count > current.order_count
-            }
-            Some(current) => PcSolver::solution_key_cmp(&candidate.masks, &current.masks).is_lt(),
-        };
-        if replace {
-            *slot = Some(candidate);
-        }
+        expected[saved as usize].get_or_insert(candidate);
     }
     let direct = solver.per_save_best(board, &queue, true);
     assert_eq!(direct.len(), expected.iter().flatten().count());
     for (piece, actual) in direct {
         let expected = expected[piece as usize].expect("expected save result");
         assert_eq!(actual.order_count, expected.order_count);
+        assert_eq!(actual.quality, expected.quality);
         assert_eq!(actual.masks, expected.masks);
     }
 }
@@ -288,18 +300,13 @@ fn best_pc_matches_full_enumeration_ranking() {
         Piece::T,
     ];
     let mut solver = PcSolver::new(4);
-    let mut all = solver.enumerate_pc(board, &queue, true);
+    let all = ranked_solutions(&mut solver, board, &queue);
     assert_eq!(all.len(), 44);
-    all.sort_by(|left, right| {
-        right
-            .order_count
-            .cmp(&left.order_count)
-            .then_with(|| PcSolver::solution_key_cmp(&left.masks, &right.masks))
-    });
     let expected = all[0];
     let actual = solver.best_pc(board, &queue, true).expect("best PC");
     assert_eq!(actual.masks, expected.masks);
     assert_eq!(actual.order_count, expected.order_count);
+    assert_eq!(actual.quality, expected.quality);
 }
 
 #[test]
@@ -783,7 +790,7 @@ fn queue_trie_interval_remap_both_paths() {
 // produces the same results as scalar single-queue can_pc/enumerate_pc for
 // every dimension: hold on/off, exact existence, original case ordering,
 // per-solution exact masks, per-solution case membership, per-case
-// playableOrderCount, and the full cover pipeline (selected solution
+// quality, distinct order counts, and the full cover pipeline (selected solution
 // masks + quality vector).
 fn assert_pattern_parity(
     board: u64,
@@ -809,6 +816,7 @@ fn assert_pattern_parity(
         .collect();
 
     // Scalar per-case enumerate_pc results.
+    let mut orders_by_masks: FastMap<_, FastSet<u64>> = FastMap::default();
     let scalar_per_case: Vec<Vec<Solution>> = qbits
         .iter()
         .zip(qlens)
@@ -816,7 +824,19 @@ fn assert_pattern_parity(
             let q: Vec<Piece> = (0..l)
                 .map(|i| PcSolver::packed_piece(b, i).unwrap())
                 .collect();
-            solver.enumerate_pc(board, &q, use_hold)
+            let solutions = solver.enumerate_pc(board, &q, use_hold);
+            let orders = solver.enumerate_compact(board, &q, use_hold);
+            assert_eq!(orders.len(), solutions.len());
+            for (color, words) in orders {
+                let masks = color.masks(height);
+                let solution = solutions.iter().find(|s| s.masks == masks).unwrap();
+                assert_eq!(solution.order_count as usize, words.len());
+                orders_by_masks
+                    .entry(masks)
+                    .or_default()
+                    .extend(words.iter().map(|word| word >> 4));
+            }
+            solutions
         })
         .collect();
 
@@ -844,14 +864,18 @@ fn assert_pattern_parity(
             row.solution.order_count >= 1,
             "{label}: solution order_count=0"
         );
-        for &(case, order_count) in &row.cases {
+        assert_eq!(
+            row.solution.order_count as usize,
+            orders_by_masks[&row.solution.masks].len()
+        );
+        for &(case, quality) in &row.cases {
             assert!(
                 (case as usize) < n_cases,
                 "{label}: case ID {case} out of range hold={use_hold}"
             );
             assert!(
-                order_count >= 1,
-                "{label}: per-case order_count=0 at case {case}"
+                (1..=4).contains(&quality),
+                "{label}: invalid quality at case {case}"
             );
             union[case as usize] = true;
         }
@@ -871,7 +895,7 @@ fn assert_pattern_parity(
         let mut expected_cases: Vec<(u32, u32)> = Vec::new();
         for (case_idx, scalar_sols) in scalar_per_case.iter().enumerate() {
             if let Some(s) = scalar_sols.iter().find(|s| s.masks == masks) {
-                expected_cases.push((case_idx as u32, s.order_count));
+                expected_cases.push((case_idx as u32, s.quality as u32));
             }
         }
         expected_cases.sort_unstable();
@@ -881,7 +905,7 @@ fn assert_pattern_parity(
 
         assert_eq!(
             actual_cases, expected_cases,
-            "{label}: case membership/playableOrderCount mismatch for geometry \
+            "{label}: case membership/quality mismatch for geometry \
                  {:?} hold={use_hold}",
             masks
         );
@@ -905,8 +929,8 @@ fn assert_pattern_parity(
 
         let mut raw_cases_p2: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_cases];
         for (sol_idx, row) in enum_rows.iter().enumerate() {
-            for &(case, order_count) in &row.cases {
-                raw_cases_p2[case as usize].push((sol_idx as u32, order_count));
+            for &(case, quality) in &row.cases {
+                raw_cases_p2[case as usize].push((sol_idx as u32, quality));
             }
         }
 
@@ -921,7 +945,7 @@ fn assert_pattern_parity(
                     scalar_masks_ordered.push(s.masks);
                     idx
                 });
-                raw_cases_scalar[case_idx].push((sol_idx as u32, s.order_count));
+                raw_cases_scalar[case_idx].push((sol_idx as u32, s.quality as u32));
             }
         }
         let n_scalar_solutions = scalar_masks_ordered.len();
@@ -1441,7 +1465,7 @@ fn generic_finish_c2_regression() {
 // Complete differential parity across hold on/off and heights 4/5/6.
 // Covers: original case ordering, duplicate queues, variable queue lengths,
 // exact solution masks, per-solution case membership, every
-// playableOrderCount, final selected IDs (via cover), and complete
+// placement quality, final selected IDs (via cover), and complete
 // qualityVector.
 #[test]
 fn queue_trie_interval_parity_matrix() {

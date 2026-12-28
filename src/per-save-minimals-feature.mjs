@@ -52,7 +52,7 @@ export async function calculatePerSaveMinimalsFeature(input) {
       guaranteed: result.guaranteed,
       minimalCount: result.minimalCount,
       coverageCounts: result.coverageCounts,
-      playableOrderCount: result.playableOrderCount,
+      placementQuality: result.placementQuality,
       label: result.label,
       qualityProven: result.qualityProven,
       diagnostics: result.diagnostics,

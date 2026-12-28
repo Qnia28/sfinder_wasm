@@ -1,4 +1,4 @@
-import { computeQualityVectorCsr, createNumericCoverageFromCsr, makeOrderCountQuality } from './cover-matrix.mjs';
+import { computeQualityVectorCsr, createNumericCoverageFromCsr, makeQualityLookup } from './cover-matrix.mjs';
 
 // At minimum K no candidate can be spent solely on rows already covered.
 // Replacement is allowed only when quality ties are interchangeable.
@@ -129,5 +129,5 @@ export function compactQualityCover(matrix, keys, selected) {
     if (ids.size !== selected.length || !qualityVector) throw new Error('invalid reduced quality witness');
     return { ...result, keys: chosen.map(id => keys[id]), count: chosen.length, qualityVector };
   }
-  return { coverage: reduced.coverage, qualityFor: makeOrderCountQuality(reduced.qualityIndex), sizeKeys, restore };
+  return { coverage: reduced.coverage, qualityFor: makeQualityLookup(reduced.qualityIndex), sizeKeys, restore };
 }

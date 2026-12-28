@@ -11,10 +11,10 @@ import {
   checkCompactQuality,
   compactGeometry,
   createNumericCoverageFromCsr,
-  makeOrderCountQuality,
+  makeQualityLookup,
   numericPacked,
   orderMinimalKeysByCoverage,
-  recordOrderCount,
+  recordQuality,
   transposeCompactCsr,
 } from "./cover-matrix.mjs";
 import { solveMinimumCoverAsync } from "./cover-pipeline.mjs";
@@ -59,10 +59,10 @@ function directSingleQueueResult({ board, cases, direct, displayOrder, coverOpti
     const guaranteed = pcSuccess > 0 && success === pcSuccess;
     const coverage = new Map();
     if (solution) coverage.set(entry.caseId, new Set([solution.key]));
-    const playableOrderCount = solution ? requirePositiveQuality(solution.orderCount, {
+    const placementQuality = solution ? requirePositiveQuality(solution.quality, {
       key: solution.key,
       caseId: entry.caseId,
-      label: "playableOrderCount",
+      label: "placementQuality",
     }) : null;
     const data = {
       piece,
@@ -76,8 +76,8 @@ function directSingleQueueResult({ board, cases, direct, displayOrder, coverOpti
       solutions: solution ? [solution] : [],
       coverageCounts: solution ? [1] : [],
       coverage,
-      qualityVector: solution ? [playableOrderCount] : [],
-      playableOrderCount,
+      qualityVector: solution ? [placementQuality] : [],
+      placementQuality,
       qualityProven: true,
       diagnostics: buildCoverDiagnostics({
         qualityOutcome: success ? "direct" : "empty",
@@ -102,8 +102,8 @@ function collectPerSaveData({ board, cases, solver, useHold, displayOrder }) {
     cases,
     solver,
     useHold,
-    visit: (entry, caseIndex, solution, orderCount) => {
-      recordOrderCount(qualityIndex, entry.caseId, { key: solution.key, orderCount });
+    visit: (entry, caseIndex, solution) => {
+      recordQuality(qualityIndex, entry.caseId, solution);
       let usage = usageByKey.get(solution.key);
       if (!usage) {
         usage = prepareSolutionPieceCounts(solution);
@@ -120,7 +120,7 @@ function collectPerSaveData({ board, cases, solver, useHold, displayOrder }) {
   });
   return {
     coverageByPiece,
-    qualityFor: makeOrderCountQuality(qualityIndex),
+    qualityFor: makeQualityLookup(qualityIndex),
     byKey,
     pcSuccess: caseHasSolution.reduce((count, value) => count + value, 0),
   };
@@ -169,10 +169,10 @@ function finishPieceResultNow({
     coverageCounts,
     coverage: coverage ?? new Map(),
     qualityVector,
-    playableOrderCount: total === 1 && solutions.length
+    placementQuality: total === 1 && solutions.length
       ? requirePositiveQuality(qualityVector[0], {
         key: keys[0] ?? null,
-        label: "playableOrderCount",
+        label: "placementQuality",
       })
       : null,
     qualityProven: minimal?.qualityProven ?? true,
@@ -311,7 +311,7 @@ async function compactPerSaveResults({ board, cases, useHold, displayOrder, incl
       }
       if (!minimal) {
         minimal = await solveMinimumCoverAsync(view.coverage, {
-          ...coverOptions, qualityFor: makeOrderCountQuality(view.qualityIndex),
+          ...coverOptions, qualityFor: makeQualityLookup(view.qualityIndex),
           transferThresholdMatrix: !includeCoverage,
         });
       }

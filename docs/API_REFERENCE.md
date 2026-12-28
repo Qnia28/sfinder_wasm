@@ -308,7 +308,7 @@ See [Save expressions](SAVE_EXPRESSIONS.md).
 
 ## minimals
 
-`minimals` covers every successful case and by default proves the minimum number of solutions (`minimalCount`, K). `wantedSave` optionally filters solutions; omission, an empty string or `ALL` disables filtering. At fixed K, placement quality compares the sorted vector of best `playableOrderCount` values across covered cases. With `quality: 'optimal'` and `qualitySolver: 'auto'`, the solver may choose any cover with the minimum K and optimal quality vector. This also applies to each `per-save-minimals` group.
+`minimals` covers every successful case and by default proves the minimum number of solutions (`minimalCount`, K). `wantedSave` optionally filters solutions; omission, an empty string or `ALL` disables filtering. At fixed K, each covered case takes the best [placement quality](#placement-quality) among the selected solutions, and covers are compared by the sorted vector of these values, worst case first. With `quality: 'optimal'` and `qualitySolver: 'auto'`, the solver may choose any cover with the minimum K and optimal quality vector. This also applies to each `per-save-minimals` group.
 
 | Input | Values and behavior |
 |---|---|
@@ -548,6 +548,22 @@ type OptimalTelemetry = {
 
 In optimal schema 3, `step` identifies the finishing step above, or is null outside the four-step policy. `threshold.budgetExhausted` records whether **any** Rust threshold attempt reached its state limit. `threshold.states` and `threshold.ms` sum threshold attempts, excluding the probe. `cpsat.ms` and `cpsat.deterministicTime` sum CP-SAT attempts, including reduction. `cpsat.outcome` describes the last attempt (`PAUSED` if Rust finished after CP-SAT yielded). Retry counters and the maximum quality-stage time describe the finishing CP-SAT worker. Schema 3 removes `threshold.stateBudget`, `threshold.stallRescued` and `cpsat.handoffTier`.
 
+### Placement quality
+
+Placement quality rates how easy a solution is to play with a given queue, from 4 (easiest) to 1 (hardest). It depends on the difficulty of the easiest playable placement order, which starts at 0:
+
+- After each piece except the last, and after its line clears, add the number of empty cells with a filled cell above them in the same column. Cells already covered on the input board are never counted.
+- Add 1 for each piece whose cells are separated by a row that was already cleared when it was placed.
+
+| Difficulty | Quality |
+|---|---|
+| 0–2 | 4 |
+| 3–5 | 3 |
+| 6–9 | 2 |
+| 10 or more | 1 |
+
+Soft drops, tucks and spins do not add difficulty.
+
 ## per-save-minimals
 
 Use the same solver, tuning and telemetry options as `minimals` except `sizeTimeLimitMs`, which throws `RangeError` here. Every expanded queue must have `piecesNeeded + 1` pieces. `qualityWorkers` accepts `'auto'` (half the reported cores rounded down, clamped to 1–4), `0` (one save at a time), or an integer 1–4 (additional shared cap). Parallelism is across saves only. See [per-save worker allocation](PER_SAVE_MINIMALS.md#quality-workers).
@@ -574,7 +590,7 @@ Result:
       guaranteed,
       minimalCount,
       coverageCounts,
-      playableOrderCount,
+      placementQuality, // 1–4 for a solved single queue; otherwise null
       label,
       qualityProven,
       diagnostics, // same CoverDiagnostics shape as minimals
@@ -597,10 +613,10 @@ it is not `null`.
 Requires one exact queue of exactly `piecesNeeded` pieces.
 
 Result includes geometry counts and either one preferred Fumen or `fumen: null`
-when unsolved. The preferred solution maximizes `playableOrderCount`, then uses
-the stable solution key. A returned solution always has a positive integer
-`playableOrderCount`; missing, zero, or malformed quality metadata is treated as
-an internal/backend error rather than silently converted to zero.
+when unsolved. The preferred solution has the lowest [difficulty](#placement-quality)
+(scores of 15 or more are equal), then the most playable piece orders, then the
+first stable solution key. `placementQuality` is its quality from 1 to 4, or 0
+when unsolved.
 
 ## solve-all
 

@@ -3,9 +3,9 @@ import {
   checkCompactQuality,
   compactGeometry,
   createNumericCoverageFromCsr,
-  makeOrderCountQuality,
+  makeQualityLookup,
   orderMinimalKeysByCoverage,
-  recordOrderCount,
+  recordQuality,
   transposeCompactCsr,
 } from "./cover-matrix.mjs";
 import { solveStagedCoverAsync } from "./cover-pipeline.mjs";
@@ -80,7 +80,7 @@ export async function calculateMinimals(input, context, expandCases) {
   const collected = collectMinimals(input, context, expandCases);
   const minimal = await solveStagedCoverAsync(collected.coverage, {
     emitProgress: input.emitProgress,
-    qualityFor: makeOrderCountQuality(collected.qualityIndex),
+    qualityFor: makeQualityLookup(collected.qualityIndex),
     solver: input.solver,
     ...coverOptions,
   });
@@ -135,7 +135,7 @@ function collectMinimals({
         coverage.set(caseId, keys);
       }
       keys.add(solution.key);
-      recordOrderCount(qualityIndex, caseId, solution);
+      recordQuality(qualityIndex, caseId, solution);
     }
   }
 

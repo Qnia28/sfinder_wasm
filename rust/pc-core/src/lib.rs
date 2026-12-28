@@ -96,12 +96,22 @@ struct PlacementSet {
 pub struct Solution {
     pub masks: [u64; 7],
     pub order_count: u32,
+    pub quality: u8,
+}
+
+fn difficulty_quality(cost: u8) -> u8 {
+    match cost {
+        0..=2 => 4,
+        3..=5 => 3,
+        6..=9 => 2,
+        _ => 1,
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct PatternSolutionCoverage {
     pub solution: Solution,
-    // (case index, number of distinct playable piece orders for this solution)
+    // (case index, best difficulty tier for this solution in that case)
     pub cases: Vec<(u32, u32)>,
 }
 

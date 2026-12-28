@@ -13,7 +13,7 @@ without requiring `sfinder.jar`, Python, or a server.
 
 ## Documentation map
 
-- [4.2.0 release notes](RELEASE_NOTES.md) / [Upgrading from 3.3.1](https://github.com/Qnia28/sfinder_wasm/blob/v4.0.0/RELEASE_NOTES.md)
+- [4.2.1 release notes](RELEASE_NOTES.md) / [Upgrading from 3.3.1](https://github.com/Qnia28/sfinder_wasm/blob/v4.0.0/RELEASE_NOTES.md)
 - [한국어 사용자 가이드](SFinder_User_Guide_KO.md) / [English User Guide](SFinder_User_Guide_EN.md)
 - [API Reference](docs/API_REFERENCE.md) — Worker and direct JS API contracts
 - [Save Expressions](docs/SAVE_EXPRESSIONS.md) — grammar and `saves` vs `minimals` semantics
@@ -156,7 +156,7 @@ See [Save Expressions](docs/SAVE_EXPRESSIONS.md) for full grammar and precedence
 
 ## Minimals: cover size and placement quality
 
-By default `minimalCount` is the proven minimum number of solutions covering every successful case. At that size, `quality: 'bounded'` (default) attempts a proof and refines the cover if needed. Choose `'optimal'` to require a proof, or `'refine'` for local improvement. `qualityProven` reports whether the result has optimal placement quality. Tied covers can differ.
+By default `minimalCount` is the proven minimum number of solutions covering every successful case. At that size, `quality: 'bounded'` (default) attempts a proof and refines the cover if needed. Choose `'optimal'` to require a proof, or `'refine'` for local improvement. `qualityProven` reports whether the result has optimal [placement quality](docs/API_REFERENCE.md#placement-quality), a rating of how easy the solutions are to play. Tied covers can differ.
 
 For `minimals` only, `sizeTimeLimitMs: 30000` gives the size solver 30 seconds starting at matrix reduction. Use it with `sizeSolver: 'auto'` and `quality: 'bounded'` or `'refine'`. If `sizeProven` is false, all successful cases are covered, `minimalCount` is `null` and the minimum lies between `sizeLowerBound` and `coverCount`.
 

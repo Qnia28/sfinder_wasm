@@ -337,6 +337,33 @@ impl CompactSolution {
     }
 }
 
+const CLEARED_CELLS: [u64; 64] = {
+    let mut table = [0; 64];
+    let mut mask = 1usize;
+    while mask < 64 {
+        table[mask] = (table[mask >> 1] << 10) | ((mask as u64 & 1) * FULL_ROW);
+        mask += 1;
+    }
+    table
+};
+
+#[inline]
+pub(crate) fn covered_cells(occupied: u64, cleared: u8, full: u64) -> u64 {
+    // Propagate down columns in original coordinates. Cleared rows cannot
+    // cast a shadow, but the occupied mask still keeps those cells out.
+    let mut shadow = occupied & !CLEARED_CELLS[cleared as usize];
+    shadow |= shadow >> 10;
+    shadow |= shadow >> 20;
+    shadow |= shadow >> 40;
+    shadow & !occupied & full
+}
+
+#[inline]
+pub(crate) fn is_split(cleared_before: u8, mask: u64) -> bool {
+    let span = (u64::MAX << mask.trailing_zeros()) & (u64::MAX >> mask.leading_zeros());
+    CLEARED_CELLS[cleared_before as usize] & span != 0
+}
+
 // Precomputed un-cleared row indices for every 6-bit cleared_rows bitmask.
 const AVAILABLE_LUT: [[u8; MAX_HEIGHT as usize]; 64] = {
     let mut table = [[0u8; MAX_HEIGHT as usize]; 64];
@@ -428,11 +455,29 @@ pub(crate) fn flat_dag_productive(dag: &mut FlatDag, node: u32) -> bool {
     productive
 }
 
+pub(crate) trait PackedOrder: Copy + Eq + std::hash::Hash {
+    fn with_cost(self, cost: u8) -> Self;
+}
+
+impl PackedOrder for u32 {
+    fn with_cost(self, cost: u8) -> Self {
+        // Each leaf ID already needs at least 16 bytes of interval data on wasm32.
+        debug_assert!(self < 1 << 28);
+        (self << 4) | cost as u32
+    }
+}
+
+impl PackedOrder for u64 {
+    fn with_cost(self, cost: u8) -> Self {
+        (self << 4) | cost as u64
+    }
+}
+
 pub(crate) struct ReconstructionMemo<Order> {
     pub(crate) visits: u64,
     pub(crate) skipped: u64,
     enabled: bool,
-    seen: FastSet<(u32, DagPathState<Order>)>,
+    seen: FastMap<(u32, DagPathState<Order>), u8>,
 }
 pub(crate) fn collect_flat_dag_paths(
     height: u8,
@@ -455,8 +500,39 @@ pub(crate) fn collect_flat_dag_paths(
     )
 }
 
+#[test]
+fn two_step_terminal_counts_last_piece_split_by_penultimate_clear() {
+    let last = 3 | (3 << 20);
+    let first = (7 << 10) | (4 << 20);
+    let board = board_mask(3) ^ (first | last);
+    let dag = FlatDag {
+        nodes: vec![FlatDagNode {
+            edge_start: 0,
+            edge_len: 1,
+        }],
+        edges: vec![DagEdge::new(
+            terminal_last_piece_node(Piece::O),
+            Piece::L,
+            0,
+            0,
+            1,
+            7,
+            board | first,
+            3,
+        )],
+        productive: vec![2],
+    };
+    let mut paths = FastMap::default();
+    collect_flat_dag_paths(3, board, &dag, 0, DagPathState::default(), &mut paths);
+    let solution = CompactSolution::default()
+        .with_piece_mask(Piece::L, first)
+        .with_piece_mask(Piece::O, last);
+    assert_eq!(paths[&solution].len(), 1);
+    assert_eq!(paths[&solution][0] & 15, 1);
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect_flat_dag_paths_with_memo<Order: Copy + Eq + std::hash::Hash>(
+pub(crate) fn collect_flat_dag_paths_with_memo<Order: PackedOrder>(
     height: u8,
     initial_board: u64,
     dag: &FlatDag,
@@ -470,34 +546,39 @@ pub(crate) fn collect_flat_dag_paths_with_memo<Order: Copy + Eq + std::hash::Has
         visits: 0,
         skipped: 0,
         enabled,
-        seen: FastSet::default(),
+        seen: FastMap::default(),
     };
     let full_orig = board_mask(height);
     let init_masked = initial_board & full_orig;
+    let counted = full_orig & !covered_cells(init_masked, path.cleared_rows, full_orig);
     walk_flat_dag_paths(
         height,
         init_masked,
         full_orig,
+        counted,
         dag,
         node,
         path,
+        0,
         out,
         &mut memo,
         advance,
     );
     // Do not retain request workspaces in the solver.
-    memo.seen = FastSet::default();
+    memo.seen = FastMap::default();
     memo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_flat_dag_paths<Order: Copy + Eq + std::hash::Hash>(
+fn walk_flat_dag_paths<Order: PackedOrder>(
     height: u8,
     initial_board: u64,
     full_orig: u64,
+    counted: u64,
     dag: &FlatDag,
     node: u32,
     path: DagPathState<Order>,
+    cost: u8,
     out: &mut FastMap<CompactSolution, Vec<Order>>,
     memo: &mut ReconstructionMemo<Order>,
     advance: &mut impl FnMut(Order, Piece, u8) -> Option<Order>,
@@ -505,12 +586,14 @@ fn walk_flat_dag_paths<Order: Copy + Eq + std::hash::Hash>(
     memo.visits += 1;
     if memo.enabled {
         let key = (node, path);
-        if memo.seen.contains(&key) {
-            memo.skipped += 1;
-            return;
-        }
-        if memo.seen.len() < 200_000 {
-            memo.seen.insert(key);
+        if let Some(previous) = memo.seen.get_mut(&key) {
+            if *previous <= cost {
+                memo.skipped += 1;
+                return;
+            }
+            *previous = cost;
+        } else if memo.seen.len() < 200_000 {
+            memo.seen.insert(key, cost);
         }
     }
     for edge in dag.edges(node) {
@@ -542,16 +625,27 @@ fn walk_flat_dag_paths<Order: Copy + Eq + std::hash::Hash>(
             continue;
         };
         let next_compact = path.compact.with_piece_mask(piece, original_mask);
+        let occupied = initial_board | next_compact.occupied();
+        let mut next_cost = cost;
+        if cost < 15 {
+            next_cost += is_split(path.cleared_rows, original_mask) as u8;
+            if edge.next != TERMINAL_NODE {
+                next_cost += covered_cells(occupied, next_cleared, counted).count_ones() as u8;
+            }
+            next_cost = next_cost.min(15);
+        }
         if is_terminal_node(edge.next) {
             let solution = if let Some(lp) = last_piece {
                 // The final piece uniquely occupies the remaining 4 empty original cells.
-                let last_mask = full_orig & !(initial_board | next_compact.occupied());
+                let last_mask = full_orig & !occupied;
                 debug_assert_eq!(last_mask.count_ones(), 4);
+                next_cost = (next_cost + is_split(next_cleared, last_mask) as u8).min(15);
                 next_compact.with_piece_mask(lp, last_mask)
             } else {
                 next_compact
             };
             let entry = out.entry(solution).or_default();
+            let order = order.with_cost(next_cost);
             if entry.last() != Some(&order) {
                 entry.push(order);
             }
@@ -560,6 +654,7 @@ fn walk_flat_dag_paths<Order: Copy + Eq + std::hash::Hash>(
                 height,
                 initial_board,
                 full_orig,
+                counted,
                 dag,
                 edge.next,
                 DagPathState {
@@ -568,6 +663,7 @@ fn walk_flat_dag_paths<Order: Copy + Eq + std::hash::Hash>(
                     compact: next_compact,
                     order,
                 },
+                next_cost,
                 out,
                 memo,
                 advance,

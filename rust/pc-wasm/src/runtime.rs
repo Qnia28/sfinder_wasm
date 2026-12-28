@@ -25,7 +25,7 @@ pub unsafe extern "C" fn solver_release_scratch(ptr: *mut WasmSolver) {
     solver.solution_saves = Vec::new();
     solver.pattern_offsets = Vec::new();
     solver.pattern_case_ids = Vec::new();
-    solver.pattern_order_counts = Vec::new();
+    solver.pattern_qualities = Vec::new();
     solver.path_coverage_counts = Vec::new();
     solver.save_outcome_words = Vec::new();
     solver.cover_selected = Vec::new();
@@ -123,7 +123,7 @@ mod tests {
         solver.solution_saves.reserve(1);
         solver.pattern_offsets.reserve(1);
         solver.pattern_case_ids.reserve(1);
-        solver.pattern_order_counts.reserve(1);
+        solver.pattern_qualities.reserve(1);
         solver.path_coverage_counts.reserve(1);
         solver.save_outcome_words.reserve(1);
         solver.cover_selected.reserve(1);
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(solver.solution_saves.capacity(), 0);
         assert_eq!(solver.pattern_offsets.capacity(), 0);
         assert_eq!(solver.pattern_case_ids.capacity(), 0);
-        assert_eq!(solver.pattern_order_counts.capacity(), 0);
+        assert_eq!(solver.pattern_qualities.capacity(), 0);
         assert_eq!(solver.path_coverage_counts.capacity(), 0);
         assert_eq!(solver.save_outcome_words.capacity(), 0);
         assert_eq!(solver.cover_selected.capacity(), 0);
